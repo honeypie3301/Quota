@@ -8,21 +8,24 @@ import {
   formatBytes,
   generatePreviewVolume,
   getNodeRelPath,
+  isProtectedSystemPath,
   pruneNodesFromReport,
   readDirectoryHandle,
   readDroppedItems,
   readFileList,
+  type FsNode,
   type ScanReport,
 } from './diskAnalyzer';
 import {
   CATEGORY_LEGEND,
+  categoryColor,
   categoryLabel,
   computeTreemap,
   type TreemapTile,
 } from './treemapLayout';
 
 type ViewMode = 'landing' | 'app';
-type WorkspaceTab = 'treemap' | 'large' | 'duplicates';
+type WorkspaceTab = 'treemap' | 'extensions' | 'large' | 'duplicates';
 type DeleteMode = 'recycle' | 'permanent';
 
 const SPLIT_STORAGE_KEY = 'quota_split_ratio';
@@ -88,6 +91,29 @@ function fitCanvasText(
   return best;
 }
 
+function nodeMatchesExt(nodes: FsNode[], nodeId: number, extLower: string): boolean {
+  const node = nodes[nodeId];
+  if (!node) return false;
+  if (!node.isDir) return node.ext === extLower;
+  const stack = [nodeId];
+  let visited = 0;
+  while (stack.length > 0 && visited < 64) {
+    visited += 1;
+    const cur = nodes[stack.pop()!];
+    if (!cur) continue;
+    for (const cid of cur.children) {
+      const child = nodes[cid];
+      if (!child) continue;
+      if (!child.isDir) {
+        if (child.ext === extLower) return true;
+      } else {
+        stack.push(cid);
+      }
+    }
+  }
+  return false;
+}
+
 export default function App() {
   const [view, setView] = useState<ViewMode>('landing');
   const [report, setReport] = useState<ScanReport | null>(null);
@@ -102,6 +128,11 @@ export default function App() {
   const [expandedDirs, setExpandedDirs] = useState<Set<number>>(() => new Set([0]));
   const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set());
   const [searchFilter, setSearchFilter] = useState('');
+  const [extFilter, setExtFilter] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; nodeId: number } | null>(
+    null
+  );
+  const [pendingDeleteIds, setPendingDeleteIds] = useState<number[] | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [isBusy, setIsBusy] = useState(false);
   const [hoveredTile, setHoveredTile] = useState<TreemapTile | null>(null);
@@ -113,6 +144,7 @@ export default function App() {
   const canvasWrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const treeRowRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+  const scanAbortRef = useRef<AbortController | null>(null);
   const [canvasSize, setCanvasSize] = useState({ width: 640, height: 420 });
 
   const applyNewReport = useCallback(
@@ -124,6 +156,9 @@ export default function App() {
       setScrollTargetId(null);
       setExpandedDirs(new Set([0]));
       setSelectedIds(new Set());
+      setExtFilter(null);
+      setContextMenu(null);
+      setPendingDeleteIds(null);
       setHoveredTile(null);
       setLogs((prev) => [
         ...prev.slice(-80),
@@ -209,6 +244,20 @@ export default function App() {
   }, [showLog]);
 
   useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [contextMenu]);
+
+  useEffect(() => {
     if (scrollTargetId === null) return;
     const rowEl = treeRowRefs.current.get(scrollTargetId);
     if (rowEl) {
@@ -240,6 +289,8 @@ export default function App() {
       const isSelected = selectedIds.has(tile.nodeId);
       const isActive = activeNodeId === tile.nodeId;
       const isHovered = hoveredTile?.nodeId === tile.nodeId;
+      const extMatch =
+        extFilter !== null ? nodeMatchesExt(report.nodes, tile.nodeId, extFilter) : true;
 
       const pad = tile.w > 6 && tile.h > 6 ? 1 : 0;
       const bx = tile.x + pad;
@@ -248,10 +299,12 @@ export default function App() {
       const bh = Math.max(0, tile.h - pad * 2);
       if (bw < 1 || bh < 1) continue;
 
+      ctx.save();
+      ctx.globalAlpha = extMatch ? 1 : 0.24;
       ctx.fillStyle = tile.color;
       ctx.fillRect(bx, by, bw, bh);
 
-      if (bw > 6 && bh > 6) {
+      if (bw > 6 && bh > 6 && extMatch) {
         const grad = ctx.createLinearGradient(bx, by, bx, by + bh);
         grad.addColorStop(0, 'rgba(255,255,255,0.11)');
         grad.addColorStop(0.5, 'rgba(255,255,255,0.02)');
@@ -264,7 +317,7 @@ export default function App() {
         ctx.strokeRect(bx + 0.5, by + 0.5, Math.max(0, bw - 1), Math.max(0, bh - 1));
       }
 
-      if (isSelected || isActive || isHovered) {
+      if (isSelected || isActive || isHovered || (extFilter !== null && extMatch)) {
         ctx.strokeStyle = '#ffffff';
         ctx.lineWidth = isSelected || isActive ? 2 : 1.5;
         ctx.strokeRect(
@@ -304,8 +357,9 @@ export default function App() {
           }
         }
       }
+      ctx.restore();
     }
-  }, [tiles, report, view, tab, canvasSize, selectedIds, activeNodeId, hoveredTile]);
+  }, [tiles, report, view, tab, canvasSize, selectedIds, activeNodeId, hoveredTile, extFilter]);
 
   const findTileAt = useCallback(
     (clientX: number, clientY: number): TreemapTile | null => {
@@ -345,21 +399,32 @@ export default function App() {
     [report, zoomNodeId]
   );
 
+  const handleCancelScan = useCallback(() => {
+    scanAbortRef.current?.abort();
+    scanAbortRef.current = null;
+    setIsBusy(false);
+    setLogs((prev) => [...prev.slice(-80), 'Scan cancelled by user.']);
+  }, []);
+
   const handleBrowseFolder = useCallback(async () => {
     const picker = (window as Window & {
       showDirectoryPicker?: (opts?: { mode?: 'read' | 'readwrite' }) => Promise<FileSystemDirectoryHandle>;
     }).showDirectoryPicker;
     if (picker) {
+      const controller = new AbortController();
+      scanAbortRef.current = controller;
       try {
         const handle = await picker({ mode: 'readwrite' });
         setIsBusy(true);
-        const { rootName, files } = await readDirectoryHandle(handle);
-        const res = await buildScanReport(rootName, files, handle);
+        const { rootName, files } = await readDirectoryHandle(handle, controller.signal);
+        const res = await buildScanReport(rootName, files, handle, controller.signal);
         setIsBusy(false);
+        scanAbortRef.current = null;
         applyNewReport(res, 'Scanned writable directory');
         return;
       } catch (err) {
         setIsBusy(false);
+        scanAbortRef.current = null;
         if (err instanceof DOMException && err.name === 'AbortError') return;
       }
     }
@@ -370,11 +435,22 @@ export default function App() {
     async (e: React.ChangeEvent<HTMLInputElement>) => {
       const files = e.target.files;
       if (!files || files.length === 0) return;
+      const controller = new AbortController();
+      scanAbortRef.current = controller;
       setIsBusy(true);
-      const { rootName, files: virtualFiles } = await readFileList(files);
-      const res = await buildScanReport(rootName, virtualFiles);
-      setIsBusy(false);
-      applyNewReport(res, 'Scanned directory');
+      try {
+        const { rootName, files: virtualFiles } = await readFileList(files);
+        const res = await buildScanReport(rootName, virtualFiles, undefined, controller.signal);
+        setIsBusy(false);
+        scanAbortRef.current = null;
+        applyNewReport(res, 'Scanned directory');
+      } catch (err) {
+        setIsBusy(false);
+        scanAbortRef.current = null;
+        if (!(err instanceof DOMException && err.name === 'AbortError')) {
+          setLogs((prev) => [...prev.slice(-80), `Scan error: ${String(err)}`]);
+        }
+      }
       e.target.value = '';
     },
     [applyNewReport]
@@ -386,15 +462,27 @@ export default function App() {
       e.stopPropagation();
       setIsDragging(false);
       if (!e.dataTransfer?.items?.length) return;
+      const controller = new AbortController();
+      scanAbortRef.current = controller;
       setIsBusy(true);
-      const { rootName, files } = await readDroppedItems(e.dataTransfer.items);
-      if (files.length === 0) {
+      try {
+        const { rootName, files } = await readDroppedItems(e.dataTransfer.items);
+        if (files.length === 0 || controller.signal.aborted) {
+          setIsBusy(false);
+          scanAbortRef.current = null;
+          return;
+        }
+        const res = await buildScanReport(rootName, files, undefined, controller.signal);
         setIsBusy(false);
-        return;
+        scanAbortRef.current = null;
+        applyNewReport(res, 'Scanned dropped folder');
+      } catch (err) {
+        setIsBusy(false);
+        scanAbortRef.current = null;
+        if (!(err instanceof DOMException && err.name === 'AbortError')) {
+          setLogs((prev) => [...prev.slice(-80), `Scan error: ${String(err)}`]);
+        }
       }
-      const res = await buildScanReport(rootName, files);
-      setIsBusy(false);
-      applyNewReport(res, 'Scanned dropped folder');
     },
     [applyNewReport]
   );
@@ -437,47 +525,56 @@ export default function App() {
     return sum;
   }, [report, selectedIds]);
 
-  const handleDeleteSelected = useCallback(async () => {
-    if (!report || selectedIds.size === 0 || isBusy) return;
-    const ids = Array.from(selectedIds);
-    const freedBytes = selectedBytes;
+  const executeDeleteIds = useCallback(
+    async (ids: number[]) => {
+      if (!report || ids.length === 0 || isBusy) return;
+      let freedBytes = 0;
+      for (const id of ids) {
+        freedBytes += report.nodes[id]?.size ?? 0;
+      }
 
-    if (report.dirHandle) {
-      setIsBusy(true);
-      const relPaths = ids
-        .map((id) => getNodeRelPath(report.nodes, id))
-        .filter(Boolean);
-      const { deleted, errors } = await deletePathsFromDirectoryHandle(report.dirHandle, relPaths);
-      const { rootName, files } = await readDirectoryHandle(report.dirHandle);
-      const rescanned = await buildScanReport(rootName, files, report.dirHandle);
-      setIsBusy(false);
-      setReport(rescanned);
+      if (report.dirHandle) {
+        setIsBusy(true);
+        const relPaths = ids.map((id) => getNodeRelPath(report.nodes, id)).filter(Boolean);
+        const { deleted, errors } = await deletePathsFromDirectoryHandle(report.dirHandle, relPaths);
+        const { rootName, files } = await readDirectoryHandle(report.dirHandle);
+        const rescanned = await buildScanReport(rootName, files, report.dirHandle);
+        setIsBusy(false);
+        setReport(rescanned);
+        setSelectedIds(new Set());
+        setActiveNodeId(null);
+        setZoomNodeId(0);
+        setLogs((prev) => [
+          ...prev.slice(-80),
+          `Deleted ${deleted} item${deleted === 1 ? '' : 's'} from disk (${formatBytes(freedBytes)} freed)`,
+          ...errors.map((err) => `Error: ${err}`),
+        ]);
+        return;
+      }
+
+      const idSet = new Set(ids);
+      const updated = pruneNodesFromReport(report, idSet);
+      setReport(updated);
       setSelectedIds(new Set());
       setActiveNodeId(null);
-      setZoomNodeId(0);
+      if (!updated.nodes[zoomNodeId]) {
+        setZoomNodeId(0);
+      }
+      setHoveredTile(null);
+      const modeLabel =
+        deleteMode === 'recycle' ? 'Recycle Bin mode in .exe' : 'Permanent mode in .exe';
       setLogs((prev) => [
         ...prev.slice(-80),
-        `Deleted ${deleted} item${deleted === 1 ? '' : 's'} from disk (${formatBytes(freedBytes)} freed)`,
-        ...errors.map((err) => `Error: ${err}`),
+        `Freed ${formatBytes(freedBytes)} across ${ids.length} item${ids.length === 1 ? '' : 's'} (${modeLabel})`,
       ]);
-      return;
-    }
+    },
+    [deleteMode, isBusy, report, zoomNodeId]
+  );
 
-    const updated = pruneNodesFromReport(report, selectedIds);
-    setReport(updated);
-    setSelectedIds(new Set());
-    setActiveNodeId(null);
-    if (!updated.nodes[zoomNodeId]) {
-      setZoomNodeId(0);
-    }
-    setHoveredTile(null);
-    const modeLabel =
-      deleteMode === 'recycle' ? 'Recycle Bin mode in .exe' : 'Permanent mode in .exe';
-    setLogs((prev) => [
-      ...prev.slice(-80),
-      `Freed ${formatBytes(freedBytes)} across ${ids.length} item${ids.length === 1 ? '' : 's'} (${modeLabel})`,
-    ]);
-  }, [deleteMode, isBusy, report, selectedBytes, selectedIds, zoomNodeId]);
+  const handleDeleteSelected = useCallback(() => {
+    if (!report || selectedIds.size === 0 || isBusy) return;
+    setPendingDeleteIds(Array.from(selectedIds));
+  }, [isBusy, report, selectedIds]);
 
   const handleDownloadBat = useCallback(() => {
     const blob = new Blob([buildBatRaw], { type: 'application/x-bat;charset=utf-8' });
@@ -626,15 +723,28 @@ export default function App() {
 
           <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
             <div
-              className="grid grid-cols-3 sm:inline-flex items-center border border-neutral-800 w-full sm:w-auto max-w-full"
+              className="grid grid-cols-4 sm:inline-flex items-center border border-neutral-800 w-full sm:w-auto max-w-full"
               role="tablist"
               aria-label="Analysis view"
             >
               {(
                 [
                   { id: 'treemap', label: 'Treemap' },
-                  { id: 'large', label: `Large (${report ? report.largestFiles.length : 0})`, desktopLabel: `Large Files (${report ? report.largestFiles.length : 0})` },
-                  { id: 'duplicates', label: `Dupes (${report ? report.duplicates.length : 0})`, desktopLabel: `Duplicates (${report ? report.duplicates.length : 0})` },
+                  {
+                    id: 'extensions',
+                    label: `Exts (${report ? report.extensions.length : 0})`,
+                    desktopLabel: `Extensions (${report ? report.extensions.length : 0})`,
+                  },
+                  {
+                    id: 'large',
+                    label: `Large (${report ? report.largestFiles.length : 0})`,
+                    desktopLabel: `Large Files (${report ? report.largestFiles.length : 0})`,
+                  },
+                  {
+                    id: 'duplicates',
+                    label: `Dupes (${report ? report.duplicates.length : 0})`,
+                    desktopLabel: `Duplicates (${report ? report.duplicates.length : 0})`,
+                  },
                 ] as const
               ).map((item) => (
                 <button
@@ -643,7 +753,7 @@ export default function App() {
                   role="tab"
                   aria-selected={tab === item.id}
                   onClick={() => setTab(item.id)}
-                  className={`min-h-[34px] px-2 sm:px-3.5 text-[11px] sm:text-xs tabular-nums transition-colors duration-150 cursor-pointer whitespace-nowrap truncate ${
+                  className={`min-h-[34px] px-1.5 sm:px-3.5 text-[11px] sm:text-xs tabular-nums transition-colors duration-150 cursor-pointer whitespace-nowrap truncate ${
                     tab === item.id
                       ? 'bg-white text-black font-medium'
                       : 'bg-black text-neutral-400 hover:text-white'
@@ -717,6 +827,24 @@ export default function App() {
             )}
           </div>
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            {isBusy && (
+              <button
+                type="button"
+                onClick={handleCancelScan}
+                className="text-white hover:underline cursor-pointer"
+              >
+                Cancel
+              </button>
+            )}
+            {extFilter !== null && (
+              <button
+                type="button"
+                onClick={() => setExtFilter(null)}
+                className="text-white hover:underline cursor-pointer"
+              >
+                Clear {extFilter ? `.${extFilter}` : '(no ext)'}
+              </button>
+            )}
             {zoomNodeId !== 0 && report && (
               <>
                 <button
@@ -781,6 +909,11 @@ export default function App() {
                       ref={(el) => {
                         if (el) treeRowRefs.current.set(id, el);
                         else treeRowRefs.current.delete(id);
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        setActiveNodeId(id);
+                        setContextMenu({ x: e.clientX, y: e.clientY, nodeId: id });
                       }}
                       className={`flex items-center justify-between gap-2 px-3 sm:px-4 py-1.5 transition-colors duration-100 ${
                         isActive
@@ -920,6 +1053,13 @@ export default function App() {
                         setExpandedDirs((prev) => new Set(prev).add(node.parent!));
                       }
                     }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      const tile = findTileAt(e.clientX, e.clientY);
+                      if (!tile) return;
+                      revealInTree(tile.nodeId);
+                      setContextMenu({ x: e.clientX, y: e.clientY, nodeId: tile.nodeId });
+                    }}
                   />
                 </div>
 
@@ -929,7 +1069,7 @@ export default function App() {
                       ? `${getNodeRelPath(report.nodes, hoveredNode.id) || hoveredNode.name} · ${formatBytes(hoveredNode.size)} · ${
                           hoveredNode.isDir ? 'Folder' : categoryLabel(hoveredNode.ext)
                         }`
-                      : 'Click tile to select & highlight in tree · Double-click folder to zoom'}
+                      : 'Click tile to select · Right-click for menu · Double-click folder to zoom'}
                   </span>
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                     {CATEGORY_LEGEND.map((c) => (
@@ -945,6 +1085,72 @@ export default function App() {
                   </div>
                 </div>
               </div>
+            </div>
+          ) : tab === 'extensions' ? (
+            <div className="flex-1 min-h-[380px] md:min-h-0 overflow-y-auto divide-y divide-neutral-900">
+              {report.extensions.length === 0 ? (
+                <div className="h-full min-h-[240px] px-6 flex items-center justify-center text-sm text-neutral-400">
+                  No file extensions detected.
+                </div>
+              ) : (
+                report.extensions.map((st) => {
+                  const pct = ((st.totalBytes / Math.max(1, report.totalBytes)) * 100).toFixed(1);
+                  const isHl = extFilter === st.ext;
+                  return (
+                    <div
+                      key={st.ext || '__none__'}
+                      className="flex flex-wrap items-center justify-between gap-3 px-3 sm:px-5 py-2.5 hover:bg-neutral-950 transition-colors duration-100"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <span
+                          aria-hidden="true"
+                          className="w-2.5 h-2.5 shrink-0"
+                          style={{ backgroundColor: categoryColor(st.ext) }}
+                        />
+                        <span className="font-code text-xs text-white w-20 shrink-0 truncate">
+                          {st.ext ? `.${st.ext}` : '(no ext)'}
+                        </span>
+                        <span className="text-xs text-neutral-400 w-28 hidden sm:inline shrink-0">
+                          {categoryLabel(st.ext)}
+                        </span>
+                        <span className="font-code text-xs text-neutral-300 tabular-nums whitespace-nowrap">
+                          {st.fileCount} files · {formatBytes(st.totalBytes)} ({pct}%)
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-3 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setExtFilter(isHl ? null : st.ext);
+                            setTab('treemap');
+                          }}
+                          className={`min-h-[28px] px-2 text-xs transition-colors duration-150 cursor-pointer ${
+                            isHl
+                              ? 'border border-white bg-white text-black font-medium'
+                              : 'text-neutral-400 hover:text-white'
+                          }`}
+                        >
+                          {isHl ? 'Highlighted' : 'Highlight'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = new Set(selectedIds);
+                            for (const fid of report.largestFiles) {
+                              if (report.nodes[fid]?.ext === st.ext) next.add(fid);
+                            }
+                            setSelectedIds(next);
+                          }}
+                          className="min-h-[28px] px-2 text-xs text-neutral-400 hover:text-white transition-colors duration-150 cursor-pointer"
+                        >
+                          Select
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
             </div>
           ) : tab === 'large' ? (
             <div className="flex-1 min-h-[380px] md:min-h-0 flex flex-col">
@@ -1101,6 +1307,150 @@ export default function App() {
           )}
         </footer>
       </section>
+
+      {contextMenu && report && report.nodes[contextMenu.nodeId] && (() => {
+        const node = report.nodes[contextMenu.nodeId];
+        const relPath = getNodeRelPath(report.nodes, node.id) || report.rootName;
+        const left = Math.min(contextMenu.x, Math.max(8, window.innerWidth - 210));
+        const top = Math.min(contextMenu.y, Math.max(8, window.innerHeight - 190));
+        return (
+          <div
+            role="menu"
+            style={{ left: `${left}px`, top: `${top}px` }}
+            onClick={(e) => e.stopPropagation()}
+            className="fixed z-50 w-52 bg-black border border-neutral-700 py-1 text-xs font-code shadow-none"
+          >
+            <button
+              type="button"
+              onClick={() => {
+                navigator.clipboard?.writeText(relPath).catch(() => {});
+                setLogs((prev) => [...prev.slice(-80), `Copied path: ${relPath}`]);
+                setContextMenu(null);
+              }}
+              className="w-full text-left px-3 py-1.5 text-neutral-200 hover:bg-neutral-900 hover:text-white cursor-pointer"
+            >
+              Copy Path
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (node.isDir) {
+                  setZoomNodeId(node.id);
+                  setExpandedDirs((prev) => new Set(prev).add(node.id));
+                } else if (node.parent !== null) {
+                  setZoomNodeId(node.parent);
+                }
+                setTab('treemap');
+                setContextMenu(null);
+              }}
+              className="w-full text-left px-3 py-1.5 text-neutral-200 hover:bg-neutral-900 hover:text-white cursor-pointer"
+            >
+              {node.isDir ? 'Zoom Into Folder' : 'Zoom To Parent Folder'}
+            </button>
+            {!node.isDir && node.ext && (
+              <button
+                type="button"
+                onClick={() => {
+                  setExtFilter(node.ext);
+                  setTab('treemap');
+                  setContextMenu(null);
+                }}
+                className="w-full text-left px-3 py-1.5 text-neutral-200 hover:bg-neutral-900 hover:text-white cursor-pointer"
+              >
+                Highlight .{node.ext} Files
+              </button>
+            )}
+            {node.parent !== null && (
+              <button
+                type="button"
+                onClick={() => {
+                  toggleSelectId(node.id);
+                  setContextMenu(null);
+                }}
+                className="w-full text-left px-3 py-1.5 text-neutral-200 hover:bg-neutral-900 hover:text-white cursor-pointer"
+              >
+                {selectedIds.has(node.id) ? 'Deselect Item' : 'Select Item'}
+              </button>
+            )}
+          </div>
+        );
+      })()}
+
+      {pendingDeleteIds && report && (() => {
+        const warnings: Array<{ id: number; rel: string; reason: string }> = [];
+        let total = 0;
+        for (const id of pendingDeleteIds) {
+          const n = report.nodes[id];
+          if (!n) continue;
+          total += n.size;
+          const rel = getNodeRelPath(report.nodes, id) || n.name;
+          const reason = isProtectedSystemPath(rel);
+          if (reason) warnings.push({ id, rel, reason });
+        }
+        const safeIds = pendingDeleteIds.filter((id) => !warnings.some((w) => w.id === id));
+        return (
+          <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
+            <div className="w-full max-w-md bg-black border border-white p-5 space-y-4">
+              <div className="space-y-1">
+                <h2 className="text-sm font-medium text-white uppercase tracking-[0.08em]">
+                  {warnings.length > 0 ? 'System File Warning' : 'Confirm Deletion'}
+                </h2>
+                <p className="font-code text-xs text-neutral-300 tabular-nums">
+                  {pendingDeleteIds.length} item{pendingDeleteIds.length === 1 ? '' : 's'} (
+                  {formatBytes(total)}) · {deleteMode === 'recycle' ? 'Recycle Bin' : 'Permanent'}
+                </p>
+              </div>
+
+              {warnings.length > 0 && (
+                <div className="border border-neutral-800 p-3 space-y-1.5">
+                  <p className="text-xs text-white">
+                    Protected OS directories/files detected:
+                  </p>
+                  <div className="max-h-28 overflow-y-auto space-y-1 font-code text-[11px] text-neutral-400">
+                    {warnings.map((w) => (
+                      <div key={w.id} className="truncate">
+                        {w.rel} [{w.reason}]
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPendingDeleteIds(null)}
+                  className="min-h-[34px] px-3 text-xs border border-neutral-800 text-neutral-300 hover:border-white hover:text-white cursor-pointer"
+                >
+                  Cancel
+                </button>
+                {warnings.length > 0 && safeIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPendingDeleteIds(safeIds);
+                    }}
+                    className="min-h-[34px] px-3 text-xs border border-neutral-700 text-white hover:border-white cursor-pointer"
+                  >
+                    Exclude System Paths
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const ids = pendingDeleteIds;
+                    setPendingDeleteIds(null);
+                    void executeDeleteIds(ids);
+                  }}
+                  className="min-h-[34px] px-4 text-xs bg-white text-black font-medium hover:opacity-90 cursor-pointer"
+                >
+                  Confirm Delete
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

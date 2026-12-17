@@ -2,16 +2,16 @@
 
 use crate::duplicates::{find_duplicates, DuplicateReport};
 use crate::scanner::{
-    delete_targets, format_bytes, list_drives, scan_path, DeleteResult, DriveInfo, ScanCounters,
-    ScanReport, NO_PARENT,
+    delete_targets, format_bytes, is_protected_system_path, list_drives, scan_path, DeleteResult,
+    DriveInfo, ScanCounters, ScanReport, NO_PARENT,
 };
-use crate::treemap::{category_name, compute_treemap, TreemapTile};
+use crate::treemap::{category_color, category_name, compute_treemap, TreemapTile};
 use eframe::egui::{
     self, Align, Color32, CursorIcon, FontData, FontDefinitions, FontFamily, Pos2, Rect, Rounding,
     Sense, Stroke, Vec2,
 };
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
@@ -20,6 +20,7 @@ use std::thread;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewTab {
     Treemap,
+    Extensions,
     LargeFiles,
     Duplicates,
 }
@@ -38,6 +39,12 @@ enum WorkerMsg {
     Deleted(DeleteResult),
 }
 
+struct PendingDelete {
+    items: Vec<(PathBuf, u64, bool)>,
+    total_bytes: u64,
+    protected_warnings: Vec<(String, &'static str)>,
+}
+
 pub struct QuotaApp {
     drives: Vec<DriveInfo>,
     target_path: String,
@@ -53,6 +60,9 @@ pub struct QuotaApp {
     permanent_delete: bool,
     min_dup_mb: u64,
     search_filter: String,
+    ext_filter: Option<String>,
+    context_node: Option<u32>,
+    pending_delete: Option<PendingDelete>,
     busy: bool,
     busy_label: String,
     counters: Option<Arc<ScanCounters>>,
@@ -65,6 +75,63 @@ pub struct QuotaApp {
     has_serif: bool,
     startup_trimmed: bool,
     was_focused: bool,
+}
+
+#[cfg(windows)]
+fn reveal_in_explorer(path: &Path) {
+    let _ = std::process::Command::new("explorer")
+        .arg(format!("/select,{}", path.display()))
+        .spawn();
+}
+
+#[cfg(not(windows))]
+fn reveal_in_explorer(path: &Path) {
+    let target = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
+    let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+}
+
+fn node_matches_ext(report: &ScanReport, node_id: u32, ext_lower: &str) -> bool {
+    let Some(node) = report.nodes.get(node_id as usize) else {
+        return false;
+    };
+    if !node.is_dir {
+        let e = node.ext();
+        if ext_lower.is_empty() {
+            return e.is_empty();
+        }
+        return e.eq_ignore_ascii_case(ext_lower);
+    }
+    let mut stack = vec![node_id];
+    let mut visited = 0usize;
+    while let Some(id) = stack.pop() {
+        visited += 1;
+        if visited > 64 {
+            break;
+        }
+        let Some(cur) = report.nodes.get(id as usize) else {
+            continue;
+        };
+        for &cid in cur.children.iter() {
+            let Some(child) = report.nodes.get(cid as usize) else {
+                continue;
+            };
+            if !child.is_dir {
+                let e = child.ext();
+                if (ext_lower.is_empty() && e.is_empty())
+                    || (!ext_lower.is_empty() && e.eq_ignore_ascii_case(ext_lower))
+                {
+                    return true;
+                }
+            } else {
+                stack.push(cid);
+            }
+        }
+    }
+    false
 }
 
 #[cfg(windows)]
@@ -166,6 +233,9 @@ impl QuotaApp {
             permanent_delete: false,
             min_dup_mb: 1,
             search_filter: String::new(),
+            ext_filter: None,
+            context_node: None,
+            pending_delete: None,
             busy: false,
             busy_label: String::new(),
             counters: None,
@@ -312,6 +382,9 @@ impl QuotaApp {
         self.selected_nodes.clear();
         self.active_node = None;
         self.scroll_to_node = None;
+        self.ext_filter = None;
+        self.context_node = None;
+        self.pending_delete = None;
         self.cached_tiles.clear();
         self.cached_zoom_id = u32::MAX;
         self.push_log(format!("Scanning {}", self.target_path));
@@ -347,7 +420,7 @@ impl QuotaApp {
         });
     }
 
-    fn start_delete_selected(&mut self) {
+    fn prepare_delete_selected(&mut self) {
         let Some(report) = &self.report else {
             return;
         };
@@ -355,14 +428,32 @@ impl QuotaApp {
             return;
         }
         let mut items = Vec::new();
+        let mut total_bytes = 0u64;
+        let mut protected_warnings = Vec::new();
         for &id in &self.selected_nodes {
             if let Some(node) = report.nodes.get(id as usize) {
                 if node.parent != NO_PARENT {
-                    items.push((report.node_path(id), node.size, node.is_dir));
+                    let full_path = report.node_path(id);
+                    if let Some(reason) = is_protected_system_path(&full_path) {
+                        protected_warnings.push((full_path.display().to_string(), reason));
+                    }
+                    total_bytes += node.size;
+                    items.push((full_path, node.size, node.is_dir));
                 }
             }
         }
         if items.is_empty() {
+            return;
+        }
+        self.pending_delete = Some(PendingDelete {
+            items,
+            total_bytes,
+            protected_warnings,
+        });
+    }
+
+    fn execute_delete(&mut self, items: Vec<(PathBuf, u64, bool)>) {
+        if self.busy || items.is_empty() {
             return;
         }
         let permanent = self.permanent_delete;
@@ -389,21 +480,26 @@ impl QuotaApp {
 
         match finished {
             Some(WorkerMsg::Scanned(report)) => {
-                self.push_log(format!(
-                    "Scanned {} files across {} dirs ({}) in {} ms (skipped {})",
-                    report.total_files,
-                    report.total_dirs,
-                    format_bytes(report.total_bytes),
-                    report.duration_ms,
-                    report.skipped_entries
-                ));
-                self.report = Some(report);
-                self.zoom_node_id = 0;
-                self.active_node = None;
-                self.scroll_to_node = None;
-                self.expanded_dirs = HashSet::from([0]);
-                self.cached_tiles.clear();
-                self.cached_zoom_id = u32::MAX;
+                if report.cancelled {
+                    self.push_log("Scan cancelled by user.".to_string());
+                } else {
+                    self.push_log(format!(
+                        "Scanned {} files across {} dirs ({}) in {} ms [{}] (skipped {})",
+                        report.total_files,
+                        report.total_dirs,
+                        format_bytes(report.total_bytes),
+                        report.duration_ms,
+                        report.scan_engine,
+                        report.skipped_entries
+                    ));
+                    self.report = Some(report);
+                    self.zoom_node_id = 0;
+                    self.active_node = None;
+                    self.scroll_to_node = None;
+                    self.expanded_dirs = HashSet::from([0]);
+                    self.cached_tiles.clear();
+                    self.cached_zoom_id = u32::MAX;
+                }
                 self.busy = false;
                 self.busy_label.clear();
                 self.counters = None;
@@ -691,12 +787,13 @@ impl QuotaApp {
     }
 
     fn draw_treemap_panel(&mut self, ui: &mut egui::Ui, avail: Rect) {
-        let Some(report) = self.report.as_ref() else {
+        if self.report.is_none() {
             return;
-        };
+        }
 
         if self.cached_zoom_id != self.zoom_node_id || self.cached_bounds != avail {
-            self.cached_tiles = compute_treemap(report, self.zoom_node_id, avail);
+            let report_ref = self.report.as_ref().unwrap();
+            self.cached_tiles = compute_treemap(report_ref, self.zoom_node_id, avail);
             self.cached_zoom_id = self.zoom_node_id;
             self.cached_bounds = avail;
         }
@@ -707,107 +804,147 @@ impl QuotaApp {
         let pointer_pos = ui.input(|i| i.pointer.hover_pos());
         let mut hovered_node_id: Option<u32> = None;
 
-        for tile in &self.cached_tiles {
-            let selected = self.selected_nodes.contains(&tile.node_id);
-            let active = self.active_node == Some(tile.node_id);
-            let is_hov = pointer_pos.map(|p| tile.rect.contains(p)).unwrap_or(false);
-            if is_hov {
-                hovered_node_id = Some(tile.node_id);
-            }
+        {
+            let report_ref = self.report.as_ref().unwrap();
+            let active_ext = self.ext_filter.as_deref();
 
-            let block = if tile.rect.width() > 6.0 && tile.rect.height() > 6.0 {
-                tile.rect.shrink(1.0)
-            } else {
-                tile.rect
-            };
+            for tile in &self.cached_tiles {
+                let selected = self.selected_nodes.contains(&tile.node_id);
+                let active = self.active_node == Some(tile.node_id);
+                let is_hov = pointer_pos.map(|p| tile.rect.contains(p)).unwrap_or(false);
+                if is_hov {
+                    hovered_node_id = Some(tile.node_id);
+                }
 
-            painter.rect_filled(block, Rounding::ZERO, tile.color);
+                let ext_match = active_ext
+                    .map(|ext| node_matches_ext(report_ref, tile.node_id, ext))
+                    .unwrap_or(true);
 
-            if block.width() > 6.0 && block.height() > 6.0 {
-                let top_band = Rect::from_min_max(
-                    block.min,
-                    Pos2::new(block.right(), (block.top() + block.height() * 0.45).min(block.bottom())),
-                );
-                painter.rect_filled(
-                    top_band,
-                    Rounding::ZERO,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-                );
-                painter.rect_stroke(
-                    block,
-                    Rounding::ZERO,
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
-                );
-            }
-
-            if selected || active {
-                painter.rect_stroke(
-                    block,
-                    Rounding::ZERO,
-                    Stroke::new(2.0, Color32::WHITE),
-                );
-            } else if is_hov {
-                painter.rect_stroke(
-                    block,
-                    Rounding::ZERO,
-                    Stroke::new(1.5, Color32::WHITE),
-                );
-            }
-
-            let inner_w = block.width() - 12.0;
-            let inner_h = block.height() - 8.0;
-            if inner_w >= 26.0 && inner_h >= 16.0 {
-                let node = &report.nodes[tile.node_id as usize];
-                let font = egui::FontId::monospace(10.5);
-                let size_str = format_bytes(node.size);
-
-                if inner_h >= 30.0 {
-                    if let Some(fitted_name) = Self::fit_text_with_ellipsis(ui, &node.name, &font, inner_w) {
-                        let g1 = ui.fonts(|f| f.layout_no_wrap(fitted_name, font.clone(), Color32::WHITE));
-                        let p1 = Pos2::new(block.left() + 6.0, block.top() + 5.0);
-                        painter.galley(p1, g1, Color32::WHITE);
-
-                        if let Some(fitted_sz) = Self::fit_text_with_ellipsis(ui, &size_str, &font, inner_w) {
-                            let g2 = ui.fonts(|f| {
-                                f.layout_no_wrap(
-                                    fitted_sz,
-                                    font.clone(),
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 195),
-                                )
-                            });
-                            let p2 = Pos2::new(block.left() + 6.0, block.top() + 19.0);
-                            painter.galley(
-                                p2,
-                                g2,
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 195),
-                            );
-                        }
-                    }
+                let block = if tile.rect.width() > 6.0 && tile.rect.height() > 6.0 {
+                    tile.rect.shrink(1.0)
                 } else {
-                    let combined = format!("{} ({})", node.name, size_str);
-                    let chosen = Self::fit_text_with_ellipsis(ui, &combined, &font, inner_w)
-                        .or_else(|| Self::fit_text_with_ellipsis(ui, &node.name, &font, inner_w));
-                    if let Some(label) = chosen {
-                        let g = ui.fonts(|f| f.layout_no_wrap(label, font, Color32::WHITE));
-                        let pos = Pos2::new(block.left() + 6.0, block.top() + 4.0);
-                        painter.galley(pos, g, Color32::WHITE);
+                    tile.rect
+                };
+
+                let fill_color = if ext_match {
+                    tile.color
+                } else {
+                    Color32::from_rgb(tile.color.r() / 4, tile.color.g() / 4, tile.color.b() / 4)
+                };
+
+                painter.rect_filled(block, Rounding::ZERO, fill_color);
+
+                if block.width() > 6.0 && block.height() > 6.0 && ext_match {
+                    let top_band = Rect::from_min_max(
+                        block.min,
+                        Pos2::new(
+                            block.right(),
+                            (block.top() + block.height() * 0.45).min(block.bottom()),
+                        ),
+                    );
+                    painter.rect_filled(
+                        top_band,
+                        Rounding::ZERO,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                    );
+                    painter.rect_stroke(
+                        block,
+                        Rounding::ZERO,
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+                    );
+                }
+
+                if selected || active {
+                    painter.rect_stroke(
+                        block,
+                        Rounding::ZERO,
+                        Stroke::new(2.0, Color32::WHITE),
+                    );
+                } else if active_ext.is_some() && ext_match {
+                    painter.rect_stroke(
+                        block,
+                        Rounding::ZERO,
+                        Stroke::new(1.5, Color32::WHITE),
+                    );
+                } else if is_hov {
+                    painter.rect_stroke(
+                        block,
+                        Rounding::ZERO,
+                        Stroke::new(1.5, Color32::WHITE),
+                    );
+                }
+
+                let inner_w = block.width() - 12.0;
+                let inner_h = block.height() - 8.0;
+                if inner_w >= 26.0 && inner_h >= 16.0 {
+                    let node = &report_ref.nodes[tile.node_id as usize];
+                    let font = egui::FontId::monospace(10.5);
+                    let size_str = format_bytes(node.size);
+                    let fg = if ext_match {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 95)
+                    };
+
+                    if inner_h >= 30.0 {
+                        if let Some(fitted_name) =
+                            Self::fit_text_with_ellipsis(ui, &node.name, &font, inner_w)
+                        {
+                            let g1 = ui.fonts(|f| f.layout_no_wrap(fitted_name, font.clone(), fg));
+                            let p1 = Pos2::new(block.left() + 6.0, block.top() + 5.0);
+                            painter.galley(p1, g1, fg);
+
+                            if let Some(fitted_sz) =
+                                Self::fit_text_with_ellipsis(ui, &size_str, &font, inner_w)
+                            {
+                                let fg_sub = if ext_match {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 195)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 70)
+                                };
+                                let g2 = ui.fonts(|f| {
+                                    f.layout_no_wrap(fitted_sz, font.clone(), fg_sub)
+                                });
+                                let p2 = Pos2::new(block.left() + 6.0, block.top() + 19.0);
+                                painter.galley(p2, g2, fg_sub);
+                            }
+                        }
+                    } else {
+                        let combined = format!("{} ({})", node.name, size_str);
+                        let chosen = Self::fit_text_with_ellipsis(ui, &combined, &font, inner_w)
+                            .or_else(|| Self::fit_text_with_ellipsis(ui, &node.name, &font, inner_w));
+                        if let Some(label) = chosen {
+                            let g = ui.fonts(|f| f.layout_no_wrap(label, font, fg));
+                            let pos = Pos2::new(block.left() + 6.0, block.top() + 4.0);
+                            painter.galley(pos, g, fg);
+                        }
                     }
                 }
             }
         }
 
         let resp = ui.interact(avail, ui.id().with("treemap_canvas"), Sense::click());
+        if resp.secondary_clicked()
+            || (resp.hovered() && ui.input(|i| i.pointer.secondary_pressed()))
+        {
+            self.context_node = hovered_node_id;
+            if let Some(nid) = hovered_node_id {
+                self.reveal_in_tree(nid);
+            }
+        }
+
         let mut clicked_node: Option<(u32, bool)> = None;
         if let Some(nid) = hovered_node_id {
-            let node = &report.nodes[nid as usize];
-            let rel = report.node_rel_path(nid);
+            let report_ref = self.report.as_ref().unwrap();
+            let node = &report_ref.nodes[nid as usize];
+            let rel = report_ref.node_rel_path(nid);
             let cat = if node.is_dir {
                 "Folder"
             } else {
                 category_name(node.ext())
             };
             resp.clone().on_hover_text(format!(
-                "{rel}\n{} · {cat}\nClick: Select & locate in tree · Double-click: Zoom",
+                "{rel}\n{} · {cat}\nClick: Select · Right-click: Actions · Double-click: Zoom",
                 format_bytes(node.size)
             ));
 
@@ -815,6 +952,71 @@ impl QuotaApp {
                 clicked_node = Some((nid, true));
             } else if resp.clicked() {
                 clicked_node = Some((nid, false));
+            }
+        }
+
+        if let Some(ctx_nid) = self.context_node {
+            let mut action_log: Option<String> = None;
+            {
+                let report_ref = self.report.as_ref().unwrap();
+                let selected_nodes = &mut self.selected_nodes;
+                let expanded_dirs = &mut self.expanded_dirs;
+                let zoom_node_id = &mut self.zoom_node_id;
+                let active_node = &mut self.active_node;
+                let ext_filter = &mut self.ext_filter;
+
+                resp.context_menu(|ui| {
+                    if let Some(node) = report_ref.nodes.get(ctx_nid as usize) {
+                        let full = report_ref.node_path(ctx_nid);
+                        if ui.button("Open in Explorer").clicked() {
+                            reveal_in_explorer(&full);
+                            action_log = Some(format!("Opened in Explorer: {}", full.display()));
+                            ui.close_menu();
+                        }
+                        if ui.button("Copy Full Path").clicked() {
+                            ui.ctx().copy_text(full.display().to_string());
+                            action_log = Some(format!("Copied path: {}", full.display()));
+                            ui.close_menu();
+                        }
+                        if node.is_dir {
+                            if ui.button("Zoom Into Folder").clicked() {
+                                *zoom_node_id = ctx_nid;
+                                expanded_dirs.insert(ctx_nid);
+                                *active_node = Some(ctx_nid);
+                                ui.close_menu();
+                            }
+                        } else if !node.ext().is_empty() {
+                            let ext_l = node.ext().to_ascii_lowercase();
+                            if ui.button(format!("Highlight .{ext_l} Files")).clicked() {
+                                *ext_filter = Some(ext_l);
+                                ui.close_menu();
+                            }
+                        }
+                        if ext_filter.is_some() && ui.button("Clear Extension Highlight").clicked() {
+                            *ext_filter = None;
+                            ui.close_menu();
+                        }
+                        if node.parent != NO_PARENT {
+                            let lbl = if selected_nodes.contains(&ctx_nid) {
+                                "Deselect Item"
+                            } else {
+                                "Select Item"
+                            };
+                            if ui.button(lbl).clicked() {
+                                if selected_nodes.contains(&ctx_nid) {
+                                    selected_nodes.remove(&ctx_nid);
+                                } else {
+                                    selected_nodes.insert(ctx_nid);
+                                }
+                                *active_node = Some(ctx_nid);
+                                ui.close_menu();
+                            }
+                        }
+                    }
+                });
+            }
+            if let Some(msg) = action_log {
+                self.push_log(msg);
             }
         }
 
@@ -966,6 +1168,7 @@ impl eframe::App for QuotaApp {
                         &mut self.tab,
                         &[
                             (ViewTab::Treemap, "Treemap".to_string()),
+                            (ViewTab::Extensions, "Extensions".to_string()),
                             (ViewTab::LargeFiles, "Large Files".to_string()),
                             (ViewTab::Duplicates, "Duplicates".to_string()),
                         ],
@@ -1051,7 +1254,7 @@ impl eframe::App for QuotaApp {
                         )
                         .clicked()
                         {
-                            self.start_delete_selected();
+                            self.prepare_delete_selected();
                         }
 
                         if sel_count > 0
@@ -1072,9 +1275,10 @@ impl eframe::App for QuotaApp {
                     let mono = egui::FontId::monospace(11.5);
                     if self.busy {
                         if let Some(c) = &self.counters {
-                            let f = c.files.load(Ordering::Relaxed);
-                            let d = c.dirs.load(Ordering::Relaxed);
-                            let b = c.bytes.load(Ordering::Relaxed);
+                            let c_cancel = Arc::clone(c);
+                            let f = c_cancel.files.load(Ordering::Relaxed);
+                            let d = c_cancel.dirs.load(Ordering::Relaxed);
+                            let b = c_cancel.bytes.load(Ordering::Relaxed);
                             ui.label(
                                 egui::RichText::new(format!(
                                     "{}   {f} files · {d} dirs · {}",
@@ -1084,6 +1288,15 @@ impl eframe::App for QuotaApp {
                                 .font(mono)
                                 .color(Color32::WHITE),
                             );
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                ui.add_space(16.0);
+                                if Self::ui_button(ui, "Cancel", BtnStyle::Outline, true, 22.0)
+                                    .clicked()
+                                {
+                                    c_cancel.request_cancel();
+                                    self.busy_label = "Cancelling scan...".to_string();
+                                }
+                            });
                         } else {
                             ui.label(
                                 egui::RichText::new(&self.busy_label)
@@ -1113,18 +1326,33 @@ impl eframe::App for QuotaApp {
                             .font(mono)
                             .color(Color32::from_rgb(180, 180, 180)),
                         );
-                        if self.zoom_node_id != 0 {
+                        if self.zoom_node_id != 0 || self.ext_filter.is_some() {
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                 ui.add_space(16.0);
-                                if Self::ui_button(ui, "Zoom Out", BtnStyle::Ghost, true, 24.0)
-                                    .clicked()
-                                {
-                                    let p = report.nodes[self.zoom_node_id as usize].parent;
-                                    self.zoom_node_id = if p == NO_PARENT { 0 } else { p };
+                                if self.zoom_node_id != 0 {
+                                    if Self::ui_button(ui, "Zoom Out", BtnStyle::Ghost, true, 24.0)
+                                        .clicked()
+                                    {
+                                        let p = report.nodes[self.zoom_node_id as usize].parent;
+                                        self.zoom_node_id = if p == NO_PARENT { 0 } else { p };
+                                    }
+                                    if Self::ui_button(ui, "Root", BtnStyle::Ghost, true, 24.0)
+                                        .clicked()
+                                    {
+                                        self.zoom_node_id = 0;
+                                    }
                                 }
-                                if Self::ui_button(ui, "Root", BtnStyle::Ghost, true, 24.0).clicked()
-                                {
-                                    self.zoom_node_id = 0;
+                                if let Some(ext) = self.ext_filter.clone() {
+                                    let lbl = if ext.is_empty() {
+                                        "Clear Highlight (no ext)".to_string()
+                                    } else {
+                                        format!("Clear .{ext}")
+                                    };
+                                    if Self::ui_button(ui, &lbl, BtnStyle::Ghost, true, 24.0)
+                                        .clicked()
+                                    {
+                                        self.ext_filter = None;
+                                    }
                                 }
                             });
                         }
@@ -1306,6 +1534,23 @@ impl eframe::App for QuotaApp {
                                             } else if name_resp.clicked() {
                                                 *active_node = Some(nid);
                                             }
+                                            name_resp.context_menu(|ui| {
+                                                let full = report_ref.node_path(nid);
+                                                if ui.button("Open in Explorer").clicked() {
+                                                    reveal_in_explorer(&full);
+                                                    ui.close_menu();
+                                                }
+                                                if ui.button("Copy Full Path").clicked() {
+                                                    ui.ctx().copy_text(full.display().to_string());
+                                                    ui.close_menu();
+                                                }
+                                                if node.is_dir && ui.button("Zoom Into Folder").clicked() {
+                                                    *zoom_node_id = nid;
+                                                    expanded_dirs.insert(nid);
+                                                    *active_node = Some(nid);
+                                                    ui.close_menu();
+                                                }
+                                            });
                                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                                 ui.add_space(12.0);
                                                 ui.label(
@@ -1333,63 +1578,165 @@ impl eframe::App for QuotaApp {
                             map_ui.set_clip_rect(right_rect);
                             self.draw_treemap_panel(&mut map_ui, right_rect.shrink(4.0));
                         }
-                        ViewTab::LargeFiles => {
-                            let report_ref = self.report.as_ref().unwrap();
-                            work_ui.horizontal(|ui| {
-                                ui.add_space(16.0);
-                                ui.label(
-                                    egui::RichText::new("Filter path:")
-                                        .size(12.0)
-                                        .color(Color32::from_rgb(163, 163, 163)),
-                                );
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.search_filter)
-                                        .desired_width(260.0),
-                                );
-                            });
-                            Self::draw_hline(&mut work_ui, Color32::from_rgb(24, 24, 24));
-                            let needle = self.search_filter.to_ascii_lowercase();
-                            egui::ScrollArea::vertical().id_salt("large_scroll").show(&mut work_ui, |ui| {
-                                let mut shown = 0usize;
-                                for &fid in &report_ref.largest_files {
-                                    let node = &report_ref.nodes[fid as usize];
-                                    let rel = report_ref.node_rel_path(fid);
-                                    if !needle.is_empty() && !rel.to_ascii_lowercase().contains(&needle) {
-                                        continue;
-                                    }
-                                    shown += 1;
-                                    if shown > 500 {
-                                        break;
-                                    }
-                                    ui.horizontal(|ui| {
-                                        ui.add_space(16.0);
-                                        let mut checked = self.selected_nodes.contains(&fid);
-                                        if ui.checkbox(&mut checked, "").changed() {
-                                            if checked {
-                                                self.selected_nodes.insert(fid);
-                                            } else {
-                                                self.selected_nodes.remove(&fid);
-                                            }
-                                        }
-                                        ui.label(
-                                            egui::RichText::new(format!("{:>10}", format_bytes(node.size)))
-                                                .monospace()
-                                                .size(12.0)
-                                                .color(Color32::WHITE),
-                                        );
-                                        ui.add_space(12.0);
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(rel)
+                        ViewTab::Extensions => {
+                            let mut switch_treemap: Option<String> = None;
+                            let mut select_ext: Option<String> = None;
+                            {
+                                let report_ref = self.report.as_ref().unwrap();
+                                let total_bytes = report_ref.total_bytes.max(1);
+                                egui::ScrollArea::vertical().id_salt("ext_scroll").show(&mut work_ui, |ui| {
+                                    for st in report_ref.extensions.iter().take(250) {
+                                        let pct = (st.total_bytes as f64 / total_bytes as f64) * 100.0;
+                                        let ext_display = if st.ext.is_empty() {
+                                            "(no ext)".to_string()
+                                        } else {
+                                            format!(".{}", st.ext)
+                                        };
+                                        let is_hl = self.ext_filter.as_deref() == Some(st.ext.as_ref());
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(16.0);
+                                            let (sq, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                                            ui.painter().rect_filled(sq, Rounding::ZERO, category_color(&st.ext));
+                                            ui.add_space(6.0);
+                                            ui.label(
+                                                egui::RichText::new(format!("{:<12}", ext_display))
                                                     .monospace()
                                                     .size(12.0)
-                                                    .color(Color32::from_rgb(212, 212, 212)),
-                                            )
-                                            .truncate(),
-                                        );
-                                    });
+                                                    .color(if is_hl { Color32::WHITE } else { Color32::from_rgb(228, 228, 228) }),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(format!("{:<18}", st.category))
+                                                    .size(11.5)
+                                                    .color(Color32::from_rgb(150, 150, 150)),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{:>7} files  ·  {:>10} ({pct:.1}%)",
+                                                    st.file_count,
+                                                    format_bytes(st.total_bytes)
+                                                ))
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(Color32::from_rgb(200, 200, 200)),
+                                            );
+                                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                                ui.add_space(16.0);
+                                                if Self::ui_button(ui, "Select", BtnStyle::Ghost, true, 22.0).clicked() {
+                                                    select_ext = Some(st.ext.to_string());
+                                                }
+                                                let hl_lbl = if is_hl { "Highlighted" } else { "Highlight" };
+                                                if Self::ui_button(
+                                                    ui,
+                                                    hl_lbl,
+                                                    if is_hl { BtnStyle::ActiveOutline } else { BtnStyle::Ghost },
+                                                    true,
+                                                    22.0,
+                                                )
+                                                .clicked()
+                                                {
+                                                    switch_treemap = Some(st.ext.to_string());
+                                                }
+                                            });
+                                        });
+                                    }
+                                });
+                            }
+                            if let Some(ext) = switch_treemap {
+                                self.ext_filter = Some(ext);
+                                self.tab = ViewTab::Treemap;
+                            }
+                            if let Some(ext) = select_ext {
+                                if let Some(report_ref) = &self.report {
+                                    for &fid in &report_ref.largest_files {
+                                        let node_ext = report_ref.nodes[fid as usize].ext();
+                                        if (ext.is_empty() && node_ext.is_empty())
+                                            || (!ext.is_empty() && node_ext.eq_ignore_ascii_case(&ext))
+                                        {
+                                            self.selected_nodes.insert(fid);
+                                        }
+                                    }
                                 }
-                            });
+                            }
+                        }
+                        ViewTab::LargeFiles => {
+                            let mut log_msg: Option<String> = None;
+                            {
+                                let report_ref = self.report.as_ref().unwrap();
+                                work_ui.horizontal(|ui| {
+                                    ui.add_space(16.0);
+                                    ui.label(
+                                        egui::RichText::new("Filter path:")
+                                            .size(12.0)
+                                            .color(Color32::from_rgb(163, 163, 163)),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.search_filter)
+                                            .desired_width(260.0),
+                                    );
+                                });
+                                Self::draw_hline(&mut work_ui, Color32::from_rgb(24, 24, 24));
+                                let needle = self.search_filter.to_ascii_lowercase();
+                                let selected_nodes = &mut self.selected_nodes;
+                                egui::ScrollArea::vertical().id_salt("large_scroll").show(&mut work_ui, |ui| {
+                                    let mut shown = 0usize;
+                                    for &fid in &report_ref.largest_files {
+                                        let node = &report_ref.nodes[fid as usize];
+                                        let rel = report_ref.node_rel_path(fid);
+                                        if !needle.is_empty() && !rel.to_ascii_lowercase().contains(&needle) {
+                                            continue;
+                                        }
+                                        shown += 1;
+                                        if shown > 500 {
+                                            break;
+                                        }
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(16.0);
+                                            let mut checked = selected_nodes.contains(&fid);
+                                            if ui.checkbox(&mut checked, "").changed() {
+                                                if checked {
+                                                    selected_nodes.insert(fid);
+                                                } else {
+                                                    selected_nodes.remove(&fid);
+                                                }
+                                            }
+                                            ui.label(
+                                                egui::RichText::new(format!("{:>10}", format_bytes(node.size)))
+                                                    .monospace()
+                                                    .size(12.0)
+                                                    .color(Color32::WHITE),
+                                            );
+                                            ui.add_space(12.0);
+                                            let lbl_resp = ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(rel)
+                                                        .monospace()
+                                                        .size(12.0)
+                                                        .color(Color32::from_rgb(212, 212, 212)),
+                                                )
+                                                .truncate()
+                                                .sense(Sense::click()),
+                                            );
+                                            lbl_resp.context_menu(|ui| {
+                                                let full = report_ref.node_path(fid);
+                                                if ui.button("Open in Explorer").clicked() {
+                                                    reveal_in_explorer(&full);
+                                                    log_msg = Some(format!("Opened in Explorer: {}", full.display()));
+                                                    ui.close_menu();
+                                                }
+                                                if ui.button("Copy Full Path").clicked() {
+                                                    ui.ctx().copy_text(full.display().to_string());
+                                                    log_msg = Some(format!("Copied path: {}", full.display()));
+                                                    ui.close_menu();
+                                                }
+                                            });
+                                        });
+                                    }
+                                });
+                            }
+                            if let Some(msg) = log_msg {
+                                self.push_log(msg);
+                            }
                         }
                         ViewTab::Duplicates => {
                             if let Some(dup) = &self.dup_report {
@@ -1403,6 +1750,7 @@ impl eframe::App for QuotaApp {
                                     });
                                 } else {
                                     let report_ref = self.report.as_ref().unwrap();
+                                    let selected_nodes = &mut self.selected_nodes;
                                     egui::ScrollArea::vertical().id_salt("dup_scroll").show(&mut work_ui, |ui| {
                                         for g in dup.groups.iter().take(300) {
                                             ui.add_space(8.0);
@@ -1425,20 +1773,34 @@ impl eframe::App for QuotaApp {
                                                 let rel = report_ref.node_rel_path(nid);
                                                 ui.horizontal(|ui| {
                                                     ui.add_space(32.0);
-                                                    let mut checked = self.selected_nodes.contains(&nid);
+                                                    let mut checked = selected_nodes.contains(&nid);
                                                     if ui.checkbox(&mut checked, "").changed() {
                                                         if checked {
-                                                            self.selected_nodes.insert(nid);
+                                                            selected_nodes.insert(nid);
                                                         } else {
-                                                            self.selected_nodes.remove(&nid);
+                                                            selected_nodes.remove(&nid);
                                                         }
                                                     }
-                                                    ui.label(
-                                                        egui::RichText::new(rel)
-                                                            .monospace()
-                                                            .size(11.5)
-                                                            .color(Color32::from_rgb(180, 180, 180)),
+                                                    let lbl_resp = ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(rel)
+                                                                .monospace()
+                                                                .size(11.5)
+                                                                .color(Color32::from_rgb(180, 180, 180)),
+                                                        )
+                                                        .sense(Sense::click()),
                                                     );
+                                                    lbl_resp.context_menu(|ui| {
+                                                        let full = report_ref.node_path(nid);
+                                                        if ui.button("Open in Explorer").clicked() {
+                                                            reveal_in_explorer(&full);
+                                                            ui.close_menu();
+                                                        }
+                                                        if ui.button("Copy Full Path").clicked() {
+                                                            ui.ctx().copy_text(full.display().to_string());
+                                                            ui.close_menu();
+                                                        }
+                                                    });
                                                 });
                                             }
                                         }
@@ -1496,5 +1858,132 @@ impl eframe::App for QuotaApp {
                         });
                 }
             });
+
+        if self.pending_delete.is_some() {
+            let mut confirm_items: Option<Vec<(PathBuf, u64, bool)>> = None;
+            let mut cancel_modal = false;
+            let mut exclude_protected = false;
+
+            egui::Window::new("confirm_delete")
+                .id(egui::Id::new("confirm_delete_modal"))
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .frame(
+                    egui::Frame::none()
+                        .fill(Color32::BLACK)
+                        .stroke(Stroke::new(1.0, Color32::WHITE))
+                        .inner_margin(20.0),
+                )
+                .show(ctx, |ui| {
+                    let pending = self.pending_delete.as_ref().unwrap();
+                    ui.set_min_width(420.0);
+                    ui.set_max_width(520.0);
+
+                    let heading = if pending.protected_warnings.is_empty() {
+                        "Confirm Deletion"
+                    } else {
+                        "SYSTEM FILE WARNING"
+                    };
+                    ui.label(
+                        egui::RichText::new(heading)
+                            .size(16.0)
+                            .color(Color32::WHITE)
+                            .strong(),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} item{} ({}) · Mode: {}",
+                            pending.items.len(),
+                            if pending.items.len() == 1 { "" } else { "s" },
+                            format_bytes(pending.total_bytes),
+                            if self.permanent_delete {
+                                "Permanent Delete"
+                            } else {
+                                "Recycle Bin"
+                            }
+                        ))
+                        .monospace()
+                        .size(12.0)
+                        .color(Color32::from_rgb(212, 212, 212)),
+                    );
+
+                    if !pending.protected_warnings.is_empty() {
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Critical OS files/folders detected. Deleting them can break Windows:",
+                            )
+                            .size(12.0)
+                            .color(Color32::WHITE),
+                        );
+                        ui.add_space(6.0);
+                        for (path, reason) in pending.protected_warnings.iter().take(6) {
+                            ui.label(
+                                egui::RichText::new(format!("• {path}  [{reason}]"))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(180, 180, 180)),
+                            );
+                        }
+                    }
+
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        if Self::ui_button(ui, "Cancel", BtnStyle::Outline, true, 30.0).clicked() {
+                            cancel_modal = true;
+                        }
+                        if !pending.protected_warnings.is_empty()
+                            && pending.protected_warnings.len() < pending.items.len()
+                        {
+                            ui.add_space(6.0);
+                            if Self::ui_button(
+                                ui,
+                                "Exclude System Paths",
+                                BtnStyle::Outline,
+                                true,
+                                30.0,
+                            )
+                            .clicked()
+                            {
+                                exclude_protected = true;
+                            }
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if Self::ui_button(
+                                ui,
+                                "Confirm Delete",
+                                BtnStyle::Primary,
+                                true,
+                                30.0,
+                            )
+                            .clicked()
+                            {
+                                confirm_items = Some(pending.items.clone());
+                            }
+                        });
+                    });
+                });
+
+            if cancel_modal {
+                self.pending_delete = None;
+            } else if exclude_protected {
+                if let Some(mut pending) = self.pending_delete.take() {
+                    pending
+                        .items
+                        .retain(|(p, _, _)| is_protected_system_path(p).is_none());
+                    pending.protected_warnings.clear();
+                    pending.total_bytes = pending.items.iter().map(|(_, s, _)| *s).sum();
+                    if !pending.items.is_empty() {
+                        self.pending_delete = Some(pending);
+                    }
+                }
+            } else if let Some(items) = confirm_items {
+                self.pending_delete = None;
+                self.execute_delete(items);
+            }
+        }
     }
 }

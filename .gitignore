@@ -10,3 +10,4 @@ rust/target/
 target/
 *.exe
 /public/assets/aistudio
+/.aistudio/artifacts

@@ -1,27 +1,166 @@
 @echo off
-setlocal EnableExtensions
-:: Constant reminder: ALWAYS regenerate and sync build_quota.bat and rust/build_quota.bat whenever any file in rust/ changes.
+setlocal EnableExtensions EnableDelayedExpansion
+REM Constant reminder: ALWAYS regenerate and sync build_quota.bat and rust/build_quota.bat whenever any file in rust/ changes.
 
-set "SCRIPT_DIR=%~dp0"
-if "%SCRIPT_DIR:~-1%"=="\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"
+title Quota - Regenerative Release Builder
+echo.
+echo ============================================================
+echo   Quota - Regenerative Rust Builder
+echo ============================================================
+echo.
 
-if exist "%SCRIPT_DIR%\package.json" (
-  set "WORKDIR=%SCRIPT_DIR%\rust"
-) else if exist "%SCRIPT_DIR%\Cargo.toml" (
-  set "WORKDIR=%SCRIPT_DIR%"
-) else (
-  set "WORKDIR=%SCRIPT_DIR%\quota-build"
+set "BUILD_DIR=%~dp0rust"
+if exist "%~dp0Cargo.toml" set "BUILD_DIR=%~dp0"
+if "%BUILD_DIR:~-1%"=="\" set "BUILD_DIR=%BUILD_DIR:~0,-1%"
+
+if not exist "%BUILD_DIR%" mkdir "%BUILD_DIR%"
+if errorlevel 1 (
+    echo [ERROR] Could not create build directory "%BUILD_DIR%".
+    goto :fail
 )
 
-if not exist "%WORKDIR%\src" mkdir "%WORKDIR%\src"
-if not exist "%WORKDIR%\assets" mkdir "%WORKDIR%\assets"
-
-echo Syncing Quota Rust project files...
+echo [1/4] Syncing and regenerating Rust workspace in "%BUILD_DIR%"...
 set "QUOTA_BAT=%~f0"
-set "QUOTA_WORKDIR=%WORKDIR%"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$self=[IO.File]::ReadAllText($env:QUOTA_BAT,[Text.Encoding]::UTF8);$utf8=[Text.UTF8Encoding]::new($false);$p1='
+set "QUOTA_DEST=%BUILD_DIR%"
+powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand JABFAHIAcgBvAHIAQQBjAHQAaQBvAG4AUAByAGUAZgBlAHIAZQBuAGMAZQAgAD0AIAAnAFMAdABvAHAAJwAKACQAYgBhAHQAUABhAHQAaAAgAD0AIAAkAGUAbgB2ADoAUQBVAE8AVABBAF8AQgBBAFQACgAkAGQAZQBzAHQAIAA9ACAAJABlAG4AdgA6AFEAVQBPAFQAQQBfAEQARQBTAFQACgAkAGIAYQB0ACAAPQAgAFsAUwB5AHMAdABlAG0ALgBJAE8ALgBGAGkAbABlAF0AOgA6AFIAZQBhAGQAQQBsAGwAVABlAHgAdAAoACQAYgBhAHQAUABhAHQAaAAsACAAWwBTAHkAcwB0AGUAbQAuAFQAZQB4AHQALgBFAG4AYwBvAGQAaQBuAGcAXQA6ADoAVQBUAEYAOAApAC4AUgBlAHAAbABhAGMAZQAoACIAYAByAGAAbgAiACwAIAAiAGAAbgAiACkACgAkAHAAMQAgAD0AIAAnACMAIwAjAF8AXwBRAFUATwBUAEEAXwAnACAAKwAgACcARgBJAEwARQBfAEIARQBHAEkATgA6ACcACgAkAHAAMgAgAD0AIAAnACMAIwAjAF8AXwBRAFUATwBUAEEAXwAnACAAKwAgACcARgBJAEwARQBfAEUATgBEADoAJwAKACQAYgAxACAAPQAgACcAIwAjACMAXwBfAFEAVQBPAFQAQQBfACcAIAArACAAJwBCADYANABfAEIARQBHAEkATgA6ACcACgAkAGIAMgAgAD0AIAAnACMAIwAjAF8AXwBRAFUATwBUAEEAXwAnACAAKwAgACcAQgA2ADQAXwBFAE4ARAA6ACcACgAKACQAaQAgAD0AIAAwAAoAdwBoAGkAbABlACAAKAAoACQAcwAgAD0AIAAkAGIAYQB0AC4ASQBuAGQAZQB4AE8AZgAoACQAcAAxACwAIAAkAGkAKQApACAALQBnAGUAIAAwACkAIAB7AAoAIAAgACAAIAAkAG4AbAAgAD0AIAAkAGIAYQB0AC4ASQBuAGQAZQB4AE8AZgAoACIAYABuACIALAAgACQAcwApAAoAIAAgACAAIABpAGYAIAAoACQAbgBsACAALQBsAHQAIAAwACkAIAB7ACAAYgByAGUAYQBrACAAfQAKACAAIAAgACAAJAByAGUAbAAgAD0AIAAkAGIAYQB0AC4AUwB1AGIAcwB0AHIAaQBuAGcAKAAkAHMAIAArACAAJABwADEALgBMAGUAbgBnAHQAaAAsACAAJABuAGwAIAAtACAAJABzACAALQAgACQAcAAxAC4ATABlAG4AZwB0AGgAKQAuAFQAcgBpAG0AKAApAAoAIAAgACAAIAAkAGUAIAA9ACAAJABiAGEAdAAuAEkAbgBkAGUAeABPAGYAKAAkAHAAMgAgACsAIAAkAHIAZQBsACwAIAAkAG4AbAApAAoAIAAgACAAIABpAGYAIAAoACQAZQAgAC0AbAB0ACAAMAApACAAewAgAHQAaAByAG8AdwAgACgAIgBNAGkAcwBzAGkAbgBnACAAZQBuAGQAIABtAGEAcgBrAGUAcgAgAGYAbwByACAAIgAgACsAIAAkAHIAZQBsACkAIAB9AAoAIAAgACAAIAAkAGIAbwBkAHkAIAA9ACAAJABiAGEAdAAuAFMAdQBiAHMAdAByAGkAbgBnACgAJABuAGwAIAArACAAMQAsACAAJABlACAALQAgACQAbgBsACAALQAgADEAKQAuAFQAcgBpAG0ARQBuAGQAKAAiAGAAcgAiACwAIAAiAGAAbgAiACkAIAArACAAIgBgAG4AIgAKACAAIAAgACAAJAB0AGEAcgBnAGUAdAAgAD0AIABbAFMAeQBzAHQAZQBtAC4ASQBPAC4AUABhAHQAaABdADoAOgBDAG8AbQBiAGkAbgBlACgAJABkAGUAcwB0ACwAIAAkAHIAZQBsAC4AUgBlAHAAbABhAGMAZQAoACcALwAnACwAIAAnAFwAJwApACkACgAgACAAIAAgACQAZABpAHIAIAA9ACAAWwBTAHkAcwB0AGUAbQAuAEkATwAuAFAAYQB0AGgAXQA6ADoARwBlAHQARABpAHIAZQBjAHQAbwByAHkATgBhAG0AZQAoACQAdABhAHIAZwBlAHQAKQAKACAAIAAgACAAaQBmACAAKAAtAG4AbwB0ACAAWwBTAHkAcwB0AGUAbQAuAEkATwAuAEQAaQByAGUAYwB0AG8AcgB5AF0AOgA6AEUAeABpAHMAdABzACgAJABkAGkAcgApACkAIAB7AAoAIAAgACAAIAAgACAAIAAgAFsAUwB5AHMAdABlAG0ALgBJAE8ALgBEAGkAcgBlAGMAdABvAHIAeQBdADoAOgBDAHIAZQBhAHQAZQBEAGkAcgBlAGMAdABvAHIAeQAoACQAZABpAHIAKQAgAHwAIABPAHUAdAAtAE4AdQBsAGwACgAgACAAIAAgAH0ACgAgACAAIAAgACQAbgBlAGUAZABXAHIAaQB0AGUAIAA9ACAAJAB0AHIAdQBlAAoAIAAgACAAIABpAGYAIAAoAFsAUwB5AHMAdABlAG0ALgBJAE8ALgBGAGkAbABlAF0AOgA6AEUAeABpAHMAdABzACgAJAB0AGEAcgBnAGUAdAApACkAIAB7AAoAIAAgACAAIAAgACAAIAAgACQAZQB4AGkAcwB0AGkAbgBnACAAPQAgAFsAUwB5AHMAdABlAG0ALgBJAE8ALgBGAGkAbABlAF0AOgA6AFIAZQBhAGQAQQBsAGwAVABlAHgAdAAoACQAdABhAHIAZwBlAHQALAAgAFsAUwB5AHMAdABlAG0ALgBUAGUAeAB0AC4ARQBuAGMAbwBkAGkAbgBnAF0AOgA6AFUAVABGADgAKQAuAFIAZQBwAGwAYQBjAGUAKAAiAGAAcgBgAG4AIgAsACAAIgBgAG4AIgApAAoAIAAgACAAIAAgACAAIAAgAGkAZgAgACgAJABlAHgAaQBzAHQAaQBuAGcAIAAtAGUAcQAgACQAYgBvAGQAeQApACAAewAgACQAbgBlAGUAZABXAHIAaQB0AGUAIAA9ACAAJABmAGEAbABzAGUAIAB9AAoAIAAgACAAIAB9AAoAIAAgACAAIABpAGYAIAAoACQAbgBlAGUAZABXAHIAaQB0AGUAKQAgAHsACgAgACAAIAAgACAAIAAgACAAWwBTAHkAcwB0AGUAbQAuAEkATwAuAEYAaQBsAGUAXQA6ADoAVwByAGkAdABlAEEAbABsAFQAZQB4AHQAKAAkAHQAYQByAGcAZQB0ACwAIAAkAGIAbwBkAHkALAAgAFsAUwB5AHMAdABlAG0ALgBUAGUAeAB0AC4AVQBUAEYAOABFAG4AYwBvAGQAaQBuAGcAXQA6ADoAbgBlAHcAKAAkAGYAYQBsAHMAZQApACkACgAgACAAIAAgACAAIAAgACAAVwByAGkAdABlAC0ASABvAHMAdAAgACgAIgAgACAAIAAgACAAIABSAGUAcwB0AG8AcgBlAGQAIAAiACAAKwAgACQAcgBlAGwAKQAKACAAIAAgACAAfQAKACAAIAAgACAAJABpACAAPQAgACQAZQAgACsAIAAkAHAAMgAuAEwAZQBuAGcAdABoAAoAfQAKAAoAJABpACAAPQAgADAACgB3AGgAaQBsAGUAIAAoACgAJABzACAAPQAgACQAYgBhAHQALgBJAG4AZABlAHgATwBmACgAJABiADEALAAgACQAaQApACkAIAAtAGcAZQAgADAAKQAgAHsACgAgACAAIAAgACQAbgBsACAAPQAgACQAYgBhAHQALgBJAG4AZABlAHgATwBmACgAIgBgAG4AIgAsACAAJABzACkACgAgACAAIAAgAGkAZgAgACgAJABuAGwAIAAtAGwAdAAgADAAKQAgAHsAIABiAHIAZQBhAGsAIAB9AAoAIAAgACAAIAAkAHIAZQBsACAAPQAgACQAYgBhAHQALgBTAHUAYgBzAHQAcgBpAG4AZwAoACQAcwAgACsAIAAkAGIAMQAuAEwAZQBuAGcAdABoACwAIAAkAG4AbAAgAC0AIAAkAHMAIAAtACAAJABiADEALgBMAGUAbgBnAHQAaAApAC4AVAByAGkAbQAoACkACgAgACAAIAAgACQAZQAgAD0AIAAkAGIAYQB0AC4ASQBuAGQAZQB4AE8AZgAoACQAYgAyACAAKwAgACQAcgBlAGwALAAgACQAbgBsACkACgAgACAAIAAgAGkAZgAgACgAJABlACAALQBsAHQAIAAwACkAIAB7ACAAdABoAHIAbwB3ACAAKAAiAE0AaQBzAHMAaQBuAGcAIABlAG4AZAAgAG0AYQByAGsAZQByACAAZgBvAHIAIAAiACAAKwAgACQAcgBlAGwAKQAgAH0ACgAgACAAIAAgACQAYgA2ADQAIAA9ACAAKAAkAGIAYQB0AC4AUwB1AGIAcwB0AHIAaQBuAGcAKAAkAG4AbAAgACsAIAAxACwAIAAkAGUAIAAtACAAJABuAGwAIAAtACAAMQApACAALQByAGUAcABsAGEAYwBlACAAJwBcAHMAJwAsACAAJwAnACkACgAgACAAIAAgACQAYgB5AHQAZQBzACAAPQAgAFsAUwB5AHMAdABlAG0ALgBDAG8AbgB2AGUAcgB0AF0AOgA6AEYAcgBvAG0AQgBhAHMAZQA2ADQAUwB0AHIAaQBuAGcAKAAkAGIANgA0ACkACgAgACAAIAAgACQAdABhAHIAZwBlAHQAIAA9ACAAWwBTAHkAcwB0AGUAbQAuAEkATwAuAFAAYQB0AGgAXQA6ADoAQwBvAG0AYgBpAG4AZQAoACQAZABlAHMAdAAsACAAJAByAGUAbAAuAFIAZQBwAGwAYQBjAGUAKAAnAC8AJwAsACAAJwBcACcAKQApAAoAIAAgACAAIAAkAGQAaQByACAAPQAgAFsAUwB5AHMAdABlAG0ALgBJAE8ALgBQAGEAdABoAF0AOgA6AEcAZQB0AEQAaQByAGUAYwB0AG8AcgB5AE4AYQBtAGUAKAAkAHQAYQByAGcAZQB0ACkACgAgACAAIAAgAGkAZgAgACgALQBuAG8AdAAgAFsAUwB5AHMAdABlAG0ALgBJAE8ALgBEAGkAcgBlAGMAdABvAHIAeQBdADoAOgBFAHgAaQBzAHQAcwAoACQAZABpAHIAKQApACAAewAKACAAIAAgACAAIAAgACAAIABbAFMAeQBzAHQAZQBtAC4ASQBPAC4ARABpAHIAZQBjAHQAbwByAHkAXQA6ADoAQwByAGUAYQB0AGUARABpAHIAZQBjAHQAbwByAHkAKAAkAGQAaQByACkAIAB8ACAATwB1AHQALQBOAHUAbABsAAoAIAAgACAAIAB9AAoAIAAgACAAIAAkAG4AZQBlAGQAVwByAGkAdABlACAAPQAgACQAdAByAHUAZQAKACAAIAAgACAAaQBmACAAKABbAFMAeQBzAHQAZQBtAC4ASQBPAC4ARgBpAGwAZQBdADoAOgBFAHgAaQBzAHQAcwAoACQAdABhAHIAZwBlAHQAKQApACAAewAKACAAIAAgACAAIAAgACAAIAAkAGMAdQByACAAPQAgAFsAUwB5AHMAdABlAG0ALgBJAE8ALgBGAGkAbABlAF0AOgA6AFIAZQBhAGQAQQBsAGwAQgB5AHQAZQBzACgAJAB0AGEAcgBnAGUAdAApAAoAIAAgACAAIAAgACAAIAAgAGkAZgAgACgAJABjAHUAcgAuAEwAZQBuAGcAdABoACAALQBlAHEAIAAkAGIAeQB0AGUAcwAuAEwAZQBuAGcAdABoACAALQBhAG4AZAAgAFsAUwB5AHMAdABlAG0ALgBMAGkAbgBxAC4ARQBuAHUAbQBlAHIAYQBiAGwAZQBdADoAOgBTAGUAcQB1AGUAbgBjAGUARQBxAHUAYQBsACgAJABjAHUAcgAsACAAJABiAHkAdABlAHMAKQApACAAewAKACAAIAAgACAAIAAgACAAIAAgACAAIAAgACQAbgBlAGUAZABXAHIAaQB0AGUAIAA9ACAAJABmAGEAbABzAGUACgAgACAAIAAgACAAIAAgACAAfQAKACAAIAAgACAAfQAKACAAIAAgACAAaQBmACAAKAAkAG4AZQBlAGQAVwByAGkAdABlACkAIAB7AAoAIAAgACAAIAAgACAAIAAgAFsAUwB5AHMAdABlAG0ALgBJAE8ALgBGAGkAbABlAF0AOgA6AFcAcgBpAHQAZQBBAGwAbABCAHkAdABlAHMAKAAkAHQAYQByAGcAZQB0ACwAIAAkAGIAeQB0AGUAcwApAAoAIAAgACAAIAAgACAAIAAgAFcAcgBpAHQAZQAtAEgAbwBzAHQAIAAoACIAIAAgACAAIAAgACAAUgBlAHMAdABvAHIAZQBkACAAIgAgACsAIAAkAHIAZQBsACkACgAgACAAIAAgAH0ACgAgACAAIAAgACQAaQAgAD0AIAAkAGUAIAArACAAJABiADIALgBMAGUAbgBnAHQAaAAKAH0A
+if errorlevel 1 (
+    echo [ERROR] Failed to extract embedded Rust sources.
+    goto :fail
+)
 
-###__QUOTA_FILE_BEGIN:Cargo.toml__###
+echo [2/4] Checking Rust toolchain...
+set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
+where cargo >nul 2>&1
+if errorlevel 1 (
+    echo       Rust not found. Installing rustup automatically...
+    where winget >nul 2>&1
+    if not errorlevel 1 (
+        winget install -e --id Rustlang.Rustup --accept-package-agreements --accept-source-agreements --silent
+        set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
+    )
+    where cargo >nul 2>&1
+    if errorlevel 1 (
+        echo       Downloading rustup-init.exe...
+        powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri 'https://win.rustup.rs/x86_64' -OutFile ($env:TEMP + '\quota_rustup_init.exe')"
+        if errorlevel 1 (
+            echo [ERROR] Could not download rustup-init.exe. Check your internet connection.
+            goto :fail
+        )
+        "%TEMP%\quota_rustup_init.exe" -y --default-toolchain stable --profile minimal
+        if errorlevel 1 (
+            echo [ERROR] rustup-init.exe failed.
+            goto :fail
+        )
+        del /q "%TEMP%\quota_rustup_init.exe" >nul 2>&1
+        set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
+    )
+)
+
+where cargo >nul 2>&1
+if errorlevel 1 (
+    echo [ERROR] cargo is still unavailable after rustup setup.
+    goto :fail
+)
+
+rustc --version >nul 2>&1
+if errorlevel 1 (
+    echo       No active default Rust toolchain detected. Installing stable...
+    rustup toolchain install stable --profile minimal
+    if errorlevel 1 (
+        echo [ERROR] Failed to install stable Rust toolchain.
+        goto :fail
+    )
+    rustup default stable
+)
+
+echo [3/4] Checking MSVC C++ Build Tools (linker)...
+set "HAS_VC="
+where link >nul 2>&1
+if not errorlevel 1 set "HAS_VC=1"
+
+if not defined HAS_VC (
+    set "VS_DIR="
+    if exist "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" (
+        for /f "usebackq delims=" %%V in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS_DIR=%%V"
+    )
+    if not defined VS_DIR if exist "%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" set "VS_DIR=%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools"
+    if not defined VS_DIR if exist "%ProgramFiles%\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" set "VS_DIR=%ProgramFiles%\Microsoft Visual Studio\2022\Community"
+    if not defined VS_DIR if exist "%ProgramFiles%\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat" set "VS_DIR=%ProgramFiles%\Microsoft Visual Studio\2022\Professional"
+    if not defined VS_DIR if exist "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" set "VS_DIR=%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise"
+
+    if defined VS_DIR if exist "!VS_DIR!\VC\Auxiliary\Build\vcvars64.bat" (
+        call "!VS_DIR!\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1
+        where link >nul 2>&1
+        if not errorlevel 1 set "HAS_VC=1"
+    )
+)
+
+if not defined HAS_VC (
+    echo       MSVC Build Tools not found. Installing VCTools automatically...
+    where winget >nul 2>&1
+    if not errorlevel 1 (
+        winget install -e --id Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended" --accept-package-agreements --accept-source-agreements
+    ) else (
+        powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri 'https://aka.ms/vs/17/release/vs_BuildTools.exe' -OutFile ($env:TEMP + '\quota_vs_buildtools.exe')"
+        if errorlevel 1 (
+            echo [ERROR] Could not download Visual Studio Build Tools installer.
+            goto :fail
+        )
+        "%TEMP%\quota_vs_buildtools.exe" --quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended
+        del /q "%TEMP%\quota_vs_buildtools.exe" >nul 2>&1
+    )
+    if exist "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" (
+        for /f "usebackq delims=" %%V in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS_DIR=%%V"
+        if defined VS_DIR if exist "!VS_DIR!\VC\Auxiliary\Build\vcvars64.bat" call "!VS_DIR!\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1
+    )
+)
+
+echo [4/4] Building Quota release binary (quota.exe)...
+pushd "%BUILD_DIR%"
+cargo build --release
+if errorlevel 1 (
+    echo       Online build failed, retrying with offline Cargo cache...
+    cargo build --release --offline
+    if errorlevel 1 (
+        popd
+        echo.
+        echo [ERROR] cargo build --release failed. See diagnostics above.
+        goto :fail
+    )
+)
+popd
+
+set "RELEASE_EXE=%BUILD_DIR%\target\release\quota.exe"
+if not exist "%RELEASE_EXE%" (
+    echo [ERROR] Build finished but "%RELEASE_EXE%" was not found.
+    goto :fail
+)
+
+set "OUT_DIR=%USERPROFILE%\Downloads"
+if not exist "%OUT_DIR%" mkdir "%OUT_DIR%" >nul 2>&1
+set "OUT_EXE=%OUT_DIR%\quota.exe"
+copy /Y "%RELEASE_EXE%" "%OUT_EXE%" >nul
+if errorlevel 1 (
+    echo [WARN] Could not copy to "%OUT_EXE%". Binary remains at "%RELEASE_EXE%".
+) else (
+    echo.
+    echo ============================================================
+    echo   SUCCESS: "%OUT_EXE%"
+    echo ============================================================
+)
+if /i not "%~1"=="--no-pause" pause
+exit /b 0
+
+:fail
+echo.
+echo ============================================================
+echo   BUILD FAILED - Review the error message above.
+echo ============================================================
+if /i not "%~1"=="--no-pause" pause
+exit /b 1
+
+REM ================== EMBEDDED REGENERATIVE PAYLOAD ==================
+###__QUOTA_FILE_BEGIN:Cargo.toml
 # Constant reminder: ALWAYS regenerate and sync build_quota.bat and rust/build_quota.bat whenever any file in rust/ changes.
 
 [package]
@@ -49,9 +188,8 @@ lto = "thin"
 codegen-units = 1
 strip = true
 panic = "abort"
-###__QUOTA_FILE_END__###
-
-###__QUOTA_FILE_BEGIN:build.rs__###
+###__QUOTA_FILE_END:Cargo.toml
+###__QUOTA_FILE_BEGIN:build.rs
 fn main() {
     println!("cargo:rerun-if-changed=assets/icon.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
@@ -60,9 +198,8 @@ fn main() {
         res.compile().expect("Failed to compile Windows icon resource");
     }
 }
-###__QUOTA_FILE_END__###
-
-###__QUOTA_FILE_BEGIN:src/main.rs__###
+###__QUOTA_FILE_END:build.rs
+###__QUOTA_FILE_BEGIN:src/main.rs
 // Constant reminder: ALWAYS regenerate and sync build_quota.bat and rust/build_quota.bat whenever any file in rust/ changes.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -182,14 +319,15 @@ fn main() {
         Box::new(|cc| Ok(Box::new(gui::QuotaApp::new(cc)))),
     );
 }
-###__QUOTA_FILE_END__###
-
-###__QUOTA_FILE_BEGIN:src/scanner.rs__###
+###__QUOTA_FILE_END:src/main.rs
+###__QUOTA_FILE_BEGIN:src/scanner.rs
 // Constant reminder: ALWAYS regenerate and sync build_quota.bat and rust/build_quota.bat whenever any file in rust/ changes.
 
+use crate::treemap::category_name;
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 pub const NO_PARENT: u32 = u32::MAX;
@@ -225,15 +363,26 @@ impl FsNode {
 }
 
 #[derive(Clone, Debug)]
+pub struct ExtensionStat {
+    pub ext: Box<str>,
+    pub category: &'static str,
+    pub file_count: u32,
+    pub total_bytes: u64,
+}
+
+#[derive(Clone, Debug)]
 pub struct ScanReport {
     pub root: PathBuf,
     pub nodes: Vec<FsNode>,
     pub largest_files: Vec<u32>,
+    pub extensions: Vec<ExtensionStat>,
     pub total_bytes: u64,
     pub total_files: u64,
     pub total_dirs: u64,
     pub skipped_entries: u64,
     pub duration_ms: u64,
+    pub scan_engine: &'static str,
+    pub cancelled: bool,
 }
 
 impl ScanReport {
@@ -275,6 +424,7 @@ pub struct ScanCounters {
     pub files: AtomicU64,
     pub dirs: AtomicU64,
     pub bytes: AtomicU64,
+    pub cancel: AtomicBool,
 }
 
 impl ScanCounters {
@@ -283,8 +433,68 @@ impl ScanCounters {
             files: AtomicU64::new(0),
             dirs: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
+            cancel: AtomicBool::new(false),
         }
     }
+
+    #[inline]
+    pub fn request_cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
+
+pub fn is_protected_system_path(path: &Path) -> Option<&'static str> {
+    let normalized = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let trimmed = normalized.trim_end_matches('\\');
+
+    if trimmed.len() <= 3 && trimmed.ends_with(':') {
+        return Some("Drive root directory");
+    }
+
+    let protected_segments = [
+        ("\\windows\\system32", "Windows System32 directory"),
+        ("\\windows\\syswow64", "Windows SysWOW64 directory"),
+        ("\\windows\\winsxs", "Windows WinSxS component store"),
+        ("\\windows\\boot", "Windows Boot files"),
+        ("\\windows\\servicing", "Windows Servicing store"),
+        ("\\program files\\windowsapps", "WindowsApps system directory"),
+        ("\\system volume information", "System Volume Information"),
+        ("\\$recycle.bin", "System Recycle Bin folder"),
+        ("\\boot\\bcd", "Boot Configuration Data"),
+    ];
+    for (seg, reason) in protected_segments {
+        if trimmed.contains(seg) {
+            return Some(reason);
+        }
+    }
+
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "pagefile.sys"
+                | "hiberfil.sys"
+                | "swapfile.sys"
+                | "bootmgr"
+                | "bootnxt"
+                | "ntldr"
+                | "$mft"
+        ) {
+            return Some("Critical Windows system file");
+        }
+        if lower == "windows" && trimmed.ends_with(":\\windows") {
+            return Some("Windows OS root folder");
+        }
+    }
+    None
 }
 
 struct RawFile {
@@ -356,7 +566,7 @@ mod win_fast {
         ) -> i32;
     }
 
-    fn to_wide(s: &str) -> Vec<u16> {
+    pub fn to_wide(s: &str) -> Vec<u16> {
         std::ffi::OsStr::new(s)
             .encode_wide()
             .chain(std::iter::once(0))
@@ -464,6 +674,705 @@ mod win_fast {
     }
 }
 
+#[cfg(windows)]
+mod ntfs_mft {
+    use super::{win_fast::to_wide, FsNode, ScanCounters, NO_PARENT};
+    use rayon::prelude::*;
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::sync::atomic::Ordering;
+
+    const INVALID_HANDLE_VALUE: isize = -1;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+    const FILE_BEGIN: u32 = 0;
+    const FSCTL_GET_NTFS_VOLUME_DATA: u32 = 0x0009_0064;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    #[repr(C)]
+    struct NtfsVolumeDataBuffer {
+        volume_serial_number: i64,
+        number_sectors: i64,
+        total_clusters: i64,
+        free_clusters: i64,
+        total_reserved: i64,
+        bytes_per_sector: u32,
+        bytes_per_cluster: u32,
+        bytes_per_file_record_segment: u32,
+        clusters_per_file_record_segment: u32,
+        mft_valid_data_length: i64,
+        mft_start_lcn: i64,
+        mft2_start_lcn: i64,
+        mft_zone_start: i64,
+        mft_zone_end: i64,
+    }
+
+    extern "system" {
+        fn GetVolumeInformationW(
+            lp_root_path_name: *const u16,
+            lp_volume_name_buffer: *mut u16,
+            n_volume_name_size: u32,
+            lp_volume_serial_number: *mut u32,
+            lp_maximum_component_length: *mut u32,
+            lp_file_system_flags: *mut u32,
+            lp_file_system_name_buffer: *mut u16,
+            n_file_system_name_size: u32,
+        ) -> i32;
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const std::ffi::c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: isize,
+        ) -> isize;
+        fn DeviceIoControl(
+            h_device: isize,
+            dw_io_control_code: u32,
+            lp_in_buffer: *const std::ffi::c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut std::ffi::c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+        fn SetFilePointerEx(
+            h_file: isize,
+            li_distance_to_move: i64,
+            lp_new_file_pointer: *mut i64,
+            dw_move_method: u32,
+        ) -> i32;
+        fn ReadFile(
+            h_file: isize,
+            lp_buffer: *mut u8,
+            n_number_of_bytes_to_read: u32,
+            lp_number_of_bytes_read: *mut u32,
+            lp_overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    struct VolumeHandle(isize);
+    impl Drop for VolumeHandle {
+        fn drop(&mut self) {
+            if self.0 != INVALID_HANDLE_VALUE && self.0 != 0 {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn u16_le(b: &[u8], off: usize) -> u16 {
+        u16::from_le_bytes([b[off], b[off + 1]])
+    }
+
+    #[inline]
+    fn u32_le(b: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+    }
+
+    #[inline]
+    fn u64_le(b: &[u8], off: usize) -> u64 {
+        u64::from_le_bytes([
+            b[off],
+            b[off + 1],
+            b[off + 2],
+            b[off + 3],
+            b[off + 4],
+            b[off + 5],
+            b[off + 6],
+            b[off + 7],
+        ])
+    }
+
+    fn apply_usa_fixup(rec: &mut [u8], sector_size: usize) -> bool {
+        if rec.len() < 48 || &rec[0..4] != b"FILE" || sector_size < 512 {
+            return false;
+        }
+        let usa_off = u16_le(rec, 4) as usize;
+        let usa_cnt = u16_le(rec, 6) as usize;
+        if usa_cnt < 2 || usa_off + usa_cnt * 2 > rec.len() {
+            return false;
+        }
+        let usn = u16_le(rec, usa_off);
+        let sectors = usa_cnt - 1;
+        if sectors * sector_size > rec.len() {
+            return false;
+        }
+        for s in 0..sectors {
+            let end_off = (s + 1) * sector_size - 2;
+            if u16_le(rec, end_off) != usn {
+                return false;
+            }
+            let fix_off = usa_off + 2 + s * 2;
+            rec[end_off] = rec[fix_off];
+            rec[end_off + 1] = rec[fix_off + 1];
+        }
+        true
+    }
+
+    fn decode_data_runs(runs: &[u8]) -> Option<Vec<(u64, u64)>> {
+        let mut out = Vec::new();
+        let mut idx = 0usize;
+        let mut cur_lcn: i64 = 0;
+        while idx < runs.len() {
+            let header = runs[idx];
+            idx += 1;
+            if header == 0 {
+                break;
+            }
+            let len_bytes = (header & 0x0F) as usize;
+            let off_bytes = ((header >> 4) & 0x0F) as usize;
+            if len_bytes == 0 || len_bytes > 8 || off_bytes > 8 || idx + len_bytes + off_bytes > runs.len() {
+                return None;
+            }
+            let mut len_val = 0u64;
+            for i in 0..len_bytes {
+                len_val |= (runs[idx + i] as u64) << (i * 8);
+            }
+            idx += len_bytes;
+
+            if off_bytes > 0 {
+                let mut rel = 0i64;
+                for i in 0..off_bytes {
+                    rel |= (runs[idx + i] as i64) << (i * 8);
+                }
+                let shift = 64 - off_bytes * 8;
+                if shift > 0 {
+                    rel = (rel << shift) >> shift;
+                }
+                cur_lcn = cur_lcn.checked_add(rel)?;
+                if cur_lcn < 0 {
+                    return None;
+                }
+                out.push((cur_lcn as u64, len_val));
+            }
+            idx += off_bytes;
+        }
+        Some(out)
+    }
+
+    struct ParsedRecord {
+        record_num: u64,
+        base_record: u64,
+        is_dir: bool,
+        is_reparse: bool,
+        parent_num: u64,
+        namespace: u8,
+        name: Box<str>,
+        data_size: u64,
+        has_data: bool,
+    }
+
+    fn parse_mft_record(mut raw: Vec<u8>, record_num: u64, sector_size: usize) -> Option<ParsedRecord> {
+        if !apply_usa_fixup(&mut raw, sector_size) {
+            return None;
+        }
+        let flags = u16_le(&raw, 22);
+        if (flags & 0x0001) == 0 {
+            return None;
+        }
+        let is_dir_flag = (flags & 0x0002) != 0;
+        let first_attr = u16_le(&raw, 20) as usize;
+        if first_attr < 42 || first_attr >= raw.len() {
+            return None;
+        }
+        let base_raw = u64_le(&raw, 32);
+        let base_record = base_raw & 0x0000_FFFF_FFFF_FFFF;
+
+        let mut offset = first_attr;
+        let mut best_ns: i32 = -1;
+        let mut best_name: Box<str> = Box::from("");
+        let mut best_parent: u64 = u64::MAX;
+        let mut is_reparse = false;
+        let mut is_dir = is_dir_flag;
+        let mut data_size = 0u64;
+        let mut has_data = false;
+
+        while offset + 8 <= raw.len() {
+            let attr_type = u32_le(&raw, offset);
+            if attr_type == 0xFFFF_FFFF {
+                break;
+            }
+            let attr_len = u32_le(&raw, offset + 4) as usize;
+            if attr_len < 16 || offset + attr_len > raw.len() {
+                break;
+            }
+
+            let form = raw[offset + 8];
+            let name_len = raw[offset + 9];
+
+            if attr_type == 0x30 && form == 0 && offset + 24 <= raw.len() {
+                let val_len = u32_le(&raw, offset + 16) as usize;
+                let val_off = u16_le(&raw, offset + 20) as usize;
+                let abs_off = offset + val_off;
+                if val_len >= 66 && abs_off + val_len <= offset + attr_len {
+                    let fn_data = &raw[abs_off..abs_off + val_len];
+                    let parent_ref = u64_le(fn_data, 0) & 0x0000_FFFF_FFFF_FFFF;
+                    let fn_attrs = u32_le(fn_data, 56);
+                    let fn_chars = fn_data[64] as usize;
+                    let ns = fn_data[65];
+                    if (fn_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                        is_reparse = true;
+                    }
+                    if (fn_attrs & 0x1000_0000) != 0 {
+                        is_dir = true;
+                    }
+                    // Prefer Win32+DOS (3) or Win32 (1) or POSIX (0) over 8.3 DOS (2)
+                    let rank = match ns {
+                        3 => 4,
+                        1 => 3,
+                        0 => 2,
+                        _ => 1,
+                    };
+                    if rank > best_ns && 66 + fn_chars * 2 <= val_len {
+                        let utf16: Vec<u16> = fn_data[66..66 + fn_chars * 2]
+                            .chunks_exact(2)
+                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                            .collect();
+                        best_name = String::from_utf16_lossy(&utf16).into_boxed_str();
+                        best_parent = parent_ref;
+                        best_ns = rank;
+                    }
+                }
+            } else if attr_type == 0x80 && name_len == 0 {
+                if form == 0 && offset + 22 <= raw.len() {
+                    let vlen = u32_le(&raw, offset + 16) as u64;
+                    if !has_data || vlen > data_size {
+                        data_size = vlen;
+                        has_data = true;
+                    }
+                } else if form == 1 && offset + 56 <= raw.len() {
+                    let lowest_vcn = u64_le(&raw, offset + 16);
+                    if lowest_vcn == 0 {
+                        let fsize = u64_le(&raw, offset + 48);
+                        if !has_data || fsize > data_size {
+                            data_size = fsize;
+                            has_data = true;
+                        }
+                    }
+                }
+            }
+
+            offset += attr_len;
+        }
+
+        if base_record == 0 && best_ns < 0 {
+            return None;
+        }
+
+        Some(ParsedRecord {
+            record_num,
+            base_record,
+            is_dir,
+            is_reparse,
+            parent_num: best_parent,
+            namespace: best_ns.max(0) as u8,
+            name: best_name,
+            data_size,
+            has_data,
+        })
+    }
+
+    fn read_exact_at(handle: isize, offset: u64, buf: &mut [u8]) -> bool {
+        let mut new_pos = 0i64;
+        let ok_seek = unsafe { SetFilePointerEx(handle, offset as i64, &mut new_pos, FILE_BEGIN) };
+        if ok_seek == 0 {
+            return false;
+        }
+        let mut done = 0usize;
+        while done < buf.len() {
+            let mut read = 0u32;
+            let to_read = (buf.len() - done).min(u32::MAX as usize) as u32;
+            let ok = unsafe {
+                ReadFile(
+                    handle,
+                    buf[done..].as_mut_ptr(),
+                    to_read,
+                    &mut read,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 || read == 0 {
+                return false;
+            }
+            done += read as usize;
+        }
+        true
+    }
+
+    fn is_ntfs_drive_root(root: &Path) -> Option<char> {
+        let s = root.to_string_lossy();
+        let bytes = s.as_bytes();
+        if bytes.len() < 2 || bytes[1] != b':' {
+            return None;
+        }
+        let rest = s[2..].trim_matches('\\');
+        if !rest.is_empty() {
+            return None;
+        }
+        let letter = (bytes[0] as char).to_ascii_uppercase();
+        let root_str = format!("{letter}:\\");
+        let wide_root = to_wide(&root_str);
+        let mut fs_name = [0u16; 32];
+        let ok = unsafe {
+            GetVolumeInformationW(
+                wide_root.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                fs_name.as_mut_ptr(),
+                fs_name.len() as u32,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let len = fs_name.iter().position(|&c| c == 0).unwrap_or(fs_name.len());
+        let fs_str = String::from_utf16_lossy(&fs_name[..len]);
+        if fs_str.eq_ignore_ascii_case("NTFS") {
+            Some(letter)
+        } else {
+            None
+        }
+    }
+
+    struct TempEntry {
+        parent_rec: u64,
+        is_dir: bool,
+        name: Box<str>,
+        size: u64,
+    }
+
+    pub fn try_scan_ntfs(
+        root: &Path,
+        root_name: &str,
+        counters: &ScanCounters,
+    ) -> Option<(Vec<FsNode>, Vec<u32>, u64)> {
+        let letter = is_ntfs_drive_root(root)?;
+        let vol_path = to_wide(&format!("\\\\.\\{letter}:"));
+        let handle_raw = unsafe {
+            CreateFileW(
+                vol_path.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_ALL,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_SEQUENTIAL_SCAN,
+                0,
+            )
+        };
+        if handle_raw == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let _vol = VolumeHandle(handle_raw);
+
+        let mut vdata = std::mem::MaybeUninit::<NtfsVolumeDataBuffer>::uninit();
+        let mut returned = 0u32;
+        let ok_ioctl = unsafe {
+            DeviceIoControl(
+                handle_raw,
+                FSCTL_GET_NTFS_VOLUME_DATA,
+                std::ptr::null(),
+                0,
+                vdata.as_mut_ptr() as *mut std::ffi::c_void,
+                std::mem::size_of::<NtfsVolumeDataBuffer>() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok_ioctl == 0 {
+            return None;
+        }
+        let vd = unsafe { vdata.assume_init() };
+        let sector_size = vd.bytes_per_sector as usize;
+        let cluster_size = vd.bytes_per_cluster as usize;
+        let rec_size = vd.bytes_per_file_record_segment as usize;
+        if sector_size < 512
+            || cluster_size < sector_size
+            || rec_size < 512
+            || vd.mft_start_lcn <= 0
+            || vd.mft_valid_data_length <= 0
+        {
+            return None;
+        }
+
+        // Read MFT Record 0 (cluster-aligned) to discover all MFT extents
+        let rec0_read_len = cluster_size.max(rec_size);
+        let mut rec0_buf = vec![0u8; rec0_read_len];
+        let rec0_offset = (vd.mft_start_lcn as u64).checked_mul(cluster_size as u64)?;
+        if !read_exact_at(handle_raw, rec0_offset, &mut rec0_buf) {
+            return None;
+        }
+        let mut rec0 = rec0_buf[..rec_size].to_vec();
+        if !apply_usa_fixup(&mut rec0, sector_size) {
+            return None;
+        }
+
+        let mut offset = u16_le(&rec0, 20) as usize;
+        let mut mft_runs: Option<Vec<(u64, u64)>> = None;
+        while offset + 8 <= rec0.len() {
+            let attr_type = u32_le(&rec0, offset);
+            if attr_type == 0xFFFF_FFFF {
+                break;
+            }
+            let attr_len = u32_le(&rec0, offset + 4) as usize;
+            if attr_len < 16 || offset + attr_len > rec0.len() {
+                break;
+            }
+            if attr_type == 0x20 {
+                // Attribute list on MFT itself -> fall back to parallel Win32 traversal
+                return None;
+            }
+            if attr_type == 0x80 && rec0[offset + 8] == 1 && rec0[offset + 9] == 0 && attr_len >= 34
+            {
+                let pairs_off = u16_le(&rec0, offset + 32) as usize;
+                if pairs_off < attr_len {
+                    mft_runs = decode_data_runs(&rec0[offset + pairs_off..offset + attr_len]);
+                    break;
+                }
+            }
+            offset += attr_len;
+        }
+
+        let runs = mft_runs?;
+        let total_mft_bytes = vd.mft_valid_data_length as u64;
+        let total_records_est = (total_mft_bytes / rec_size as u64) as usize;
+        let mut base_entries: HashMap<u64, TempEntry> =
+            HashMap::with_capacity(total_records_est.min(1_500_000));
+        let mut ext_records: Vec<ParsedRecord> = Vec::new();
+        let mut skipped = 0u64;
+
+        let chunk_max = ((4 * 1024 * 1024) / cluster_size.max(1)).max(1) * cluster_size;
+        let mut rec_index: u64 = 0;
+        let mut carry: Vec<u8> = Vec::new();
+        let mut bytes_processed: u64 = 0;
+
+        for (lcn, clusters) in runs {
+            if counters.is_cancelled() || bytes_processed >= total_mft_bytes {
+                break;
+            }
+            let run_bytes = (clusters * cluster_size as u64).min(total_mft_bytes - bytes_processed);
+            let mut run_pos = 0u64;
+            let base_disk_off = lcn * cluster_size as u64;
+
+            while run_pos < run_bytes {
+                if counters.is_cancelled() {
+                    return None;
+                }
+                let rem = (run_bytes - run_pos) as usize;
+                let mut to_read = rem.min(chunk_max);
+                // Keep sector alignment on raw volume read
+                if to_read % sector_size != 0 {
+                    to_read = ((to_read / sector_size) + 1) * sector_size;
+                }
+                let mut buf = vec![0u8; to_read];
+                if !read_exact_at(handle_raw, base_disk_off + run_pos, &mut buf) {
+                    return None;
+                }
+                let valid_len = to_read.min(rem);
+                buf.truncate(valid_len);
+
+                let combined = if carry.is_empty() {
+                    buf
+                } else {
+                    let mut c = Vec::with_capacity(carry.len() + buf.len());
+                    c.extend_from_slice(&carry);
+                    c.extend_from_slice(&buf);
+                    carry.clear();
+                    c
+                };
+
+                let full_recs = combined.len() / rec_size;
+                let tail_start = full_recs * rec_size;
+                if tail_start < combined.len() {
+                    carry.extend_from_slice(&combined[tail_start..]);
+                }
+
+                let start_rec_idx = rec_index;
+                let parsed: Vec<Option<ParsedRecord>> = (0..full_recs)
+                    .into_par_iter()
+                    .map(|i| {
+                        let slice = combined[i * rec_size..(i + 1) * rec_size].to_vec();
+                        parse_mft_record(slice, start_rec_idx + i as u64, sector_size)
+                    })
+                    .collect();
+
+                rec_index += full_recs as u64;
+                run_pos += valid_len as u64;
+                bytes_processed += valid_len as u64;
+
+                let mut batch_files = 0u64;
+                let mut batch_dirs = 0u64;
+                let mut batch_bytes = 0u64;
+
+                for opt in parsed.into_iter().flatten() {
+                    if opt.base_record != 0 {
+                        ext_records.push(opt);
+                        continue;
+                    }
+                    // Skip NTFS internal metadata entries 0..15 except root record 5
+                    if opt.record_num < 16 && opt.record_num != 5 {
+                        continue;
+                    }
+                    if opt.is_reparse && opt.record_num != 5 {
+                        skipped += 1;
+                        continue;
+                    }
+                    if opt.is_dir {
+                        batch_dirs += 1;
+                    } else {
+                        batch_files += 1;
+                        batch_bytes += opt.data_size;
+                    }
+                    let _ = opt.namespace;
+                    base_entries.insert(
+                        opt.record_num,
+                        TempEntry {
+                            parent_rec: opt.parent_num,
+                            is_dir: opt.is_dir,
+                            name: opt.name,
+                            size: if opt.is_dir { 0 } else { opt.data_size },
+                        },
+                    );
+                }
+
+                if batch_files > 0 {
+                    counters.files.fetch_add(batch_files, Ordering::Relaxed);
+                    counters.bytes.fetch_add(batch_bytes, Ordering::Relaxed);
+                }
+                if batch_dirs > 0 {
+                    counters.dirs.fetch_add(batch_dirs, Ordering::Relaxed);
+                }
+            }
+        }
+
+        if counters.is_cancelled() {
+            return None;
+        }
+
+        // Merge any secondary attribute extension records
+        for ext in ext_records {
+            if let Some(entry) = base_entries.get_mut(&ext.base_record) {
+                if !entry.is_dir && ext.has_data && ext.data_size > entry.size {
+                    entry.size = ext.data_size;
+                }
+            }
+        }
+
+        // Build adjacency map from root record 5 so orphaned records don't skew sizes
+        let root_mft_id: u64 = 5;
+        if !base_entries.contains_key(&root_mft_id) {
+            return None;
+        }
+        let mut children_map: HashMap<u64, Vec<u64>> = HashMap::with_capacity(base_entries.len() / 4);
+        for (&rec_id, entry) in &base_entries {
+            if rec_id == root_mft_id || entry.name.is_empty() {
+                continue;
+            }
+            children_map.entry(entry.parent_rec).or_default().push(rec_id);
+        }
+
+        let mut nodes: Vec<FsNode> = Vec::with_capacity(base_entries.len().min(2_000_000));
+        let mut file_ids: Vec<u32> = Vec::with_capacity(base_entries.len().min(1_800_000));
+
+        fn build_arena(
+            rec_id: u64,
+            parent_arena: u32,
+            override_name: Option<Box<str>>,
+            depth: usize,
+            entries: &HashMap<u64, TempEntry>,
+            children_map: &HashMap<u64, Vec<u64>>,
+            nodes: &mut Vec<FsNode>,
+            file_ids: &mut Vec<u32>,
+        ) -> Option<u32> {
+            if depth > 256 {
+                return None;
+            }
+            let entry = entries.get(&rec_id)?;
+            let id = nodes.len() as u32;
+            let name = override_name.unwrap_or_else(|| entry.name.clone());
+            nodes.push(FsNode {
+                parent: parent_arena,
+                is_dir: entry.is_dir,
+                name,
+                size: entry.size,
+                file_count: if entry.is_dir { 0 } else { 1 },
+                dir_count: 0,
+                children: Box::default(),
+            });
+            if !entry.is_dir {
+                file_ids.push(id);
+                return Some(id);
+            }
+
+            let mut child_ids = Vec::new();
+            let mut total_size = 0u64;
+            let mut total_files = 0u32;
+            let mut total_dirs = 0u32;
+
+            if let Some(kids) = children_map.get(&rec_id) {
+                child_ids.reserve(kids.len());
+                for &kid in kids {
+                    if let Some(cid) =
+                        build_arena(kid, id, None, depth + 1, entries, children_map, nodes, file_ids)
+                    {
+                        let c = &nodes[cid as usize];
+                        total_size += c.size;
+                        total_files = total_files.saturating_add(c.file_count);
+                        if c.is_dir {
+                            total_dirs = total_dirs.saturating_add(1 + c.dir_count);
+                        }
+                        child_ids.push(cid);
+                    }
+                }
+            }
+
+            child_ids.sort_unstable_by(|&a, &b| nodes[b as usize].size.cmp(&nodes[a as usize].size));
+            let node = &mut nodes[id as usize];
+            node.size = total_size;
+            node.file_count = total_files;
+            node.dir_count = total_dirs;
+            node.children = child_ids.into_boxed_slice();
+            Some(id)
+        }
+
+        build_arena(
+            root_mft_id,
+            NO_PARENT,
+            Some(Box::from(root_name)),
+            0,
+            &base_entries,
+            &children_map,
+            &mut nodes,
+            &mut file_ids,
+        )?;
+
+        Some((nodes, file_ids, skipped))
+    }
+}
+
+#[cfg(not(windows))]
+mod ntfs_mft {
+    use super::{FsNode, ScanCounters};
+    use std::path::Path;
+
+    pub fn try_scan_ntfs(
+        _root: &Path,
+        _root_name: &str,
+        _counters: &ScanCounters,
+    ) -> Option<(Vec<FsNode>, Vec<u32>, u64)> {
+        None
+    }
+}
+
 #[cfg(not(windows))]
 mod win_fast {
     use super::RawFile;
@@ -514,6 +1423,15 @@ pub fn list_drives() -> Vec<DriveInfo> {
 }
 
 fn scan_dir_recursive(path: &Path, name: Box<str>, counters: &ScanCounters) -> RawDirTree {
+    if counters.is_cancelled() {
+        return RawDirTree {
+            name,
+            files: Vec::new(),
+            subdirs: Vec::new(),
+            skipped: 0,
+        };
+    }
+
     let Ok((files, dir_names, skipped)) = win_fast::read_dir_fast(path) else {
         return RawDirTree {
             name,
@@ -534,6 +1452,14 @@ fn scan_dir_recursive(path: &Path, name: Box<str>, counters: &ScanCounters) -> R
         dir_names
             .into_par_iter()
             .map(|sub_name| {
+                if counters.is_cancelled() {
+                    return RawDirTree {
+                        name: sub_name,
+                        files: Vec::new(),
+                        subdirs: Vec::new(),
+                        skipped: 0,
+                    };
+                }
                 let sub_path = path.join(sub_name.as_ref());
                 scan_dir_recursive(&sub_path, sub_name, counters)
             })
@@ -542,6 +1468,14 @@ fn scan_dir_recursive(path: &Path, name: Box<str>, counters: &ScanCounters) -> R
         dir_names
             .into_iter()
             .map(|sub_name| {
+                if counters.is_cancelled() {
+                    return RawDirTree {
+                        name: sub_name,
+                        files: Vec::new(),
+                        subdirs: Vec::new(),
+                        skipped: 0,
+                    };
+                }
                 let sub_path = path.join(sub_name.as_ref());
                 scan_dir_recursive(&sub_path, sub_name, counters)
             })
@@ -615,6 +1549,34 @@ fn flatten_tree(
     id
 }
 
+pub fn compute_extension_stats(nodes: &[FsNode], file_ids: &[u32]) -> Vec<ExtensionStat> {
+    let mut map: HashMap<String, (u32, u64)> = HashMap::with_capacity(128);
+    for &fid in file_ids {
+        let Some(node) = nodes.get(fid as usize) else {
+            continue;
+        };
+        let ext = node.ext().to_ascii_lowercase();
+        let entry = map.entry(ext).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 += node.size;
+    }
+
+    let mut stats: Vec<ExtensionStat> = map
+        .into_iter()
+        .map(|(ext, (file_count, total_bytes))| {
+            let category = category_name(&ext);
+            ExtensionStat {
+                ext: ext.into_boxed_str(),
+                category,
+                file_count,
+                total_bytes,
+            }
+        })
+        .collect();
+    stats.sort_unstable_by(|a, b| b.total_bytes.cmp(&a.total_bytes));
+    stats
+}
+
 pub fn scan_path(root: &Path, counters: &ScanCounters) -> ScanReport {
     let started = Instant::now();
     let root_name: Box<str> = root
@@ -624,28 +1586,59 @@ pub fn scan_path(root: &Path, counters: &ScanCounters) -> ScanReport {
         .map(|s| s.to_owned().into_boxed_str())
         .unwrap_or_else(|| root.display().to_string().into_boxed_str());
 
-    // Higher thread count saturates NVMe / NTFS metadata queue depth
-    let threads = std::thread::available_parallelism()
-        .map(|n| (n.get() * 2).clamp(8, 32))
-        .unwrap_or(12);
+    let mut scan_engine = "FindFirstFileExW";
+    let (mut nodes, mut file_ids, skipped_entries) =
+        if let Some(mft_res) = ntfs_mft::try_scan_ntfs(root, &root_name, counters) {
+            scan_engine = "NTFS $MFT";
+            mft_res
+        } else if !counters.is_cancelled() {
+            counters.files.store(0, Ordering::Relaxed);
+            counters.dirs.store(0, Ordering::Relaxed);
+            counters.bytes.store(0, Ordering::Relaxed);
 
-    let raw = match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
-        Ok(pool) => pool.install(|| scan_dir_recursive(root, root_name, counters)),
-        Err(_) => scan_dir_recursive(root, root_name, counters),
-    };
+            // Higher thread count saturates NVMe / NTFS metadata queue depth
+            let threads = std::thread::available_parallelism()
+                .map(|n| (n.get() * 2).clamp(8, 32))
+                .unwrap_or(12);
 
-    let estimated_nodes = (counters.files.load(Ordering::Relaxed)
-        + counters.dirs.load(Ordering::Relaxed)
-        + 16) as usize;
-    let mut nodes = Vec::with_capacity(estimated_nodes.min(2_000_000));
-    let mut file_ids = Vec::with_capacity(
-        (counters.files.load(Ordering::Relaxed) as usize).min(2_000_000),
-    );
-    let mut skipped_entries = 0u64;
+            let raw = match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+                Ok(pool) => pool.install(|| scan_dir_recursive(root, root_name, counters)),
+                Err(_) => scan_dir_recursive(root, root_name, counters),
+            };
 
-    flatten_tree(raw, NO_PARENT, &mut nodes, &mut file_ids, &mut skipped_entries);
+            let estimated_nodes = (counters.files.load(Ordering::Relaxed)
+                + counters.dirs.load(Ordering::Relaxed)
+                + 16) as usize;
+            let mut n = Vec::with_capacity(estimated_nodes.min(2_000_000));
+            let mut f = Vec::with_capacity(
+                (counters.files.load(Ordering::Relaxed) as usize).min(2_000_000),
+            );
+            let mut skipped = 0u64;
+            flatten_tree(raw, NO_PARENT, &mut n, &mut f, &mut skipped);
+            (n, f, skipped)
+        } else {
+            (Vec::new(), Vec::new(), 0)
+        };
+
+    let cancelled = counters.is_cancelled();
+    if cancelled {
+        return ScanReport {
+            root: root.to_path_buf(),
+            nodes: Vec::new(),
+            largest_files: Vec::new(),
+            extensions: Vec::new(),
+            total_bytes: 0,
+            total_files: 0,
+            total_dirs: 0,
+            skipped_entries: 0,
+            duration_ms: started.elapsed().as_millis() as u64,
+            scan_engine,
+            cancelled: true,
+        };
+    }
 
     file_ids.par_sort_unstable_by(|&a, &b| nodes[b as usize].size.cmp(&nodes[a as usize].size));
+    let extensions = compute_extension_stats(&nodes, &file_ids);
     nodes.shrink_to_fit();
     file_ids.shrink_to_fit();
 
@@ -657,11 +1650,14 @@ pub fn scan_path(root: &Path, counters: &ScanCounters) -> ScanReport {
         root: root.to_path_buf(),
         nodes,
         largest_files: file_ids,
+        extensions,
         total_bytes,
         total_files,
         total_dirs,
         skipped_entries,
         duration_ms: started.elapsed().as_millis() as u64,
+        scan_engine,
+        cancelled: false,
     }
 }
 
@@ -728,9 +1724,8 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.2} TB", b / TB)
     }
 }
-###__QUOTA_FILE_END__###
-
-###__QUOTA_FILE_BEGIN:src/treemap.rs__###
+###__QUOTA_FILE_END:src/scanner.rs
+###__QUOTA_FILE_BEGIN:src/treemap.rs
 // Constant reminder: ALWAYS regenerate and sync build_quota.bat and rust/build_quota.bat whenever any file in rust/ changes.
 
 use crate::scanner::{FsNode, ScanReport};
@@ -1158,9 +2153,8 @@ fn worst_aspect(row: &[(u32, f64)], sum: f64, width: f64) -> f64 {
     }
     worst
 }
-###__QUOTA_FILE_END__###
-
-###__QUOTA_FILE_BEGIN:src/duplicates.rs__###
+###__QUOTA_FILE_END:src/treemap.rs
+###__QUOTA_FILE_BEGIN:src/duplicates.rs
 // Constant reminder: ALWAYS regenerate and sync build_quota.bat and rust/build_quota.bat whenever any file in rust/ changes.
 
 use crate::scanner::ScanReport;
@@ -1309,23 +2303,22 @@ pub fn find_duplicates(report: &ScanReport, min_bytes: u64) -> DuplicateReport {
         duration_ms: started.elapsed().as_millis() as u64,
     }
 }
-###__QUOTA_FILE_END__###
-
-###__QUOTA_FILE_BEGIN:src/gui.rs__###
+###__QUOTA_FILE_END:src/duplicates.rs
+###__QUOTA_FILE_BEGIN:src/gui.rs
 // Constant reminder: ALWAYS regenerate and sync build_quota.bat and rust/build_quota.bat whenever any file in rust/ changes.
 
 use crate::duplicates::{find_duplicates, DuplicateReport};
 use crate::scanner::{
-    delete_targets, format_bytes, list_drives, scan_path, DeleteResult, DriveInfo, ScanCounters,
-    ScanReport, NO_PARENT,
+    delete_targets, format_bytes, is_protected_system_path, list_drives, scan_path, DeleteResult,
+    DriveInfo, ScanCounters, ScanReport, NO_PARENT,
 };
-use crate::treemap::{category_name, compute_treemap, TreemapTile};
+use crate::treemap::{category_color, category_name, compute_treemap, TreemapTile};
 use eframe::egui::{
     self, Align, Color32, CursorIcon, FontData, FontDefinitions, FontFamily, Pos2, Rect, Rounding,
     Sense, Stroke, Vec2,
 };
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
@@ -1334,6 +2327,7 @@ use std::thread;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewTab {
     Treemap,
+    Extensions,
     LargeFiles,
     Duplicates,
 }
@@ -1352,6 +2346,12 @@ enum WorkerMsg {
     Deleted(DeleteResult),
 }
 
+struct PendingDelete {
+    items: Vec<(PathBuf, u64, bool)>,
+    total_bytes: u64,
+    protected_warnings: Vec<(String, &'static str)>,
+}
+
 pub struct QuotaApp {
     drives: Vec<DriveInfo>,
     target_path: String,
@@ -1367,6 +2367,9 @@ pub struct QuotaApp {
     permanent_delete: bool,
     min_dup_mb: u64,
     search_filter: String,
+    ext_filter: Option<String>,
+    context_node: Option<u32>,
+    pending_delete: Option<PendingDelete>,
     busy: bool,
     busy_label: String,
     counters: Option<Arc<ScanCounters>>,
@@ -1379,6 +2382,63 @@ pub struct QuotaApp {
     has_serif: bool,
     startup_trimmed: bool,
     was_focused: bool,
+}
+
+#[cfg(windows)]
+fn reveal_in_explorer(path: &Path) {
+    let _ = std::process::Command::new("explorer")
+        .arg(format!("/select,{}", path.display()))
+        .spawn();
+}
+
+#[cfg(not(windows))]
+fn reveal_in_explorer(path: &Path) {
+    let target = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
+    let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+}
+
+fn node_matches_ext(report: &ScanReport, node_id: u32, ext_lower: &str) -> bool {
+    let Some(node) = report.nodes.get(node_id as usize) else {
+        return false;
+    };
+    if !node.is_dir {
+        let e = node.ext();
+        if ext_lower.is_empty() {
+            return e.is_empty();
+        }
+        return e.eq_ignore_ascii_case(ext_lower);
+    }
+    let mut stack = vec![node_id];
+    let mut visited = 0usize;
+    while let Some(id) = stack.pop() {
+        visited += 1;
+        if visited > 64 {
+            break;
+        }
+        let Some(cur) = report.nodes.get(id as usize) else {
+            continue;
+        };
+        for &cid in cur.children.iter() {
+            let Some(child) = report.nodes.get(cid as usize) else {
+                continue;
+            };
+            if !child.is_dir {
+                let e = child.ext();
+                if (ext_lower.is_empty() && e.is_empty())
+                    || (!ext_lower.is_empty() && e.eq_ignore_ascii_case(ext_lower))
+                {
+                    return true;
+                }
+            } else {
+                stack.push(cid);
+            }
+        }
+    }
+    false
 }
 
 #[cfg(windows)]
@@ -1480,6 +2540,9 @@ impl QuotaApp {
             permanent_delete: false,
             min_dup_mb: 1,
             search_filter: String::new(),
+            ext_filter: None,
+            context_node: None,
+            pending_delete: None,
             busy: false,
             busy_label: String::new(),
             counters: None,
@@ -1626,6 +2689,9 @@ impl QuotaApp {
         self.selected_nodes.clear();
         self.active_node = None;
         self.scroll_to_node = None;
+        self.ext_filter = None;
+        self.context_node = None;
+        self.pending_delete = None;
         self.cached_tiles.clear();
         self.cached_zoom_id = u32::MAX;
         self.push_log(format!("Scanning {}", self.target_path));
@@ -1661,7 +2727,7 @@ impl QuotaApp {
         });
     }
 
-    fn start_delete_selected(&mut self) {
+    fn prepare_delete_selected(&mut self) {
         let Some(report) = &self.report else {
             return;
         };
@@ -1669,14 +2735,32 @@ impl QuotaApp {
             return;
         }
         let mut items = Vec::new();
+        let mut total_bytes = 0u64;
+        let mut protected_warnings = Vec::new();
         for &id in &self.selected_nodes {
             if let Some(node) = report.nodes.get(id as usize) {
                 if node.parent != NO_PARENT {
-                    items.push((report.node_path(id), node.size, node.is_dir));
+                    let full_path = report.node_path(id);
+                    if let Some(reason) = is_protected_system_path(&full_path) {
+                        protected_warnings.push((full_path.display().to_string(), reason));
+                    }
+                    total_bytes += node.size;
+                    items.push((full_path, node.size, node.is_dir));
                 }
             }
         }
         if items.is_empty() {
+            return;
+        }
+        self.pending_delete = Some(PendingDelete {
+            items,
+            total_bytes,
+            protected_warnings,
+        });
+    }
+
+    fn execute_delete(&mut self, items: Vec<(PathBuf, u64, bool)>) {
+        if self.busy || items.is_empty() {
             return;
         }
         let permanent = self.permanent_delete;
@@ -1703,21 +2787,26 @@ impl QuotaApp {
 
         match finished {
             Some(WorkerMsg::Scanned(report)) => {
-                self.push_log(format!(
-                    "Scanned {} files across {} dirs ({}) in {} ms (skipped {})",
-                    report.total_files,
-                    report.total_dirs,
-                    format_bytes(report.total_bytes),
-                    report.duration_ms,
-                    report.skipped_entries
-                ));
-                self.report = Some(report);
-                self.zoom_node_id = 0;
-                self.active_node = None;
-                self.scroll_to_node = None;
-                self.expanded_dirs = HashSet::from([0]);
-                self.cached_tiles.clear();
-                self.cached_zoom_id = u32::MAX;
+                if report.cancelled {
+                    self.push_log("Scan cancelled by user.".to_string());
+                } else {
+                    self.push_log(format!(
+                        "Scanned {} files across {} dirs ({}) in {} ms [{}] (skipped {})",
+                        report.total_files,
+                        report.total_dirs,
+                        format_bytes(report.total_bytes),
+                        report.duration_ms,
+                        report.scan_engine,
+                        report.skipped_entries
+                    ));
+                    self.report = Some(report);
+                    self.zoom_node_id = 0;
+                    self.active_node = None;
+                    self.scroll_to_node = None;
+                    self.expanded_dirs = HashSet::from([0]);
+                    self.cached_tiles.clear();
+                    self.cached_zoom_id = u32::MAX;
+                }
                 self.busy = false;
                 self.busy_label.clear();
                 self.counters = None;
@@ -2005,12 +3094,13 @@ impl QuotaApp {
     }
 
     fn draw_treemap_panel(&mut self, ui: &mut egui::Ui, avail: Rect) {
-        let Some(report) = self.report.as_ref() else {
+        if self.report.is_none() {
             return;
-        };
+        }
 
         if self.cached_zoom_id != self.zoom_node_id || self.cached_bounds != avail {
-            self.cached_tiles = compute_treemap(report, self.zoom_node_id, avail);
+            let report_ref = self.report.as_ref().unwrap();
+            self.cached_tiles = compute_treemap(report_ref, self.zoom_node_id, avail);
             self.cached_zoom_id = self.zoom_node_id;
             self.cached_bounds = avail;
         }
@@ -2021,107 +3111,147 @@ impl QuotaApp {
         let pointer_pos = ui.input(|i| i.pointer.hover_pos());
         let mut hovered_node_id: Option<u32> = None;
 
-        for tile in &self.cached_tiles {
-            let selected = self.selected_nodes.contains(&tile.node_id);
-            let active = self.active_node == Some(tile.node_id);
-            let is_hov = pointer_pos.map(|p| tile.rect.contains(p)).unwrap_or(false);
-            if is_hov {
-                hovered_node_id = Some(tile.node_id);
-            }
+        {
+            let report_ref = self.report.as_ref().unwrap();
+            let active_ext = self.ext_filter.as_deref();
 
-            let block = if tile.rect.width() > 6.0 && tile.rect.height() > 6.0 {
-                tile.rect.shrink(1.0)
-            } else {
-                tile.rect
-            };
+            for tile in &self.cached_tiles {
+                let selected = self.selected_nodes.contains(&tile.node_id);
+                let active = self.active_node == Some(tile.node_id);
+                let is_hov = pointer_pos.map(|p| tile.rect.contains(p)).unwrap_or(false);
+                if is_hov {
+                    hovered_node_id = Some(tile.node_id);
+                }
 
-            painter.rect_filled(block, Rounding::ZERO, tile.color);
+                let ext_match = active_ext
+                    .map(|ext| node_matches_ext(report_ref, tile.node_id, ext))
+                    .unwrap_or(true);
 
-            if block.width() > 6.0 && block.height() > 6.0 {
-                let top_band = Rect::from_min_max(
-                    block.min,
-                    Pos2::new(block.right(), (block.top() + block.height() * 0.45).min(block.bottom())),
-                );
-                painter.rect_filled(
-                    top_band,
-                    Rounding::ZERO,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-                );
-                painter.rect_stroke(
-                    block,
-                    Rounding::ZERO,
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
-                );
-            }
-
-            if selected || active {
-                painter.rect_stroke(
-                    block,
-                    Rounding::ZERO,
-                    Stroke::new(2.0, Color32::WHITE),
-                );
-            } else if is_hov {
-                painter.rect_stroke(
-                    block,
-                    Rounding::ZERO,
-                    Stroke::new(1.5, Color32::WHITE),
-                );
-            }
-
-            let inner_w = block.width() - 12.0;
-            let inner_h = block.height() - 8.0;
-            if inner_w >= 26.0 && inner_h >= 16.0 {
-                let node = &report.nodes[tile.node_id as usize];
-                let font = egui::FontId::monospace(10.5);
-                let size_str = format_bytes(node.size);
-
-                if inner_h >= 30.0 {
-                    if let Some(fitted_name) = Self::fit_text_with_ellipsis(ui, &node.name, &font, inner_w) {
-                        let g1 = ui.fonts(|f| f.layout_no_wrap(fitted_name, font.clone(), Color32::WHITE));
-                        let p1 = Pos2::new(block.left() + 6.0, block.top() + 5.0);
-                        painter.galley(p1, g1, Color32::WHITE);
-
-                        if let Some(fitted_sz) = Self::fit_text_with_ellipsis(ui, &size_str, &font, inner_w) {
-                            let g2 = ui.fonts(|f| {
-                                f.layout_no_wrap(
-                                    fitted_sz,
-                                    font.clone(),
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 195),
-                                )
-                            });
-                            let p2 = Pos2::new(block.left() + 6.0, block.top() + 19.0);
-                            painter.galley(
-                                p2,
-                                g2,
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 195),
-                            );
-                        }
-                    }
+                let block = if tile.rect.width() > 6.0 && tile.rect.height() > 6.0 {
+                    tile.rect.shrink(1.0)
                 } else {
-                    let combined = format!("{} ({})", node.name, size_str);
-                    let chosen = Self::fit_text_with_ellipsis(ui, &combined, &font, inner_w)
-                        .or_else(|| Self::fit_text_with_ellipsis(ui, &node.name, &font, inner_w));
-                    if let Some(label) = chosen {
-                        let g = ui.fonts(|f| f.layout_no_wrap(label, font, Color32::WHITE));
-                        let pos = Pos2::new(block.left() + 6.0, block.top() + 4.0);
-                        painter.galley(pos, g, Color32::WHITE);
+                    tile.rect
+                };
+
+                let fill_color = if ext_match {
+                    tile.color
+                } else {
+                    Color32::from_rgb(tile.color.r() / 4, tile.color.g() / 4, tile.color.b() / 4)
+                };
+
+                painter.rect_filled(block, Rounding::ZERO, fill_color);
+
+                if block.width() > 6.0 && block.height() > 6.0 && ext_match {
+                    let top_band = Rect::from_min_max(
+                        block.min,
+                        Pos2::new(
+                            block.right(),
+                            (block.top() + block.height() * 0.45).min(block.bottom()),
+                        ),
+                    );
+                    painter.rect_filled(
+                        top_band,
+                        Rounding::ZERO,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                    );
+                    painter.rect_stroke(
+                        block,
+                        Rounding::ZERO,
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+                    );
+                }
+
+                if selected || active {
+                    painter.rect_stroke(
+                        block,
+                        Rounding::ZERO,
+                        Stroke::new(2.0, Color32::WHITE),
+                    );
+                } else if active_ext.is_some() && ext_match {
+                    painter.rect_stroke(
+                        block,
+                        Rounding::ZERO,
+                        Stroke::new(1.5, Color32::WHITE),
+                    );
+                } else if is_hov {
+                    painter.rect_stroke(
+                        block,
+                        Rounding::ZERO,
+                        Stroke::new(1.5, Color32::WHITE),
+                    );
+                }
+
+                let inner_w = block.width() - 12.0;
+                let inner_h = block.height() - 8.0;
+                if inner_w >= 26.0 && inner_h >= 16.0 {
+                    let node = &report_ref.nodes[tile.node_id as usize];
+                    let font = egui::FontId::monospace(10.5);
+                    let size_str = format_bytes(node.size);
+                    let fg = if ext_match {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 95)
+                    };
+
+                    if inner_h >= 30.0 {
+                        if let Some(fitted_name) =
+                            Self::fit_text_with_ellipsis(ui, &node.name, &font, inner_w)
+                        {
+                            let g1 = ui.fonts(|f| f.layout_no_wrap(fitted_name, font.clone(), fg));
+                            let p1 = Pos2::new(block.left() + 6.0, block.top() + 5.0);
+                            painter.galley(p1, g1, fg);
+
+                            if let Some(fitted_sz) =
+                                Self::fit_text_with_ellipsis(ui, &size_str, &font, inner_w)
+                            {
+                                let fg_sub = if ext_match {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 195)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 70)
+                                };
+                                let g2 = ui.fonts(|f| {
+                                    f.layout_no_wrap(fitted_sz, font.clone(), fg_sub)
+                                });
+                                let p2 = Pos2::new(block.left() + 6.0, block.top() + 19.0);
+                                painter.galley(p2, g2, fg_sub);
+                            }
+                        }
+                    } else {
+                        let combined = format!("{} ({})", node.name, size_str);
+                        let chosen = Self::fit_text_with_ellipsis(ui, &combined, &font, inner_w)
+                            .or_else(|| Self::fit_text_with_ellipsis(ui, &node.name, &font, inner_w));
+                        if let Some(label) = chosen {
+                            let g = ui.fonts(|f| f.layout_no_wrap(label, font, fg));
+                            let pos = Pos2::new(block.left() + 6.0, block.top() + 4.0);
+                            painter.galley(pos, g, fg);
+                        }
                     }
                 }
             }
         }
 
         let resp = ui.interact(avail, ui.id().with("treemap_canvas"), Sense::click());
+        if resp.secondary_clicked()
+            || (resp.hovered() && ui.input(|i| i.pointer.secondary_pressed()))
+        {
+            self.context_node = hovered_node_id;
+            if let Some(nid) = hovered_node_id {
+                self.reveal_in_tree(nid);
+            }
+        }
+
         let mut clicked_node: Option<(u32, bool)> = None;
         if let Some(nid) = hovered_node_id {
-            let node = &report.nodes[nid as usize];
-            let rel = report.node_rel_path(nid);
+            let report_ref = self.report.as_ref().unwrap();
+            let node = &report_ref.nodes[nid as usize];
+            let rel = report_ref.node_rel_path(nid);
             let cat = if node.is_dir {
                 "Folder"
             } else {
                 category_name(node.ext())
             };
             resp.clone().on_hover_text(format!(
-                "{rel}\n{} · {cat}\nClick: Select & locate in tree · Double-click: Zoom",
+                "{rel}\n{} · {cat}\nClick: Select · Right-click: Actions · Double-click: Zoom",
                 format_bytes(node.size)
             ));
 
@@ -2129,6 +3259,71 @@ impl QuotaApp {
                 clicked_node = Some((nid, true));
             } else if resp.clicked() {
                 clicked_node = Some((nid, false));
+            }
+        }
+
+        if let Some(ctx_nid) = self.context_node {
+            let mut action_log: Option<String> = None;
+            {
+                let report_ref = self.report.as_ref().unwrap();
+                let selected_nodes = &mut self.selected_nodes;
+                let expanded_dirs = &mut self.expanded_dirs;
+                let zoom_node_id = &mut self.zoom_node_id;
+                let active_node = &mut self.active_node;
+                let ext_filter = &mut self.ext_filter;
+
+                resp.context_menu(|ui| {
+                    if let Some(node) = report_ref.nodes.get(ctx_nid as usize) {
+                        let full = report_ref.node_path(ctx_nid);
+                        if ui.button("Open in Explorer").clicked() {
+                            reveal_in_explorer(&full);
+                            action_log = Some(format!("Opened in Explorer: {}", full.display()));
+                            ui.close_menu();
+                        }
+                        if ui.button("Copy Full Path").clicked() {
+                            ui.ctx().copy_text(full.display().to_string());
+                            action_log = Some(format!("Copied path: {}", full.display()));
+                            ui.close_menu();
+                        }
+                        if node.is_dir {
+                            if ui.button("Zoom Into Folder").clicked() {
+                                *zoom_node_id = ctx_nid;
+                                expanded_dirs.insert(ctx_nid);
+                                *active_node = Some(ctx_nid);
+                                ui.close_menu();
+                            }
+                        } else if !node.ext().is_empty() {
+                            let ext_l = node.ext().to_ascii_lowercase();
+                            if ui.button(format!("Highlight .{ext_l} Files")).clicked() {
+                                *ext_filter = Some(ext_l);
+                                ui.close_menu();
+                            }
+                        }
+                        if ext_filter.is_some() && ui.button("Clear Extension Highlight").clicked() {
+                            *ext_filter = None;
+                            ui.close_menu();
+                        }
+                        if node.parent != NO_PARENT {
+                            let lbl = if selected_nodes.contains(&ctx_nid) {
+                                "Deselect Item"
+                            } else {
+                                "Select Item"
+                            };
+                            if ui.button(lbl).clicked() {
+                                if selected_nodes.contains(&ctx_nid) {
+                                    selected_nodes.remove(&ctx_nid);
+                                } else {
+                                    selected_nodes.insert(ctx_nid);
+                                }
+                                *active_node = Some(ctx_nid);
+                                ui.close_menu();
+                            }
+                        }
+                    }
+                });
+            }
+            if let Some(msg) = action_log {
+                self.push_log(msg);
             }
         }
 
@@ -2280,6 +3475,7 @@ impl eframe::App for QuotaApp {
                         &mut self.tab,
                         &[
                             (ViewTab::Treemap, "Treemap".to_string()),
+                            (ViewTab::Extensions, "Extensions".to_string()),
                             (ViewTab::LargeFiles, "Large Files".to_string()),
                             (ViewTab::Duplicates, "Duplicates".to_string()),
                         ],
@@ -2365,7 +3561,7 @@ impl eframe::App for QuotaApp {
                         )
                         .clicked()
                         {
-                            self.start_delete_selected();
+                            self.prepare_delete_selected();
                         }
 
                         if sel_count > 0
@@ -2386,9 +3582,10 @@ impl eframe::App for QuotaApp {
                     let mono = egui::FontId::monospace(11.5);
                     if self.busy {
                         if let Some(c) = &self.counters {
-                            let f = c.files.load(Ordering::Relaxed);
-                            let d = c.dirs.load(Ordering::Relaxed);
-                            let b = c.bytes.load(Ordering::Relaxed);
+                            let c_cancel = Arc::clone(c);
+                            let f = c_cancel.files.load(Ordering::Relaxed);
+                            let d = c_cancel.dirs.load(Ordering::Relaxed);
+                            let b = c_cancel.bytes.load(Ordering::Relaxed);
                             ui.label(
                                 egui::RichText::new(format!(
                                     "{}   {f} files · {d} dirs · {}",
@@ -2398,6 +3595,15 @@ impl eframe::App for QuotaApp {
                                 .font(mono)
                                 .color(Color32::WHITE),
                             );
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                ui.add_space(16.0);
+                                if Self::ui_button(ui, "Cancel", BtnStyle::Outline, true, 22.0)
+                                    .clicked()
+                                {
+                                    c_cancel.request_cancel();
+                                    self.busy_label = "Cancelling scan...".to_string();
+                                }
+                            });
                         } else {
                             ui.label(
                                 egui::RichText::new(&self.busy_label)
@@ -2427,18 +3633,33 @@ impl eframe::App for QuotaApp {
                             .font(mono)
                             .color(Color32::from_rgb(180, 180, 180)),
                         );
-                        if self.zoom_node_id != 0 {
+                        if self.zoom_node_id != 0 || self.ext_filter.is_some() {
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                 ui.add_space(16.0);
-                                if Self::ui_button(ui, "Zoom Out", BtnStyle::Ghost, true, 24.0)
-                                    .clicked()
-                                {
-                                    let p = report.nodes[self.zoom_node_id as usize].parent;
-                                    self.zoom_node_id = if p == NO_PARENT { 0 } else { p };
+                                if self.zoom_node_id != 0 {
+                                    if Self::ui_button(ui, "Zoom Out", BtnStyle::Ghost, true, 24.0)
+                                        .clicked()
+                                    {
+                                        let p = report.nodes[self.zoom_node_id as usize].parent;
+                                        self.zoom_node_id = if p == NO_PARENT { 0 } else { p };
+                                    }
+                                    if Self::ui_button(ui, "Root", BtnStyle::Ghost, true, 24.0)
+                                        .clicked()
+                                    {
+                                        self.zoom_node_id = 0;
+                                    }
                                 }
-                                if Self::ui_button(ui, "Root", BtnStyle::Ghost, true, 24.0).clicked()
-                                {
-                                    self.zoom_node_id = 0;
+                                if let Some(ext) = self.ext_filter.clone() {
+                                    let lbl = if ext.is_empty() {
+                                        "Clear Highlight (no ext)".to_string()
+                                    } else {
+                                        format!("Clear .{ext}")
+                                    };
+                                    if Self::ui_button(ui, &lbl, BtnStyle::Ghost, true, 24.0)
+                                        .clicked()
+                                    {
+                                        self.ext_filter = None;
+                                    }
                                 }
                             });
                         }
@@ -2620,6 +3841,23 @@ impl eframe::App for QuotaApp {
                                             } else if name_resp.clicked() {
                                                 *active_node = Some(nid);
                                             }
+                                            name_resp.context_menu(|ui| {
+                                                let full = report_ref.node_path(nid);
+                                                if ui.button("Open in Explorer").clicked() {
+                                                    reveal_in_explorer(&full);
+                                                    ui.close_menu();
+                                                }
+                                                if ui.button("Copy Full Path").clicked() {
+                                                    ui.ctx().copy_text(full.display().to_string());
+                                                    ui.close_menu();
+                                                }
+                                                if node.is_dir && ui.button("Zoom Into Folder").clicked() {
+                                                    *zoom_node_id = nid;
+                                                    expanded_dirs.insert(nid);
+                                                    *active_node = Some(nid);
+                                                    ui.close_menu();
+                                                }
+                                            });
                                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                                 ui.add_space(12.0);
                                                 ui.label(
@@ -2647,63 +3885,165 @@ impl eframe::App for QuotaApp {
                             map_ui.set_clip_rect(right_rect);
                             self.draw_treemap_panel(&mut map_ui, right_rect.shrink(4.0));
                         }
-                        ViewTab::LargeFiles => {
-                            let report_ref = self.report.as_ref().unwrap();
-                            work_ui.horizontal(|ui| {
-                                ui.add_space(16.0);
-                                ui.label(
-                                    egui::RichText::new("Filter path:")
-                                        .size(12.0)
-                                        .color(Color32::from_rgb(163, 163, 163)),
-                                );
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.search_filter)
-                                        .desired_width(260.0),
-                                );
-                            });
-                            Self::draw_hline(&mut work_ui, Color32::from_rgb(24, 24, 24));
-                            let needle = self.search_filter.to_ascii_lowercase();
-                            egui::ScrollArea::vertical().id_salt("large_scroll").show(&mut work_ui, |ui| {
-                                let mut shown = 0usize;
-                                for &fid in &report_ref.largest_files {
-                                    let node = &report_ref.nodes[fid as usize];
-                                    let rel = report_ref.node_rel_path(fid);
-                                    if !needle.is_empty() && !rel.to_ascii_lowercase().contains(&needle) {
-                                        continue;
-                                    }
-                                    shown += 1;
-                                    if shown > 500 {
-                                        break;
-                                    }
-                                    ui.horizontal(|ui| {
-                                        ui.add_space(16.0);
-                                        let mut checked = self.selected_nodes.contains(&fid);
-                                        if ui.checkbox(&mut checked, "").changed() {
-                                            if checked {
-                                                self.selected_nodes.insert(fid);
-                                            } else {
-                                                self.selected_nodes.remove(&fid);
-                                            }
-                                        }
-                                        ui.label(
-                                            egui::RichText::new(format!("{:>10}", format_bytes(node.size)))
-                                                .monospace()
-                                                .size(12.0)
-                                                .color(Color32::WHITE),
-                                        );
-                                        ui.add_space(12.0);
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(rel)
+                        ViewTab::Extensions => {
+                            let mut switch_treemap: Option<String> = None;
+                            let mut select_ext: Option<String> = None;
+                            {
+                                let report_ref = self.report.as_ref().unwrap();
+                                let total_bytes = report_ref.total_bytes.max(1);
+                                egui::ScrollArea::vertical().id_salt("ext_scroll").show(&mut work_ui, |ui| {
+                                    for st in report_ref.extensions.iter().take(250) {
+                                        let pct = (st.total_bytes as f64 / total_bytes as f64) * 100.0;
+                                        let ext_display = if st.ext.is_empty() {
+                                            "(no ext)".to_string()
+                                        } else {
+                                            format!(".{}", st.ext)
+                                        };
+                                        let is_hl = self.ext_filter.as_deref() == Some(st.ext.as_ref());
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(16.0);
+                                            let (sq, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                                            ui.painter().rect_filled(sq, Rounding::ZERO, category_color(&st.ext));
+                                            ui.add_space(6.0);
+                                            ui.label(
+                                                egui::RichText::new(format!("{:<12}", ext_display))
                                                     .monospace()
                                                     .size(12.0)
-                                                    .color(Color32::from_rgb(212, 212, 212)),
-                                            )
-                                            .truncate(),
-                                        );
-                                    });
+                                                    .color(if is_hl { Color32::WHITE } else { Color32::from_rgb(228, 228, 228) }),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(format!("{:<18}", st.category))
+                                                    .size(11.5)
+                                                    .color(Color32::from_rgb(150, 150, 150)),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{:>7} files  ·  {:>10} ({pct:.1}%)",
+                                                    st.file_count,
+                                                    format_bytes(st.total_bytes)
+                                                ))
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(Color32::from_rgb(200, 200, 200)),
+                                            );
+                                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                                ui.add_space(16.0);
+                                                if Self::ui_button(ui, "Select", BtnStyle::Ghost, true, 22.0).clicked() {
+                                                    select_ext = Some(st.ext.to_string());
+                                                }
+                                                let hl_lbl = if is_hl { "Highlighted" } else { "Highlight" };
+                                                if Self::ui_button(
+                                                    ui,
+                                                    hl_lbl,
+                                                    if is_hl { BtnStyle::ActiveOutline } else { BtnStyle::Ghost },
+                                                    true,
+                                                    22.0,
+                                                )
+                                                .clicked()
+                                                {
+                                                    switch_treemap = Some(st.ext.to_string());
+                                                }
+                                            });
+                                        });
+                                    }
+                                });
+                            }
+                            if let Some(ext) = switch_treemap {
+                                self.ext_filter = Some(ext);
+                                self.tab = ViewTab::Treemap;
+                            }
+                            if let Some(ext) = select_ext {
+                                if let Some(report_ref) = &self.report {
+                                    for &fid in &report_ref.largest_files {
+                                        let node_ext = report_ref.nodes[fid as usize].ext();
+                                        if (ext.is_empty() && node_ext.is_empty())
+                                            || (!ext.is_empty() && node_ext.eq_ignore_ascii_case(&ext))
+                                        {
+                                            self.selected_nodes.insert(fid);
+                                        }
+                                    }
                                 }
-                            });
+                            }
+                        }
+                        ViewTab::LargeFiles => {
+                            let mut log_msg: Option<String> = None;
+                            {
+                                let report_ref = self.report.as_ref().unwrap();
+                                work_ui.horizontal(|ui| {
+                                    ui.add_space(16.0);
+                                    ui.label(
+                                        egui::RichText::new("Filter path:")
+                                            .size(12.0)
+                                            .color(Color32::from_rgb(163, 163, 163)),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.search_filter)
+                                            .desired_width(260.0),
+                                    );
+                                });
+                                Self::draw_hline(&mut work_ui, Color32::from_rgb(24, 24, 24));
+                                let needle = self.search_filter.to_ascii_lowercase();
+                                let selected_nodes = &mut self.selected_nodes;
+                                egui::ScrollArea::vertical().id_salt("large_scroll").show(&mut work_ui, |ui| {
+                                    let mut shown = 0usize;
+                                    for &fid in &report_ref.largest_files {
+                                        let node = &report_ref.nodes[fid as usize];
+                                        let rel = report_ref.node_rel_path(fid);
+                                        if !needle.is_empty() && !rel.to_ascii_lowercase().contains(&needle) {
+                                            continue;
+                                        }
+                                        shown += 1;
+                                        if shown > 500 {
+                                            break;
+                                        }
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(16.0);
+                                            let mut checked = selected_nodes.contains(&fid);
+                                            if ui.checkbox(&mut checked, "").changed() {
+                                                if checked {
+                                                    selected_nodes.insert(fid);
+                                                } else {
+                                                    selected_nodes.remove(&fid);
+                                                }
+                                            }
+                                            ui.label(
+                                                egui::RichText::new(format!("{:>10}", format_bytes(node.size)))
+                                                    .monospace()
+                                                    .size(12.0)
+                                                    .color(Color32::WHITE),
+                                            );
+                                            ui.add_space(12.0);
+                                            let lbl_resp = ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(rel)
+                                                        .monospace()
+                                                        .size(12.0)
+                                                        .color(Color32::from_rgb(212, 212, 212)),
+                                                )
+                                                .truncate()
+                                                .sense(Sense::click()),
+                                            );
+                                            lbl_resp.context_menu(|ui| {
+                                                let full = report_ref.node_path(fid);
+                                                if ui.button("Open in Explorer").clicked() {
+                                                    reveal_in_explorer(&full);
+                                                    log_msg = Some(format!("Opened in Explorer: {}", full.display()));
+                                                    ui.close_menu();
+                                                }
+                                                if ui.button("Copy Full Path").clicked() {
+                                                    ui.ctx().copy_text(full.display().to_string());
+                                                    log_msg = Some(format!("Copied path: {}", full.display()));
+                                                    ui.close_menu();
+                                                }
+                                            });
+                                        });
+                                    }
+                                });
+                            }
+                            if let Some(msg) = log_msg {
+                                self.push_log(msg);
+                            }
                         }
                         ViewTab::Duplicates => {
                             if let Some(dup) = &self.dup_report {
@@ -2717,6 +4057,7 @@ impl eframe::App for QuotaApp {
                                     });
                                 } else {
                                     let report_ref = self.report.as_ref().unwrap();
+                                    let selected_nodes = &mut self.selected_nodes;
                                     egui::ScrollArea::vertical().id_salt("dup_scroll").show(&mut work_ui, |ui| {
                                         for g in dup.groups.iter().take(300) {
                                             ui.add_space(8.0);
@@ -2739,20 +4080,34 @@ impl eframe::App for QuotaApp {
                                                 let rel = report_ref.node_rel_path(nid);
                                                 ui.horizontal(|ui| {
                                                     ui.add_space(32.0);
-                                                    let mut checked = self.selected_nodes.contains(&nid);
+                                                    let mut checked = selected_nodes.contains(&nid);
                                                     if ui.checkbox(&mut checked, "").changed() {
                                                         if checked {
-                                                            self.selected_nodes.insert(nid);
+                                                            selected_nodes.insert(nid);
                                                         } else {
-                                                            self.selected_nodes.remove(&nid);
+                                                            selected_nodes.remove(&nid);
                                                         }
                                                     }
-                                                    ui.label(
-                                                        egui::RichText::new(rel)
-                                                            .monospace()
-                                                            .size(11.5)
-                                                            .color(Color32::from_rgb(180, 180, 180)),
+                                                    let lbl_resp = ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(rel)
+                                                                .monospace()
+                                                                .size(11.5)
+                                                                .color(Color32::from_rgb(180, 180, 180)),
+                                                        )
+                                                        .sense(Sense::click()),
                                                     );
+                                                    lbl_resp.context_menu(|ui| {
+                                                        let full = report_ref.node_path(nid);
+                                                        if ui.button("Open in Explorer").clicked() {
+                                                            reveal_in_explorer(&full);
+                                                            ui.close_menu();
+                                                        }
+                                                        if ui.button("Copy Full Path").clicked() {
+                                                            ui.ctx().copy_text(full.display().to_string());
+                                                            ui.close_menu();
+                                                        }
+                                                    });
                                                 });
                                             }
                                         }
@@ -2810,608 +4165,609 @@ impl eframe::App for QuotaApp {
                         });
                 }
             });
+
+        if self.pending_delete.is_some() {
+            let mut confirm_items: Option<Vec<(PathBuf, u64, bool)>> = None;
+            let mut cancel_modal = false;
+            let mut exclude_protected = false;
+
+            egui::Window::new("confirm_delete")
+                .id(egui::Id::new("confirm_delete_modal"))
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .frame(
+                    egui::Frame::none()
+                        .fill(Color32::BLACK)
+                        .stroke(Stroke::new(1.0, Color32::WHITE))
+                        .inner_margin(20.0),
+                )
+                .show(ctx, |ui| {
+                    let pending = self.pending_delete.as_ref().unwrap();
+                    ui.set_min_width(420.0);
+                    ui.set_max_width(520.0);
+
+                    let heading = if pending.protected_warnings.is_empty() {
+                        "Confirm Deletion"
+                    } else {
+                        "SYSTEM FILE WARNING"
+                    };
+                    ui.label(
+                        egui::RichText::new(heading)
+                            .size(16.0)
+                            .color(Color32::WHITE)
+                            .strong(),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} item{} ({}) · Mode: {}",
+                            pending.items.len(),
+                            if pending.items.len() == 1 { "" } else { "s" },
+                            format_bytes(pending.total_bytes),
+                            if self.permanent_delete {
+                                "Permanent Delete"
+                            } else {
+                                "Recycle Bin"
+                            }
+                        ))
+                        .monospace()
+                        .size(12.0)
+                        .color(Color32::from_rgb(212, 212, 212)),
+                    );
+
+                    if !pending.protected_warnings.is_empty() {
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Critical OS files/folders detected. Deleting them can break Windows:",
+                            )
+                            .size(12.0)
+                            .color(Color32::WHITE),
+                        );
+                        ui.add_space(6.0);
+                        for (path, reason) in pending.protected_warnings.iter().take(6) {
+                            ui.label(
+                                egui::RichText::new(format!("• {path}  [{reason}]"))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(180, 180, 180)),
+                            );
+                        }
+                    }
+
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        if Self::ui_button(ui, "Cancel", BtnStyle::Outline, true, 30.0).clicked() {
+                            cancel_modal = true;
+                        }
+                        if !pending.protected_warnings.is_empty()
+                            && pending.protected_warnings.len() < pending.items.len()
+                        {
+                            ui.add_space(6.0);
+                            if Self::ui_button(
+                                ui,
+                                "Exclude System Paths",
+                                BtnStyle::Outline,
+                                true,
+                                30.0,
+                            )
+                            .clicked()
+                            {
+                                exclude_protected = true;
+                            }
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if Self::ui_button(
+                                ui,
+                                "Confirm Delete",
+                                BtnStyle::Primary,
+                                true,
+                                30.0,
+                            )
+                            .clicked()
+                            {
+                                confirm_items = Some(pending.items.clone());
+                            }
+                        });
+                    });
+                });
+
+            if cancel_modal {
+                self.pending_delete = None;
+            } else if exclude_protected {
+                if let Some(mut pending) = self.pending_delete.take() {
+                    pending
+                        .items
+                        .retain(|(p, _, _)| is_protected_system_path(p).is_none());
+                    pending.protected_warnings.clear();
+                    pending.total_bytes = pending.items.iter().map(|(_, s, _)| *s).sum();
+                    if !pending.items.is_empty() {
+                        self.pending_delete = Some(pending);
+                    }
+                }
+            } else if let Some(items) = confirm_items {
+                self.pending_delete = None;
+                self.execute_delete(items);
+            }
+        }
     }
 }
-###__QUOTA_FILE_END__###
-
-###__QUOTA_BIN_BEGIN:assets/icon.ico__###
-AAABAAQAEBAAAAEAIABoBAAARgAAACAgAAABACAAqBAAAK4EAAAwMAAAAQAgAKglAABWFQAAAAAA
-AAEAIABsCQAA/joAACgAAAAQAAAAIAAAAAEAIAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAQEBD/
-DAwM/wwMDP8MDAz/DAwM/wwMDP8MDAz/DAwM/wwMDP8MDAz/DAwM/wwMDP8MDAz/DAwM/wwMDP8Q
-EBD/DAwM/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/DAwM/wwMDP8AAAD/AAAA/wEBAf97e3v/nZ2d/42Njf+Ghob/hoaG/4WFhf+ampr/goKC
-/wAAAP8AAAD/AAAA/wwMDP8MDAz/AAAA/wEBAf8AAAD/ICAg/wkJCf8xMTH/XV1d/2ZmZv9aWlr/
-FhYW/wMDA/8CAgL/AAAA/wAAAP8MDAz/DAwM/wAAAP8EBAT/AAAA/3d3d//CwsL/hYWF/0pKSv88
-PDz/hoaG/93d3f8wMDD/AAAA/wICAv8AAAD/DAwM/wwMDP8AAAD/BAQE/wAAAP+NjY3/nJyc/wAA
-AP8CAgL/AwMD/wAAAP+0tLT/v7+//wAAAP8DAwP/AAAA/wwMDP8MDAz/AAAA/wMDA/8AAAD/ZWVl
-/yIiIv8AAAD/AgIC/wICAv8AAAD/wcHB/7u7u/8AAAD/AwMD/wAAAP8MDAz/DAwM/wAAAP8AAAD/
-AAAA/wcHB/8CAgL/AAAA/w8PD/9MTEz/w8PD//j4+P83Nzf/AAAA/wMDA/8AAAD/DAwM/wwMDP8A
-AAD/AAAA/wEBAf8AAAD/Li4u/7q6uv/p6en/1tbW/5OTk/8fHx//AAAA/wEBAf8AAAD/AAAA/wwM
-DP8MDAz/AAAA/wICAv8AAAD/Kioq//v7+/+ysrL/JSUl/wAAAP8AAAD/AQEB/wICAv8AAAD/AAAA
-/wAAAP8MDAz/DAwM/wAAAP8EBAT/AAAA/4SEhP/l5eX/AAAA/wAAAP8GBgb/AAAA/1dXV/8eHh7/
-AAAA/wEBAf8AAAD/DAwM/wwMDP8AAAD/BAQE/wAAAP9ZWVn/+Pj4/yEhIf8AAAD/AAAA/yIiIv/P
-z8//GBgY/wAAAP8BAQH/AAAA/wwMDP8MDAz/AAAA/wAAAP8BAQH/AAAA/3Nzc/+3t7f/dHR0/3V1
-df+ZmZn/o6Oj/xYWFv8AAAD/AQEB/wAAAP8MDAz/DAwM/wAAAP8AAAD/AAAA/wEBAf8AAAD/CQkJ
-/yMjI/8fHx//AwMD/wUFBf8DAwP/AAAA/wEBAf8AAAD/DAwM/wwMDP8AAAD/AAAA/wAAAP8AAAD/
-AgIC/wAAAP8AAAD/AAAA/wEBAf8CAgL/AAAA/wAAAP8AAAD/AAAA/wwMDP8QEBD/DAwM/wwMDP8M
-DAz/DAwM/wwMDP8MDAz/DQ0N/w0NDf8MDAz/DAwM/wwMDP8MDAz/DAwM/wwMDP8QEBD/AAAAAAAA
-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
-ACgAAAAgAAAAQAAAAAEAIAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAANDQ3/FxcX/xUVFf8VFRX/
-FRUV/xUVFf8VFRX/FRUV/xUVFf8VFRX/FRUV/xUVFf8VFRX/FRUV/xUVFf8VFRX/FRUV/xUVFf8V
-FRX/FRUV/xUVFf8VFRX/FRUV/xUVFf8VFRX/FRUV/xUVFf8VFRX/FRUV/xUVFf8XFxf/DQ0N/xcX
-F/8NDQ3/BQUF/wcHB/8GBgb/BgYG/wYGBv8GBgb/BgYG/wYGBv8GBgb/BgYG/wYGBv8GBgb/BgYG
-/wYGBv8GBgb/BgYG/wYGBv8GBgb/BgYG/wYGBv8GBgb/BgYG/wYGBv8GBgb/BgYG/wYGBv8HBwf/
-BQUF/w0NDf8XFxf/FRUV/wYGBv8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8CAgL/AwMD/wMDA/8D
-AwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8CAgL/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/BgYG/xUVFf8VFRX/BwcH/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8HBwf/FRUV/xUVFf8GBgb/AAAA/wAAAP8A
-AAD/AAAA/wEBAf8AAAD/aWlp/5WVlf+Li4v/jY2N/42Njf+NjY3/jY2N/42Njf+NjY3/jY2N/42N
-jf+NjY3/jY2N/4uLi/+VlZX/aWlp/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wYGBv8VFRX/FRUV
-/wYGBv8AAAD/AAAA/wAAAP8AAAD/AgIC/wAAAP+bm5v/3t7e/87Ozv/Q0ND/0dHR/9PT0//U1NT/
-1NTU/9TU1P/U1NT/1NTU/9TU1P/R0dH/zc3N/9vb2/+ampr/AAAA/wICAv8AAAD/AAAA/wAAAP8A
-AAD/BgYG/xUVFf8VFRX/BgYG/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8GBgb/FRUV/xUVFf8GBgb/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-DAwM/0tLS/8CAgL/AAAA/wUFBf8+Pj7/gICA/6SkpP+ysrL/r6+v/5aWlv9bW1v/Gxsb/wAAAP8E
-BAT/AgIC/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wYGBv8VFRX/FRUV/wYGBv8AAAD/AAAA/wAA
-AP8AAAD/AQEB/wAAAP8SEhL/7e3t/0VFRf9mZmb/7e3t/+/v7/+wsLD/gYGB/3BwcP+Dg4P/x8fH
-///////29vb/kZGR/woKCv8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/BgYG/xUVFf8VFRX/
-BgYG/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xEREf/r6+v/+fn5//////+MjIz/CgoK/wAAAP8B
-AQH/AAAA/wICAv8AAAD/QkJC//Dw8P//////sLCw/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8GBgb/FRUV/xUVFf8GBgb/AAAA/wAAAP8AAAD/AAAA/wEBAf8AAAD/ERER/+zs7P//////V1dX
-/wAAAP8DAwP/AwMD/wQEBP8EBAT/BAQE/wYGBv8AAAD/c3Nz////////////RUVF/wAAAP8DAwP/
-AAAA/wAAAP8AAAD/AAAA/wYGBv8VFRX/FRUV/wYGBv8AAAD/AAAA/wAAAP8AAAD/AQEB/wAAAP8O
-Dg7//Pz8/5iYmP8AAAD/BgYG/wEBAf8AAAD/AAAA/wAAAP8AAAD/AgIC/wAAAP8zMzP/////////
-//96enr/AAAA/wQEBP8AAAD/AAAA/wAAAP8AAAD/BgYG/xUVFf8VFRX/BgYG/wAAAP8AAAD/AAAA
-/wAAAP8BAQH/AAAA/xMTE//p6en/LCws/wAAAP8CAgL/AAAA/wAAAP8AAAD/AAAA/wAAAP8FBQX/
-AAAA/zw8PP///////////3Z2dv8AAAD/BAQE/wAAAP8AAAD/AAAA/wAAAP8GBgb/FRUV/xUVFf8G
-Bgb/AAAA/wAAAP8AAAD/AAAA/wEBAf8AAAD/Ghoa/7Kysv8EBAT/AAAA/wAAAP8AAAD/AAAA/wIC
-Av8EBAT/AwMD/wEBAf8AAAD/pqam////////////QUFB/wAAAP8DAwP/AAAA/wAAAP8AAAD/AAAA
-/wYGBv8VFRX/FRUV/wYGBv8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8CAgL/DAwM/wAAAP8AAAD/
-AgIC/wQEBP8BAQH/AAAA/wEBAf8AAAD/Hh4e/6mpqf///////////7u7u/8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/BgYG/xUVFf8VFRX/BgYG/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AgIC/wMDA/8AAAD/AAAA/wEBAf8fHx//WVlZ/6mpqf/09PT////////////FxcX/FxcX
-/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8GBgb/FRUV/xUVFf8GBgb/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wICAv8CAgL/AAAA/ykpKf+Dg4P/ysrK//n5+f///////v7+///////V
-1dX/aWlp/wUFBf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wYGBv8VFRX/FRUV/wYG
-Bv8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xEREf+goKD//Pz8////////////9PT0
-/7q6uv94eHj/Nzc3/wUFBf8AAAD/AgIC/wICAv8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-BgYG/xUVFf8VFRX/BgYG/wAAAP8AAAD/AAAA/wAAAP8AAAD/AQEB/wAAAP8SEhL/z8/P////////
-////1dXV/2ZmZv8YGBj/AAAA/wEBAf8AAAD/AQEB/wQEBP8CAgL/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8GBgb/FRUV/xUVFf8GBgb/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/AAAA
-/5KSkv///////////5qamv8EBAT/AAAA/wAAAP8CAgL/BAQE/wMDA/8AAAD/AQEB/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wYGBv8VFRX/FRUV/wYGBv8AAAD/AAAA/wAAAP8A
-AAD/AQEB/wAAAP8GBgb/2tra///////U1NT/BQUF/wAAAP8FBQX/AgIC/wAAAP8AAAD/AAAA/wAA
-AP8BAQH/ioqK/xUVFf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/BgYG/xUVFf8VFRX/BgYG
-/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xEREf/n5+f//////6Ghof8AAAD/BQUF/wAAAP8AAAD/
-AAAA/wAAAP8BAQH/AAAA/x0dHf/e3t7/FRUV/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8G
-Bgb/FRUV/xUVFf8GBgb/AAAA/wAAAP8AAAD/AAAA/wEBAf8AAAD/AgIC/9PT0///////vr6+/wAA
-AP8FBQX/AwMD/wEBAf8BAQH/AwMD/wcHB/8AAAD/enp6//r6+v8ODg7/AAAA/wEBAf8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wYGBv8VFRX/FRUV/wYGBv8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8AAAD/
-cHBw////////////UFBQ/wAAAP8DAwP/AAAA/wAAAP8CAgL/AAAA/0RERP/9/f3/7u7u/xAQEP8A
-AAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/BgYG/xUVFf8VFRX/BgYG/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wEBAf8AAAD/hoaG///////+/v7/l5eX/zU1Nf8ZGRn/Ghoa/zw8PP+jo6P/////
-/+Li4v/m5ub/ExMT/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8GBgb/FRUV/xUVFf8GBgb/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wICAv8AAAD/Li4u/5CQkP/b29v/6Ojo/97e3v/b
-29v/3d3d/729vf9WVlb/ERER/729vf8YGBj/AAAA/wEBAf8AAAD/AAAA/wAAAP8AAAD/AAAA/wYG
-Bv8VFRX/FRUV/wYGBv8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AQEB/wMDA/8AAAD/AAAA
-/wAAAP8ICAj/FhYW/xISEv8CAgL/AAAA/wAAAP8AAAD/DAwM/wICAv8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/BgYG/xUVFf8VFRX/BgYG/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wICAv8EBAT/AQEB/wAAAP8AAAD/AAAA/wAAAP8DAwP/BAQE/wEBAf8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8GBgb/FRUV/xUVFf8HBwf/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AQEB/wEBAf8BAQH/AQEB/wAAAP8AAAD/
-AAAA/wEBAf8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wcHB/8VFRX/FRUV/wYGBv8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/BgYG
-/xUVFf8XFxf/DQ0N/wUFBf8HBwf/BgYG/wYGBv8GBgb/BgYG/wYGBv8GBgb/BgYG/wYGBv8GBgb/
-BgYG/wYGBv8GBgb/BgYG/wYGBv8GBgb/BgYG/wYGBv8GBgb/BgYG/wYGBv8GBgb/BgYG/wYGBv8G
-Bgb/BwcH/wUFBf8NDQ3/FxcX/w0NDf8XFxf/FRUV/xUVFf8VFRX/FRUV/xUVFf8VFRX/FRUV/xUV
-Ff8VFRX/FRUV/xUVFf8VFRX/FRUV/xUVFf8VFRX/FRUV/xUVFf8VFRX/FRUV/xUVFf8VFRX/FRUV
-/xUVFf8VFRX/FRUV/xUVFf8VFRX/FRUV/xcXF/8NDQ3/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAoAAAAMAAAAGAA
-AAABACAAAAAAAAAkAAAAAAAAAAAAAAAAAAAAAAAAAwMD/w8PD/8RERH/EBAQ/xAQEP8QEBD/EBAQ
-/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/
-EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8Q
-EBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/ERER/w8PD/8DAwP/Dw8P/yUl
-Jf8XFxf/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ
-/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/
-GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8Z
-GRn/FxcX/yUlJf8PDw//EBAQ/xgYGP8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xgYGP8QEBD/EBAQ/xkZGf8AAAD/AQEB/wEBAf8B
-AQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEB
-Af8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB
-/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AAAA/xkZGf8QEBD/
-EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AgIC/wMDA/8D
-AwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMD
-A/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8CAgL/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wEBAf8AAAD/Jycn/0JCQv89PT3/Pj4+/z4+Pv8+Pj7/
-Pj4+/z4+Pv8+Pj7/Pj4+/z4+Pv8+Pj7/Pj4+/z4+Pv8+Pj7/Pj4+/z4+Pv8+Pj7/Pj4+/z4+Pv8+
-Pj7/PT09/0JCQv8nJyf/AAAA/wEBAf8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZ
-Gf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wQEBP8AAAD/n5+f
-///////7+/v/////////////////////////////////////////////////////////////////
-////////////////////////////////+/v7//////+fn5//AAAA/wQEBP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wICAv8AAAD/YmJi/6ioqP+bm5v/nZ2d/52dnf+dnZ3/nZ2d/52dnf+dnZ3/nZ2d
-/52dnf+enp7/np6e/56env+enp7/nZ2d/52dnf+dnZ3/nZ2d/52dnf+dnZ3/m5ub/6ioqP9iYmL/
-AAAA/wICAv8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8A
-AAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/
-AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AwMD/wICAv8AAAD/BQUF/wQEBP8HBwf/BgYG/wAAAP8AAAD/AAAA/wAAAP8BAQH/BwcH/wgI
-CP8EBAT/AAAA/wAAAP8AAAD/AAAA/wUFBf8HBwf/BAQE/wQEBP8CAgL/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8CAgL/AAAA/09PT/93d3f/AAAA/wMDA/8AAAD/AAAA/xsbG/9b
-W1v/m5ub/8vLy//m5ub/9fX1//b29v/q6ur/0NDQ/6enp/91dXX/MDAw/wEBAf8AAAD/AwMD/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ
-/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8EBAT/AAAA/4CAgP//////
-LCws/wAAAP9OTk7/t7e3//v7+///////+vr6/87Ozv+np6f/lpaW/5ycnP+9vb3/8fHx///////+
-/v7//v7+/8TExP88PDz/AAAA/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8EBAT/AAAA/3t7e///////srKy/7S0tP///////////8vLy/9SUlL/DQ0N/wAAAP8AAAD/
-AAAA/wEBAf8AAAD/CQkJ/19fX//l5eX///////39/f//////cHBw/wAAAP8CAgL/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8EBAT/AAAA/4CAgP//////+fn5///////39/f/Z2dn
-/wAAAP8BAQH/AAAA/wICAv8EBAT/BAQE/wQEBP8CAgL/AgIC/wAAAP8hISH/4ODg///////7+/v/
-/////05OTv8AAAD/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8Q
-EBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8EBAT/AAAA/39/
-f///////+vr6//b29v9FRUX/AAAA/wQEBP8EBAT/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AQEB
-/wcHB/8AAAD/TU1N///////6+vr//////8jIyP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8EBAT/AAAA/39/f////////////2FhYf8AAAD/BgYG/wEBAf8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/BQUF/9nZ2f///////v7+//r6+v8nJyf/AAAA
-/wICAv8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/
-AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8EBAT/AAAA/319ff//////sLCw/wAAAP8D
-AwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8CAgL/AAAA/7i4
-uP//////+vr6//////9BQUH/AAAA/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA
-/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8EBAT/
-AAAA/319ff//////QUFB/wAAAP8DAwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8CAgL/AAAA/8LCwv//////+/v7//////89PT3/AAAA/wMDA/8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8EBAT/AAAA/4eHh//y8vL/BQUF/wAAAP8BAQH/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8AAAD/Hh4e//Ly8v////////////X19f8f
-Hx//AAAA/wICAv8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZ
-Gf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8EBAT/AAAA/4WFhf+4uLj/AAAA
-/wICAv8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8CAgL/BAQE/wEBAf8AAAD/
-pKSk///////5+fn//////8PDw/8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8B
-AQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/woKCv8MDAz/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wEBAf8DAwP/BAQE
-/wICAv8BAQH/AAAA/xUVFf+srKz///////z8/P/6+vr//////1VVVf8AAAD/AwMD/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wEB
-Af8EBAT/AwMD/wAAAP8AAAD/AQEB/wAAAP8jIyP/hISE/+zs7P//////+fn5//v7+///////lJSU
-/wAAAP8CAgL/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/
-EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wEBAf8B
-AQH/AAAA/wAAAP8CAgL/AwMD/wAAAP8AAAD/AAAA/wkJCf82Njb/d3d3/8HBwf/4+Pj///////z8
-/P/6+vr///////////+Ghob/AAAA/wICAv8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AQEB/wMDA/8BAQH/AAAA/xQUFP9eXl7/qamp/+Li4v//
-////////////////////////////////////wcHB/zs7O/8AAAD/AwMD/wEBAf8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AwMD/wAAAP8jIyP/
-mZmZ//Dw8P///////v7+///////////////////////9/f3/29vb/5KSkv83Nzf/AAAA/wAAAP8D
-AwP/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZ
-Gf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8CAgL/AAAA/3Z2dv/4+Pj///////39/f/7+/v////////////s7Oz/sLCw/2xsbP8uLi7/
-BQUF/wAAAP8AAAD/AgIC/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wEBAf8AAAD/mpqa///////8/Pz/+fn5///////8/Pz/t7e3
-/1RUVP8QEBD/AAAA/wEBAf8AAAD/AAAA/wQEBP8DAwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8A
-AAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/wAAAP90dHT///////n5
-+f/7+/v//////8XFxf8zMzP/AAAA/wEBAf8AAAD/AwMD/wQEBP8CAgL/AQEB/wAAAP8AAAD/AAAA
-/wEBAf8EBAT/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/
-AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8B
-AQH/AAAA/xMTE//o6Oj///////v7+///////oaGh/wAAAP8AAAD/AwMD/wQEBP8BAQH/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/AAAA/1JSUv//////+vr6///////a2tr/CgoK/wAAAP8E
-BAT/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8CAgL/AAAA/yQkJP+YmJj/CgoK/wAA
-AP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ
-/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8EBAT/AAAA/3t7e///////
-9/f3//////+Li4v/AAAA/wUFBf8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8D
-AwP/AAAA/1tbW//8/Pz/Dg4O/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8EBAT/AAAA/39/f///////9/f3//////9xcXH/AAAA/wQEBP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8EBAT/AAAA/6CgoP/7+/v/DQ0N/wAAAP8BAQH/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8EBAT/AAAA/2NjY///////9/f3//////+SkpL/AAAA
-/wUFBf8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wICAv8AAAD/HR0d//T09P/y8vL/
-EBAQ/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8Q
-EBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8CAgL/AAAA/yAg
-IP/z8/P//v7+///////f39//Dg4O/wAAAP8EBAT/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD
-/wMDA/8AAAD/pqam///////r6+v/ERER/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AwMD/wAAAP+BgYH///////f39///////np6e/wAAAP8BAQH/AQEB/wQE
-BP8EBAT/BAQE/wQEBP8BAQH/AAAA/wAAAP+NjY3////////////u7u7/ERER/wAAAP8BAQH/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/
-AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wEBAf8AAAD/mJiY///////8
-/Pz//////7e3t/8tLS3/AAAA/wEBAf8AAAD/AAAA/wAAAP8AAAD/Nzc3/7+/v////////Pz8////
-///t7e3/ERER/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA
-/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8CAgL/AAAA/1dXV//Z2dn///////7+/v//////19fX/6CgoP+Ghob/h4eH/6ampv/h
-4eH////////////l5eX/Xl5e/5eXl///////Dg4O/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AwMD/wAAAP8GBgb/Q0ND/4iIiP+9vb3/
-5eXl//r6+v///////Pz8/+3t7f/Kysr/j4+P/0hISP8ODg7/AAAA/01NTf/p6en/DQ0N/wAAAP8B
-AQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZ
-Gf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wMDA/8BAQH/AAAA/wAAAP8AAAD/AgIC/wkJCf8NDQ3/CgoK/wICAv8AAAD/AAAA/wAAAP8BAQH/
-AwMD/wQEBP8QEBD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8B
-AQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AwMD/wQEBP8CAgL/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8CAgL/BAQE/wMDA/8BAQH/AAAA/wEBAf8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AQEB/wEBAf8BAQH/AQEB/wEBAf8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/
-EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB
-/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/
-AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8B
-AQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AAAA/xkZ
-Gf8QEBD/EBAQ/xgYGP8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8BAQH/AAAA/xgYGP8QEBD/Dw8P/yUlJf8XFxf/GRkZ/xkZGf8ZGRn/GRkZ/xkZ
-Gf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ
-/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/
-GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/FxcX/yUlJf8PDw//AwMD/w8PD/8R
-ERH/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQ
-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
-YSWMAAAAAElFTkSuQmCC
-###__QUOTA_BIN_END__###
-
-###__QUOTA_BIN_BEGIN:assets/icon_64.rgba__###
-AAAA/wICAv8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8E
-BAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQE
-BP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE
-/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/
-BAQE/wQEBP8EBAT/BAQE/wQEBP8CAgL/AAAA/wICAv8mJib/KCgo/ycnJ/8nJyf/Jycn/ycnJ/8n
-Jyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycn
-J/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn
-/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/
-Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8oKCj/JiYm/wICAv8E
-BAT/KCgo/wcHB/8CAgL/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMD
-A/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD
-/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/
-AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8D
-AwP/AwMD/wMDA/8CAgL/BwcH/ygoKP8EBAT/BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8nJyf/BAQE/wQE
-BP8nJyf/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8DAwP/Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/BAQE
-/ycnJ/8DAwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/Jycn/wQEBP8EBAT/
-Jycn/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AQEB/wEBAf8BAQH/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wEBAf8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8nJyf/BAQE/wQEBP8n
-Jyf/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/BAQE/wICAv8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/wQEBP8CAgL/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8DAwP/Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AgIC
-/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wcHB/8ODg7/Dw8P/w0NDf8FBQX/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8DAwP/AQEB/wAAAP8ICAj/EBAQ/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/BAQE/ycn
-J/8DAwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AgIC/wAAAP8AAAD/DAwM/0VFRf+AgID/rq6u/8rKyv/e3t7/
-7u7u//Pz8//v7+//39/f/8fHx/+ioqL/dHR0/zc3N/8FBQX/AAAA/wMDA/8AAAD/oqKi/+3t7f8M
-DAz/AAAA/wEBAf8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/wAAAP8hISH/
-kJCQ/+bm5v///////v7+//7+/v/+/v7///////v7+//y8vL/9PT0//39/f///////v7+///////9
-/f3/2dnZ/4GBgf8VFRX/BQUF/+Xl5f/19fX/Dg4O/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/Jycn/wQEBP8EBAT/Jycn
-/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AQEB/wAAAP93d3f/9vb2///////9/f3//f39///////Ly8v/dnZ2/zw8PP8e
-Hh7/EBAQ/xAQEP8gICD/QUFB/39/f//W1tb///////39/f//////5ubm/5WVlf/9/f3/7u7u/xAQ
-EP8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AwMD/ycnJ/8EBAT/BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wICAv+mpqb///////z8/P/5
-+fn//////+jo6P9VVVX/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/BQUF/2Nj
-Y//p6en///////z8/P/9/f3//////+7u7v8QEBD/AAAA/wEBAf8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/
-AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AgIC/wAAAP+Ojo7///////n5+f/8/Pz//////9zc3P8gICD/AAAA/wICAv8EBAT/AgIC/wEB
-Af8BAQH/AQEB/wEBAf8DAwP/AwMD/wICAv8AAAD/Hx8f/9DQ0P//////+Pj4///////u7u7/EBAQ
-/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8DAwP/Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AgIC/wAAAP85OTn///////z8/P/9/f3///////7+
-/v88PDz/AAAA/wUFBf8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/BAQE
-/wAAAP8XFxf/2tra////////////7u7u/xAQEP8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/BAQE/ycnJ/8D
-AwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMD
-A/8AAAD/nZ2d///////7+/v/+/v7//////+rq6v/AAAA/wQEBP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8EBAT/AAAA/z4+Pv/9/f3//////+7u7v8QEBD/
-AAAA/wEBAf8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/9fX1////////f39//v7+///////ZGRk
-/wAAAP8DAwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wMDA/8AAAD/n5+f///////r6+v/EBAQ/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/Jycn/wQEBP8EBAT/Jycn/wMD
-A/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA
-/xAQEP/t7e3///////39/f/8/Pz//////0JCQv8AAAD/AgIC/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8CAgL/AAAA/zo6Ov//////7e3t/xAQEP8A
-AAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AwMD/ycnJ/8EBAT/BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AQEB/wAAAP8QEBD/7e3t///////9/f3//Pz8//////9OTk7/
-AAAA/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8EBAT/2tra//Ly8v8ODg7/AAAA/wEBAf8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/AwMD
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-CAgI/97e3v///////f39//v7+///////hoaG/wAAAP8EBAT/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8CAgL/AAAA/66urv/9/f3/DQ0N/wAA
-AP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8DAwP/Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AgIC/wAAAP+zs7P///////v7+//9/f3//////+Pj4/8S
-EhL/AAAA/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AQEB/wAAAP9ISEj/gICA/wYGBv8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/BAQE/ycnJ/8DAwP/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8A
-AAD/ZGRk///////6+vr///////z8/P//////qqqq/wAAAP8AAAD/BAQE/wEBAf8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wwMDP/a2tr///////z8/P///////Pz8////
-//+7u7v/HBwc/wAAAP8BAQH/AwMD/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wICAv8EBAT/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/Jycn/wQEBP8EBAT/Jycn/wMDA/8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wIC
-Av8AAAD/SUlJ///////9/f3//Pz8///////8/Pz//////+/v7/9/f3//FhYW/wAAAP8AAAD/AAAA
-/wMDA/8DAwP/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AwMD/ycnJ/8EBAT/BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AgIC/wAAAP9eXl7///////7+/v/6+vr//v7+
-//z8/P/9/f3//////+/v7/+fn5//RERE/wkJCf8AAAD/AAAA/wAAAP8AAAD/AwMD/wMDA/8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/AwMD/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8DAwP/AAAA/0ZGRv/k5OT///////39/f/7+/v/+/v7//v7+//+/v7//v7+///////k5OT/
-oqKi/15eXv8iIiL/AQEB/wAAAP8AAAD/AAAA/wMDA/8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8DAwP/Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8AAAD/EhIS/42Njf/z8/P/
-//////7+/v/9/f3/+fn5//j4+P/8/Pz///////7+/v//////+fn5/87Ozv+QkJD/RUVF/wkJCf8A
-AAD/AAAA/wMDA/8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/BAQE/ycnJ/8DAwP/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AgIC/wEBAf8AAAD/Gxsb/3x8fP/X19f///////7+/v/+/v7///////r6+v/3
-9/f/+fn5//7+/v///////v7+///////h4eH/iYmJ/yIiIv8AAAD/AQEB/wICAv8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wMDA/8nJyf/BAQE/wQEBP8nJyf/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AwMD/wAAAP8A
-AAD/BQUF/zg4OP+BgYH/wcHB//Pz8////////v7+///////9/f3/+Pj4//n5+f/9/f3//v7+////
-///29vb/k5OT/xMTE/8AAAD/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AwMD/wAAAP8AAAD/AAAA/wAAAP8YGBj/UFBQ/5KS
-kv/W1tb//f39///////+/v7/+/v7//v7+//7+/v//f39///////m5ub/RkZG/wAAAP8DAwP/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AwMD/ycnJ/8EBAT/BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AgIC/wQEBP8BAQH/AAAA/wAAAP8AAAD/AwMD/zIyMv+JiYn/5OTk///////9/f3//Pz8
-//7+/v/6+vr//v7+//7+/v9dXV3/AAAA/wICAv8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/AwMD/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wEBAf8DAwP/AwMD
-/wAAAP8AAAD/AAAA/wsLC/9qamr/5ubm///////7+/v///////z8/P/9/f3/+/v7/z4+Pv8AAAD/
-AgIC/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8D
-AwP/Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8QEBD/CAgI/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AgIC/wMDA/8BAQH/AAAA/xMTE/+vr6//
-//////z8/P//////+/v7///////Ozs7/BQUF/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/BAQE/ycnJ/8DAwP/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AQEB/wAAAP8LCwv/7+/v
-/4yMjP8AAAD/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AQEB/wQEBP8AAAD/AAAA/6enp////////Pz8///////7+/v//////1VVVf8A
-AAD/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMD
-A/8nJyf/BAQE/wQEBP8nJyf/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wEBAf8AAAD/DQ0N//v7+//FxcX/AAAA/wEBAf8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AgIC/wAAAP8S
-EhL/5eXl///////9/f3/+/v7//////+kpKT/AAAA/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/w8PD//w8PD/
-9PT0/xoaGv8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8EBAT/AAAA/4uLi///////+/v7//z8/P//////0tLS/wEB
-Af8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD
-/ycnJ/8EBAT/BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AQEB/wAAAP8QEBD/6+vr//////9oaGj/AAAA/wMDA/8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/wAA
-AP9YWFj///////v7+//9/f3//////+rq6v8ODg7/AAAA/wEBAf8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/AwMD/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wEBAf8AAAD/EBAQ/+zs7P//
-////0tLS/wcHB/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8AAAD/T09P///////8/Pz//f39///////t7e3/EBAQ
-/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/
-Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8BAQH/AAAA/xAQEP/u7u7///////////94eHj/AAAA/wUFBf8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/AAAA
-/2dnZ///////+/v7//39/f//////29vb/wYGBv8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/BAQE/ycnJ/8DAwP/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AQEB/wAAAP8QEBD/7u7u////
-///+/v7/+fn5/z8/P/8AAAD/BQUF/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/wAAAP+mpqb///////v7+//7+/v//////6+vr/8AAAD/
-AgIC/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8n
-Jyf/BAQE/wQEBP8nJyf/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wEBAf8AAAD/EBAQ/+7u7v//////+/v7///////p6en/MzMz/wAAAP8EBAT/AgIC
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/BAQE/wAAAP8uLi7/
-9/f3///////+/v7/+vr6//////9aWlr/AAAA/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xAQEP/u7u7/////
-//39/f/7+/v//f39//Ly8v9XV1f/AAAA/wEBAf8CAgL/AwMD/wICAv8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wEBAf8DAwP/BAQE/wAAAP8LCwv/xsbG///////8/Pz/+vr6///////IyMj/AwMD/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/ycn
-J/8EBAT/BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AQEB/wAAAP8QEBD/7u7u///////z8/P/7+/v///////+/v7//////6qqqv8qKir/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8CAgL/AgIC/wAAAP8AAAD/AQEB/wAAAP8mJib/ysrK///////6
-+vr/+vr6///////o6Oj/Kioq/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/AwMD/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wEBAf8AAAD/EBAQ/+jo6P//////
-mJiY/xUVFf+pqan/+/v7//7+/v//////+Pj4/7Gxsf9dXV3/JiYm/wcHB/8AAAD/AAAA/wAAAP8A
-AAD/Dg4O/z09Pf+YmJj/9PT0//7+/v/6+vr//f39///////Q0ND/KCgo/wAAAP8CAgL/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/Jycn
-/wQEBP8EBAT/Jycn/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8BAQH/AAAA/w8PD//w8PD//f39/yoqKv8AAAD/AAAA/ysrK/+SkpL/4eHh///////+
-/v7///////7+/v/l5eX/ycnJ/7y8vP+7u7v/ysrK/+rq6v///////v7+//7+/v/+/v7//////+Hh
-4f9zc3P/CAgI/wAAAP8CAgL/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8JCQn/vLy8/4WFhf8A
-AAD/BAQE/wICAv8AAAD/AAAA/wsLC/9DQ0P/hISE/7m5uf/i4uL//Pz8///////+/v7//v7+//7+
-/v//////+Pj4/+Xl5f/Hx8f/k5OT/0lJSf8JCQn/AAAA/wICAv8CAgL/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8nJyf/
-BAQE/wQEBP8nJyf/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AQEB/wAAAP8AAAD/AgIC/wMDA/8AAAD/AAAA/wAA
-AP8AAAD/BwcH/xwcHP8vLy//Ozs7/z8/P/89PT3/MjIy/yMjI/8NDQ3/AAAA/wAAAP8AAAD/AAAA
-/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AgIC/wQEBP8GBgb/BgYG/wQE
-BP8EBAT/BAQE/wQEBP8EBAT/BQUF/wcHB/8ICAj/BgYG/wEBAf8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wUFBf8ICAj/BwcH/wUFBf8EBAT/BAQE/wQEBP8EBAT/BAQE/wICAv8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/ycnJ/8E
-BAT/BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/AwMD/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AgIC/wAAAP8/Pz//h4eH/3x8fP9+fn7/fn5+
-/35+fv9+fn7/fn5+/35+fv9+fn7/fn5+/35+fv9+fn7/fn5+/35+fv9+fn7/fn5+/35+fv9+fn7/
-fn5+/35+fv9+fn7/fn5+/35+fv9+fn7/fn5+/35+fv9+fn7/fn5+/3x8fP+Hh4f/Pz8//wAAAP8C
-AgL/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/Jycn/wQE
-BP8EBAT/Jycn/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wQEBP8AAAD/f39////////6+vr/////////////////////////////////////////////////
-////////////////////////////////////////////////////////////////////////////
-///////////////6+vr//////39/f/8AAAD/BAQE/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8EBAT/AAAA/3V1df/7+/v/5ubm/+rq6v/q6ur/
-6urq/+rq6v/q6ur/6urq/+rq6v/q6ur/6urq/+rq6v/q6ur/6urq/+rq6v/q6ur/6urq/+rq6v/q
-6ur/6urq/+rq6v/q6ur/6urq/+rq6v/q6ur/6urq/+rq6v/q6ur/5ubm//v7+/91dXX/AAAA/wQE
-BP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8nJyf/BAQE
-/wQEBP8nJyf/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8ICAj/ERER/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8Q
-EBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQ
-EP8QEBD/EBAQ/xAQEP8RERH/CAgI/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8DAwP/Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/
-BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEB
-Af8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB
-/wEBAf8BAQH/AQEB/wEBAf8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/AwMD/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/Jycn/wQEBP8E
-BAT/Jycn/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/AAAA/wAA
-AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA
-/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
-AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8A
-AAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8nJyf/BAQE/wQE
-BP8oKCj/BwcH/wICAv8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD
-/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/
-AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8D
-AwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMD
-A/8DAwP/AwMD/wICAv8HBwf/KCgo/wQEBP8CAgL/JiYm/ygoKP8nJyf/Jycn/ycnJ/8nJyf/Jycn
-/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/
-Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8n
-Jyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycn
-J/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/KCgo/yYmJv8CAgL/AAAA
-/wICAv8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/
-BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8E
-BAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQE
-BP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE
-/wQEBP8EBAT/BAQE/wQEBP8CAgL/AAAA/w==
-###__QUOTA_BIN_END__###
+###__QUOTA_FILE_END:src/gui.rs
+###__QUOTA_B64_BEGIN:assets/icon.ico
+AAABAAQAEBAAAAEAIABoBAAARgAAACAgAAABACAAqBAAAK4EAAAwMAAAAQAgAKglAABWFQAAAAAAAAEAIABsCQAA/joAACgA
+AAAQAAAAIAAAAAEAIAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAQEBD/DAwM/wwMDP8MDAz/DAwM/wwMDP8MDAz/DAwM/wwM
+DP8MDAz/DAwM/wwMDP8MDAz/DAwM/wwMDP8QEBD/DAwM/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/DAwM/wwMDP8AAAD/AAAA/wEBAf97e3v/nZ2d/42Njf+Ghob/hoaG/4WFhf+ampr/goKC/wAA
+AP8AAAD/AAAA/wwMDP8MDAz/AAAA/wEBAf8AAAD/ICAg/wkJCf8xMTH/XV1d/2ZmZv9aWlr/FhYW/wMDA/8CAgL/AAAA/wAA
+AP8MDAz/DAwM/wAAAP8EBAT/AAAA/3d3d//CwsL/hYWF/0pKSv88PDz/hoaG/93d3f8wMDD/AAAA/wICAv8AAAD/DAwM/wwM
+DP8AAAD/BAQE/wAAAP+NjY3/nJyc/wAAAP8CAgL/AwMD/wAAAP+0tLT/v7+//wAAAP8DAwP/AAAA/wwMDP8MDAz/AAAA/wMD
+A/8AAAD/ZWVl/yIiIv8AAAD/AgIC/wICAv8AAAD/wcHB/7u7u/8AAAD/AwMD/wAAAP8MDAz/DAwM/wAAAP8AAAD/AAAA/wcH
+B/8CAgL/AAAA/w8PD/9MTEz/w8PD//j4+P83Nzf/AAAA/wMDA/8AAAD/DAwM/wwMDP8AAAD/AAAA/wEBAf8AAAD/Li4u/7q6
+uv/p6en/1tbW/5OTk/8fHx//AAAA/wEBAf8AAAD/AAAA/wwMDP8MDAz/AAAA/wICAv8AAAD/Kioq//v7+/+ysrL/JSUl/wAA
+AP8AAAD/AQEB/wICAv8AAAD/AAAA/wAAAP8MDAz/DAwM/wAAAP8EBAT/AAAA/4SEhP/l5eX/AAAA/wAAAP8GBgb/AAAA/1dX
+V/8eHh7/AAAA/wEBAf8AAAD/DAwM/wwMDP8AAAD/BAQE/wAAAP9ZWVn/+Pj4/yEhIf8AAAD/AAAA/yIiIv/Pz8//GBgY/wAA
+AP8BAQH/AAAA/wwMDP8MDAz/AAAA/wAAAP8BAQH/AAAA/3Nzc/+3t7f/dHR0/3V1df+ZmZn/o6Oj/xYWFv8AAAD/AQEB/wAA
+AP8MDAz/DAwM/wAAAP8AAAD/AAAA/wEBAf8AAAD/CQkJ/yMjI/8fHx//AwMD/wUFBf8DAwP/AAAA/wEBAf8AAAD/DAwM/wwM
+DP8AAAD/AAAA/wAAAP8AAAD/AgIC/wAAAP8AAAD/AAAA/wEBAf8CAgL/AAAA/wAAAP8AAAD/AAAA/wwMDP8QEBD/DAwM/wwM
+DP8MDAz/DAwM/wwMDP8MDAz/DQ0N/w0NDf8MDAz/DAwM/wwMDP8MDAz/DAwM/wwMDP8QEBD/AAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACgAAAAgAAAAQAAAAAEAIAAAAAAAABAAAAAA
+AAAAAAAAAAAAAAAAAAANDQ3/FxcX/xUVFf8VFRX/FRUV/xUVFf8VFRX/FRUV/xUVFf8VFRX/FRUV/xUVFf8VFRX/FRUV/xUV
+Ff8VFRX/FRUV/xUVFf8VFRX/FRUV/xUVFf8VFRX/FRUV/xUVFf8VFRX/FRUV/xUVFf8VFRX/FRUV/xUVFf8XFxf/DQ0N/xcX
+F/8NDQ3/BQUF/wcHB/8GBgb/BgYG/wYGBv8GBgb/BgYG/wYGBv8GBgb/BgYG/wYGBv8GBgb/BgYG/wYGBv8GBgb/BgYG/wYG
+Bv8GBgb/BgYG/wYGBv8GBgb/BgYG/wYGBv8GBgb/BgYG/wYGBv8HBwf/BQUF/w0NDf8XFxf/FRUV/wYGBv8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8CAgL/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMD
+A/8CAgL/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/BgYG/xUVFf8VFRX/BwcH/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8HBwf/FRUV/xUVFf8GBgb/AAAA/wAAAP8AAAD/AAAA/wEBAf8AAAD/aWlp/5WVlf+Li4v/jY2N/42N
+jf+NjY3/jY2N/42Njf+NjY3/jY2N/42Njf+NjY3/jY2N/4uLi/+VlZX/aWlp/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wYG
+Bv8VFRX/FRUV/wYGBv8AAAD/AAAA/wAAAP8AAAD/AgIC/wAAAP+bm5v/3t7e/87Ozv/Q0ND/0dHR/9PT0//U1NT/1NTU/9TU
+1P/U1NT/1NTU/9TU1P/R0dH/zc3N/9vb2/+ampr/AAAA/wICAv8AAAD/AAAA/wAAAP8AAAD/BgYG/xUVFf8VFRX/BgYG/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8GBgb/FRUV/xUVFf8GBgb/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/DAwM/0tLS/8CAgL/AAAA/wUFBf8+Pj7/gICA/6SkpP+ysrL/r6+v/5aWlv9bW1v/Gxsb/wAAAP8EBAT/AgIC/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wYGBv8VFRX/FRUV/wYGBv8AAAD/AAAA/wAAAP8AAAD/AQEB/wAAAP8SEhL/7e3t/0VF
+Rf9mZmb/7e3t/+/v7/+wsLD/gYGB/3BwcP+Dg4P/x8fH///////29vb/kZGR/woKCv8AAAD/AQEB/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/BgYG/xUVFf8VFRX/BgYG/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xEREf/r6+v/+fn5//////+MjIz/CgoK/wAA
+AP8BAQH/AAAA/wICAv8AAAD/QkJC//Dw8P//////sLCw/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8GBgb/FRUV/xUV
+Ff8GBgb/AAAA/wAAAP8AAAD/AAAA/wEBAf8AAAD/ERER/+zs7P//////V1dX/wAAAP8DAwP/AwMD/wQEBP8EBAT/BAQE/wYG
+Bv8AAAD/c3Nz////////////RUVF/wAAAP8DAwP/AAAA/wAAAP8AAAD/AAAA/wYGBv8VFRX/FRUV/wYGBv8AAAD/AAAA/wAA
+AP8AAAD/AQEB/wAAAP8ODg7//Pz8/5iYmP8AAAD/BgYG/wEBAf8AAAD/AAAA/wAAAP8AAAD/AgIC/wAAAP8zMzP/////////
+//96enr/AAAA/wQEBP8AAAD/AAAA/wAAAP8AAAD/BgYG/xUVFf8VFRX/BgYG/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xMT
+E//p6en/LCws/wAAAP8CAgL/AAAA/wAAAP8AAAD/AAAA/wAAAP8FBQX/AAAA/zw8PP///////////3Z2dv8AAAD/BAQE/wAA
+AP8AAAD/AAAA/wAAAP8GBgb/FRUV/xUVFf8GBgb/AAAA/wAAAP8AAAD/AAAA/wEBAf8AAAD/Ghoa/7Kysv8EBAT/AAAA/wAA
+AP8AAAD/AAAA/wICAv8EBAT/AwMD/wEBAf8AAAD/pqam////////////QUFB/wAAAP8DAwP/AAAA/wAAAP8AAAD/AAAA/wYG
+Bv8VFRX/FRUV/wYGBv8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8CAgL/DAwM/wAAAP8AAAD/AgIC/wQEBP8BAQH/AAAA/wEB
+Af8AAAD/Hh4e/6mpqf///////////7u7u/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/BgYG/xUVFf8VFRX/BgYG/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AgIC/wMDA/8AAAD/AAAA/wEBAf8fHx//WVlZ/6mpqf/09PT/////////
+///FxcX/FxcX/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8GBgb/FRUV/xUVFf8GBgb/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wICAv8CAgL/AAAA/ykpKf+Dg4P/ysrK//n5+f///////v7+///////V1dX/aWlp/wUFBf8AAAD/AQEB/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wYGBv8VFRX/FRUV/wYGBv8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xER
+Ef+goKD//Pz8////////////9PT0/7q6uv94eHj/Nzc3/wUFBf8AAAD/AgIC/wICAv8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/BgYG/xUVFf8VFRX/BgYG/wAAAP8AAAD/AAAA/wAAAP8AAAD/AQEB/wAAAP8SEhL/z8/P////////////1dXV/2Zm
+Zv8YGBj/AAAA/wEBAf8AAAD/AQEB/wQEBP8CAgL/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8GBgb/FRUV/xUV
+Ff8GBgb/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/AAAA/5KSkv///////////5qamv8EBAT/AAAA/wAAAP8CAgL/BAQE/wMD
+A/8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wYGBv8VFRX/FRUV/wYGBv8AAAD/AAAA/wAA
+AP8AAAD/AQEB/wAAAP8GBgb/2tra///////U1NT/BQUF/wAAAP8FBQX/AgIC/wAAAP8AAAD/AAAA/wAAAP8BAQH/ioqK/xUV
+Ff8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/BgYG/xUVFf8VFRX/BgYG/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xER
+Ef/n5+f//////6Ghof8AAAD/BQUF/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/x0dHf/e3t7/FRUV/wAAAP8BAQH/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8GBgb/FRUV/xUVFf8GBgb/AAAA/wAAAP8AAAD/AAAA/wEBAf8AAAD/AgIC/9PT0///////vr6+/wAA
+AP8FBQX/AwMD/wEBAf8BAQH/AwMD/wcHB/8AAAD/enp6//r6+v8ODg7/AAAA/wEBAf8AAAD/AAAA/wAAAP8AAAD/AAAA/wYG
+Bv8VFRX/FRUV/wYGBv8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8AAAD/cHBw////////////UFBQ/wAAAP8DAwP/AAAA/wAA
+AP8CAgL/AAAA/0RERP/9/f3/7u7u/xAQEP8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/BgYG/xUVFf8VFRX/BgYG/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wEBAf8AAAD/hoaG///////+/v7/l5eX/zU1Nf8ZGRn/Ghoa/zw8PP+jo6P//////+Li
+4v/m5ub/ExMT/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8GBgb/FRUV/xUVFf8GBgb/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wICAv8AAAD/Li4u/5CQkP/b29v/6Ojo/97e3v/b29v/3d3d/729vf9WVlb/ERER/729vf8YGBj/AAAA/wEB
+Af8AAAD/AAAA/wAAAP8AAAD/AAAA/wYGBv8VFRX/FRUV/wYGBv8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AQEB/wMD
+A/8AAAD/AAAA/wAAAP8ICAj/FhYW/xISEv8CAgL/AAAA/wAAAP8AAAD/DAwM/wICAv8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/BgYG/xUVFf8VFRX/BgYG/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wICAv8EBAT/AQEB/wAA
+AP8AAAD/AAAA/wAAAP8DAwP/BAQE/wEBAf8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8GBgb/FRUV/xUV
+Ff8HBwf/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AQEB/wEBAf8BAQH/AQEB/wAA
+AP8AAAD/AAAA/wEBAf8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wcHB/8VFRX/FRUV/wYGBv8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/BgYG/xUVFf8XFxf/DQ0N/wUFBf8HBwf/BgYG/wYGBv8GBgb/BgYG/wYG
+Bv8GBgb/BgYG/wYGBv8GBgb/BgYG/wYGBv8GBgb/BgYG/wYGBv8GBgb/BgYG/wYGBv8GBgb/BgYG/wYGBv8GBgb/BgYG/wYG
+Bv8GBgb/BwcH/wUFBf8NDQ3/FxcX/w0NDf8XFxf/FRUV/xUVFf8VFRX/FRUV/xUVFf8VFRX/FRUV/xUVFf8VFRX/FRUV/xUV
+Ff8VFRX/FRUV/xUVFf8VFRX/FRUV/xUVFf8VFRX/FRUV/xUVFf8VFRX/FRUV/xUVFf8VFRX/FRUV/xUVFf8VFRX/FRUV/xcX
+F/8NDQ3/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAoAAAAMAAAAGAA
+AAABACAAAAAAAAAkAAAAAAAAAAAAAAAAAAAAAAAAAwMD/w8PD/8RERH/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQ
+EP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQ
+EP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/ERER/w8P
+D/8DAwP/Dw8P/yUlJf8XFxf/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZ
+Gf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZ
+Gf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/FxcX/yUlJf8PDw//EBAQ/xgYGP8AAAD/AQEB/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8BAQH/AAAA/xgYGP8QEBD/EBAQ/xkZGf8AAAD/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEB
+Af8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEB
+Af8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AAAA/xkZ
+Gf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AgIC/wMDA/8DAwP/AwMD/wMD
+A/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMD
+A/8CAgL/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wEB
+Af8AAAD/Jycn/0JCQv89PT3/Pj4+/z4+Pv8+Pj7/Pj4+/z4+Pv8+Pj7/Pj4+/z4+Pv8+Pj7/Pj4+/z4+Pv8+Pj7/Pj4+/z4+
+Pv8+Pj7/Pj4+/z4+Pv8+Pj7/PT09/0JCQv8nJyf/AAAA/wEBAf8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZ
+Gf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wQEBP8AAAD/n5+f///////7+/v/////////
+////////////////////////////////////////////////////////////////////////////////////////+/v7////
+//+fn5//AAAA/wQEBP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wICAv8AAAD/YmJi/6ioqP+bm5v/nZ2d/52dnf+dnZ3/nZ2d/52dnf+dnZ3/nZ2d/52d
+nf+enp7/np6e/56env+enp7/nZ2d/52dnf+dnZ3/nZ2d/52dnf+dnZ3/m5ub/6ioqP9iYmL/AAAA/wICAv8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZ
+Gf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/wICAv8AAAD/BQUF/wQE
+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
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8EBAT/AAAA/4WFhf+4uLj/AAAA/wICAv8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8CAgL/BAQE/wEBAf8AAAD/pKSk///////5+fn//////8PDw/8AAAD/AQEB/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/woKCv8MDAz/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wEBAf8DAwP/BAQE/wICAv8BAQH/AAAA/xUV
+Ff+srKz///////z8/P/6+vr//////1VVVf8AAAD/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZ
+Gf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wEBAf8EBAT/AwMD/wAAAP8AAAD/AQEB/wAAAP8jIyP/hISE/+zs7P//////+fn5//v7+///////lJSU/wAA
+AP8CAgL/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wEBAf8BAQH/AAAA/wAAAP8CAgL/AwMD/wAAAP8AAAD/AAAA/wkJ
+Cf82Njb/d3d3/8HBwf/4+Pj///////z8/P/6+vr///////////+Ghob/AAAA/wICAv8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AQEB/wMDA/8BAQH/AAAA/xQUFP9eXl7/qamp/+Li4v//////////////////////////////
+////////wcHB/zs7O/8AAAD/AwMD/wEBAf8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZ
+Gf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AwMD/wAA
+AP8jIyP/mZmZ//Dw8P///////v7+///////////////////////9/f3/29vb/5KSkv83Nzf/AAAA/wAAAP8DAwP/AQEB/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8CAgL/AAAA/3Z2dv/4+Pj///////39/f/7+/v/////////
+///s7Oz/sLCw/2xsbP8uLi7/BQUF/wAAAP8AAAD/AgIC/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wEBAf8AAAD/mpqa///////8/Pz/+fn5///////8/Pz/t7e3/1RUVP8QEBD/AAAA/wEBAf8AAAD/AAAA/wQE
+BP8DAwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZ
+Gf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/wAAAP90dHT///////n5
++f/7+/v//////8XFxf8zMzP/AAAA/wEBAf8AAAD/AwMD/wQEBP8CAgL/AQEB/wAAAP8AAAD/AAAA/wEBAf8EBAT/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xMTE//o6Oj///////v7+///////oaGh/wAAAP8AAAD/AwMD/wQE
+BP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8DAwP/AAAA/1JSUv//////+vr6///////a2tr/CgoK/wAAAP8EBAT/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8CAgL/AAAA/yQkJP+YmJj/CgoK/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZ
+Gf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8EBAT/AAAA/3t7e///////9/f3////
+//+Li4v/AAAA/wUFBf8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/AAAA/1tbW//8/Pz/Dg4O/wAA
+AP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8EBAT/AAAA/39/f///////9/f3//////9xcXH/AAAA/wQEBP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8EBAT/AAAA/6CgoP/7+/v/DQ0N/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8EBAT/AAAA/2NjY///////9/f3//////+SkpL/AAAA/wUFBf8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wIC
+Av8AAAD/HR0d//T09P/y8vL/EBAQ/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZ
+Gf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8CAgL/AAAA/yAgIP/z8/P//v7+////
+///f39//Dg4O/wAAAP8EBAT/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/wMDA/8AAAD/pqam///////r6+v/ERER/wAA
+AP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/wAAAP+BgYH///////f39///////np6e/wAAAP8BAQH/AQEB/wQE
+BP8EBAT/BAQE/wQEBP8BAQH/AAAA/wAAAP+NjY3////////////u7u7/ERER/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wEBAf8AAAD/mJiY///////8/Pz//////7e3t/8tLS3/AAAA/wEBAf8AAAD/AAAA/wAAAP8AAAD/Nzc3/7+/
+v////////Pz8///////t7e3/ERER/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZ
+Gf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8CAgL/AAAA/1dX
+V//Z2dn///////7+/v//////19fX/6CgoP+Ghob/h4eH/6ampv/h4eH////////////l5eX/Xl5e/5eXl///////Dg4O/wAA
+AP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AwMD/wAAAP8GBgb/Q0ND/4iIiP+9vb3/5eXl//r6
++v///////Pz8/+3t7f/Kysr/j4+P/0hISP8ODg7/AAAA/01NTf/p6en/DQ0N/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8BAQH/AAAA/wAAAP8AAAD/AgIC/wkJCf8NDQ3/CgoK/wICAv8AAAD/AAAA/wAA
+AP8BAQH/AwMD/wQEBP8QEBD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZ
+Gf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8BAQH/AwMD/wQEBP8CAgL/AAAA/wAAAP8AAAD/AAAA/wAAAP8CAgL/BAQE/wMDA/8BAQH/AAAA/wEBAf8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AQEB/wEB
+Af8BAQH/AQEB/wEBAf8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZ
+Gf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xkZGf8QEBD/EBAQ/xkZGf8AAAD/AQEB/wEB
+Af8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEB
+Af8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEB
+Af8BAQH/AQEB/wEBAf8BAQH/AAAA/xkZGf8QEBD/EBAQ/xgYGP8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAA
+AP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xgY
+GP8QEBD/Dw8P/yUlJf8XFxf/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZ
+Gf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZ
+Gf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/GRkZ/xkZGf8ZGRn/FxcX/yUlJf8PDw//AwMD/w8PD/8RERH/EBAQ/xAQ
+EP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQ
+EP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQ
+EP8QEBD/EBAQ/xAQEP8QEBD/ERER/w8PD/8DAwP/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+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
+DOP5YSWMAAAAAElFTkSuQmCC
+###__QUOTA_B64_END:assets/icon.ico
+###__QUOTA_B64_BEGIN:assets/icon_64.rgba
+AAAA/wICAv8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/
+BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/
+BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/
+BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8CAgL/AAAA/wICAv8mJib/KCgo/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/
+Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/
+Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/
+Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8oKCj/
+JiYm/wICAv8EBAT/KCgo/wcHB/8CAgL/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/
+AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/
+AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/
+AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8CAgL/BwcH/ygoKP8EBAT/BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/
+AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/
+BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AQEB/wEBAf8BAQH/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wEBAf8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/
+BAQE/wICAv8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/wQEBP8CAgL/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/
+Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AgIC/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wcHB/8ODg7/Dw8P/w0NDf8FBQX/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/AQEB/wAAAP8ICAj/EBAQ/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AgIC/wAAAP8AAAD/
+DAwM/0VFRf+AgID/rq6u/8rKyv/e3t7/7u7u//Pz8//v7+//39/f/8fHx/+ioqL/dHR0/zc3N/8FBQX/AAAA/wMDA/8AAAD/
+oqKi/+3t7f8MDAz/AAAA/wEBAf8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/wAAAP8hISH/kJCQ/+bm5v///////v7+//7+/v/+/v7///////v7+//y8vL/
+9PT0//39/f///////v7+///////9/f3/2dnZ/4GBgf8VFRX/BQUF/+Xl5f/19fX/Dg4O/wAAAP8BAQH/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AQEB/wAAAP93d3f/
+9vb2///////9/f3//f39///////Ly8v/dnZ2/zw8PP8eHh7/EBAQ/xAQEP8gICD/QUFB/39/f//W1tb///////39/f//////
+5ubm/5WVlf/9/f3/7u7u/xAQEP8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wICAv+mpqb///////z8/P/5+fn//////+jo6P9VVVX/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/BQUF/2NjY//p6en///////z8/P/9/f3//////+7u7v8QEBD/AAAA/wEBAf8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/
+AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AgIC/wAAAP+Ojo7/
+//////n5+f/8/Pz//////9zc3P8gICD/AAAA/wICAv8EBAT/AgIC/wEBAf8BAQH/AQEB/wEBAf8DAwP/AwMD/wICAv8AAAD/
+Hx8f/9DQ0P//////+Pj4///////u7u7/EBAQ/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AgIC/wAAAP85OTn///////z8/P/9/f3///////7+/v88PDz/AAAA/wUFBf8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/BAQE/wAAAP8XFxf/2tra////////////7u7u/xAQEP8AAAD/
+AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/
+BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8AAAD/
+nZ2d///////7+/v/+/v7//////+rq6v/AAAA/wQEBP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8EBAT/AAAA/z4+Pv/9/f3//////+7u7v8QEBD/AAAA/wEBAf8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/9fX1////////f39//v7+///////ZGRk/wAAAP8DAwP/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8AAAD/n5+f///////r6+v/
+EBAQ/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/
+Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/
+AAAA/xAQEP/t7e3///////39/f/8/Pz//////0JCQv8AAAD/AgIC/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8CAgL/AAAA/zo6Ov//////7e3t/xAQEP8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AQEB/wAAAP8QEBD/7e3t///////9/f3//Pz8//////9OTk7/
+AAAA/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8EBAT/
+2tra//Ly8v8ODg7/AAAA/wEBAf8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/CAgI/97e3v///////f39//v7+///////hoaG/wAAAP8EBAT/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8CAgL/AAAA/66urv/9/f3/DQ0N/wAAAP8BAQH/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AgIC/wAAAP+zs7P///////v7+//9/f3/
+/////+Pj4/8SEhL/AAAA/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AQEB/wAAAP9ISEj/gICA/wYGBv8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wMDA/8AAAD/ZGRk///////6+vr///////z8/P//////qqqq/wAAAP8AAAD/BAQE/wEBAf8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/
+AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wwMDP/a2tr/
+//////z8/P///////Pz8//////+7u7v/HBwc/wAAAP8BAQH/AwMD/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wICAv8EBAT/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wICAv8AAAD/SUlJ///////9/f3//Pz8///////8/Pz//////+/v7/9/f3//
+FhYW/wAAAP8AAAD/AAAA/wMDA/8DAwP/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/
+BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AgIC/wAAAP9eXl7///////7+/v/6+vr//v7+//z8/P/9/f3//////+/v7/+fn5//RERE/wkJCf8AAAD/AAAA/wAAAP8AAAD/
+AwMD/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/AAAA/0ZGRv/k5OT///////39/f/7+/v/
++/v7//v7+//+/v7//v7+///////k5OT/oqKi/15eXv8iIiL/AQEB/wAAAP8AAAD/AAAA/wMDA/8BAQH/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/
+Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wMDA/8AAAD/EhIS/42Njf/z8/P///////7+/v/9/f3/+fn5//j4+P/8/Pz///////7+/v//////
++fn5/87Ozv+QkJD/RUVF/wkJCf8AAAD/AAAA/wMDA/8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AgIC/wEBAf8AAAD/
+Gxsb/3x8fP/X19f///////7+/v/+/v7///////r6+v/39/f/+fn5//7+/v///////v7+///////h4eH/iYmJ/yIiIv8AAAD/
+AQEB/wICAv8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AwMD/wAAAP8AAAD/BQUF/zg4OP+BgYH/wcHB//Pz8///////
+/v7+///////9/f3/+Pj4//n5+f/9/f3//v7+///////29vb/k5OT/xMTE/8AAAD/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8BAQH/AwMD/wAAAP8AAAD/AAAA/wAAAP8YGBj/UFBQ/5KSkv/W1tb//f39///////+/v7/+/v7//v7+//7+/v/
+/f39///////m5ub/RkZG/wAAAP8DAwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AgIC/wQEBP8BAQH/
+AAAA/wAAAP8AAAD/AwMD/zIyMv+JiYn/5OTk///////9/f3//Pz8//7+/v/6+vr//v7+//7+/v9dXV3/AAAA/wICAv8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/
+AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wEBAf8DAwP/AwMD/wAAAP8AAAD/AAAA/wsLC/9qamr/
+5ubm///////7+/v///////z8/P/9/f3/+/v7/z4+Pv8AAAD/AgIC/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8QEBD/CAgI/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AgIC/wMDA/8BAQH/AAAA/xMTE/+vr6////////z8/P//////+/v7///////Ozs7/
+BQUF/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/
+BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AQEB/wAAAP8LCwv/
+7+/v/4yMjP8AAAD/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AQEB/wQEBP8AAAD/AAAA/6enp////////Pz8///////7+/v//////1VVVf8AAAD/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wEBAf8AAAD/DQ0N//v7+//FxcX/AAAA/wEBAf8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AgIC/wAAAP8SEhL/5eXl///////9/f3/
++/v7//////+kpKT/AAAA/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/
+Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/
+AAAA/w8PD//w8PD/9PT0/xoaGv8AAAD/AQEB/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8EBAT/AAAA/4uLi///////+/v7//z8/P//////0tLS/wEBAf8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AQEB/wAAAP8QEBD/6+vr//////9oaGj/AAAA/wMDA/8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/wAAAP9YWFj/
+//////v7+//9/f3//////+rq6v8ODg7/AAAA/wEBAf8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wEBAf8AAAD/EBAQ/+zs7P//////0tLS/wcHB/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8AAAD/T09P///////8/Pz//f39///////t7e3/EBAQ/wAAAP8BAQH/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xAQEP/u7u7///////////94eHj/
+AAAA/wUFBf8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/
+AAAA/2dnZ///////+/v7//39/f//////29vb/wYGBv8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AQEB/wAAAP8QEBD/7u7u///////+/v7/+fn5/z8/P/8AAAD/BQUF/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/wAAAP+mpqb///////v7+//7+/v//////6+vr/8AAAD/
+AgIC/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/
+AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wEBAf8AAAD/EBAQ/+7u7v//////
++/v7///////p6en/MzMz/wAAAP8EBAT/AgIC/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+BAQE/wAAAP8uLi7/9/f3///////+/v7/+vr6//////9aWlr/AAAA/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AAAA/xAQEP/u7u7///////39/f/7+/v//f39//Ly8v9XV1f/AAAA/wEBAf8CAgL/
+AwMD/wICAv8AAAD/AAAA/wAAAP8AAAD/AAAA/wEBAf8DAwP/BAQE/wAAAP8LCwv/xsbG///////8/Pz/+vr6///////IyMj/
+AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/
+BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AQEB/wAAAP8QEBD/
+7u7u///////z8/P/7+/v///////+/v7//////6qqqv8qKir/AAAA/wAAAP8AAAD/AAAA/wAAAP8CAgL/AgIC/wAAAP8AAAD/
+AQEB/wAAAP8mJib/ysrK///////6+vr/+vr6///////o6Oj/Kioq/wAAAP8BAQH/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wEBAf8AAAD/EBAQ/+jo6P//////mJiY/xUVFf+pqan/+/v7//7+/v//////
++Pj4/7Gxsf9dXV3/JiYm/wcHB/8AAAD/AAAA/wAAAP8AAAD/Dg4O/z09Pf+YmJj/9PT0//7+/v/6+vr//f39///////Q0ND/
+KCgo/wAAAP8CAgL/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/
+Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/
+AAAA/w8PD//w8PD//f39/yoqKv8AAAD/AAAA/ysrK/+SkpL/4eHh///////+/v7///////7+/v/l5eX/ycnJ/7y8vP+7u7v/
+ysrK/+rq6v///////v7+//7+/v/+/v7//////+Hh4f9zc3P/CAgI/wAAAP8CAgL/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8JCQn/vLy8/4WFhf8AAAD/BAQE/wICAv8AAAD/
+AAAA/wsLC/9DQ0P/hISE/7m5uf/i4uL//Pz8///////+/v7//v7+//7+/v//////+Pj4/+Xl5f/Hx8f/k5OT/0lJSf8JCQn/
+AAAA/wICAv8CAgL/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AQEB/wAAAP8AAAD/AgIC/wMDA/8AAAD/AAAA/wAAAP8AAAD/BwcH/xwcHP8vLy//
+Ozs7/z8/P/89PT3/MjIy/yMjI/8NDQ3/AAAA/wAAAP8AAAD/AAAA/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AgIC/wQEBP8GBgb/BgYG/wQEBP8EBAT/
+BAQE/wQEBP8EBAT/BQUF/wcHB/8ICAj/BgYG/wEBAf8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wUFBf8ICAj/
+BwcH/wUFBf8EBAT/BAQE/wQEBP8EBAT/BAQE/wICAv8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/
+AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AgIC/wAAAP8/Pz//h4eH/3x8fP9+fn7/
+fn5+/35+fv9+fn7/fn5+/35+fv9+fn7/fn5+/35+fv9+fn7/fn5+/35+fv9+fn7/fn5+/35+fv9+fn7/fn5+/35+fv9+fn7/
+fn5+/35+fv9+fn7/fn5+/35+fv9+fn7/fn5+/3x8fP+Hh4f/Pz8//wAAAP8CAgL/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wQEBP8AAAD/f39////////6+vr/////////////////////////////////////////////////
+///////////////////////////////////////////////////////////////////////////////////////////6+vr/
+/////39/f/8AAAD/BAQE/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/
+BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8EBAT/AAAA/3V1df/7+/v/
+5ubm/+rq6v/q6ur/6urq/+rq6v/q6ur/6urq/+rq6v/q6ur/6urq/+rq6v/q6ur/6urq/+rq6v/q6ur/6urq/+rq6v/q6ur/
+6urq/+rq6v/q6ur/6urq/+rq6v/q6ur/6urq/+rq6v/q6ur/5ubm//v7+/91dXX/AAAA/wQEBP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8ICAj/ERER/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/
+EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/EBAQ/xAQEP8QEBD/
+EBAQ/xAQEP8RERH/CAgI/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/
+Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/
+AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/AQEB/wEBAf8BAQH/
+AQEB/wEBAf8BAQH/AQEB/wEBAf8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wMDA/8nJyf/BAQE/wQEBP8nJyf/AwMD/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8DAwP/Jycn/wQEBP8EBAT/Jycn/wMDA/8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AwMD/ycnJ/8EBAT/BAQE/ycnJ/8DAwP/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/
+AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wAAAP8AAAD/AAAA/wMDA/8nJyf/BAQE/wQEBP8oKCj/
+BwcH/wICAv8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/
+AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/
+AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/AwMD/wMDA/8DAwP/
+AwMD/wMDA/8DAwP/AwMD/wICAv8HBwf/KCgo/wQEBP8CAgL/JiYm/ygoKP8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/
+Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/
+Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/
+Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/Jycn/ycnJ/8nJyf/KCgo/yYmJv8CAgL/
+AAAA/wICAv8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/
+BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/
+BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/
+BAQE/wQEBP8EBAT/BAQE/wQEBP8EBAT/BAQE/wQEBP8CAgL/AAAA/w==
+###__QUOTA_B64_END:assets/icon_64.rgba

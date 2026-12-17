@@ -19,10 +19,17 @@ export interface DuplicateGroup {
   nodeIds: number[];
 }
 
+export interface ExtensionStat {
+  ext: string;
+  fileCount: number;
+  totalBytes: number;
+}
+
 export interface ScanReport {
   rootName: string;
   nodes: FsNode[];
   largestFiles: number[];
+  extensions: ExtensionStat[];
   duplicates: DuplicateGroup[];
   totalBytes: number;
   totalWastedBytes: number;
@@ -79,10 +86,66 @@ async function computeFileHash(file: File): Promise<string> {
   return hex;
 }
 
+export function isProtectedSystemPath(relPath: string): string | null {
+  const norm = relPath.replace(/\//g, '\\').toLowerCase().replace(/\\+$/, '');
+  const withSlash = norm.startsWith('\\') ? norm : `\\${norm}`;
+  const protectedSegs: Array<[string, string]> = [
+    ['\\windows\\system32', 'Windows System32 directory'],
+    ['\\windows\\syswow64', 'Windows SysWOW64 directory'],
+    ['\\windows\\winsxs', 'Windows WinSxS component store'],
+    ['\\windows\\boot', 'Windows Boot files'],
+    ['\\program files\\windowsapps', 'WindowsApps system directory'],
+    ['\\system volume information', 'System Volume Information'],
+    ['\\$recycle.bin', 'System Recycle Bin folder'],
+    ['\\boot\\bcd', 'Boot Configuration Data'],
+  ];
+  for (const [seg, reason] of protectedSegs) {
+    if (withSlash.includes(seg)) return reason;
+  }
+  const base = norm.split('\\').pop() || '';
+  if (
+    base === 'pagefile.sys' ||
+    base === 'hiberfil.sys' ||
+    base === 'swapfile.sys' ||
+    base === 'bootmgr' ||
+    base === 'bootnxt' ||
+    base === 'ntldr' ||
+    base === '$mft'
+  ) {
+    return 'Critical Windows system file';
+  }
+  if (norm === 'windows' || norm === 'program files') {
+    return 'Windows system directory';
+  }
+  return null;
+}
+
+export function computeExtensionStats(nodes: FsNode[], fileIds: number[]): ExtensionStat[] {
+  const map = new Map<string, { fileCount: number; totalBytes: number }>();
+  for (const fid of fileIds) {
+    const n = nodes[fid];
+    if (!n) continue;
+    const prev = map.get(n.ext);
+    if (prev) {
+      prev.fileCount += 1;
+      prev.totalBytes += n.size;
+    } else {
+      map.set(n.ext, { fileCount: 1, totalBytes: n.size });
+    }
+  }
+  const out: ExtensionStat[] = [];
+  for (const [ext, v] of map.entries()) {
+    out.push({ ext, fileCount: v.fileCount, totalBytes: v.totalBytes });
+  }
+  out.sort((a, b) => b.totalBytes - a.totalBytes);
+  return out;
+}
+
 export async function buildScanReport(
   rootName: string,
   entries: VirtualFileEntry[],
-  dirHandle?: FileSystemDirectoryHandle
+  dirHandle?: FileSystemDirectoryHandle,
+  signal?: AbortSignal
 ): Promise<ScanReport> {
   const started = performance.now();
 
@@ -191,8 +254,14 @@ export async function buildScanReport(
 
   const byHash = new Map<string, { size: number; hashHex: string; ids: number[] }>();
   for (const [sz, ids] of bySize.entries()) {
+    if (signal?.aborted) {
+      throw new DOMException('Scan cancelled', 'AbortError');
+    }
     if (ids.length < 2) continue;
     for (const fid of ids) {
+      if (signal?.aborted) {
+        throw new DOMException('Scan cancelled', 'AbortError');
+      }
       const node = nodes[fid];
       let hex = node.hashHint;
       if (!hex) {
@@ -226,11 +295,13 @@ export async function buildScanReport(
   }
   duplicates.sort((a, b) => b.wastedBytes - a.wastedBytes);
 
+  const extensions = computeExtensionStats(nodes, fileIds);
   const root = nodes[0];
   return {
     rootName,
     nodes,
     largestFiles: fileIds,
+    extensions,
     duplicates,
     totalBytes: root?.size ?? 0,
     totalWastedBytes,
@@ -375,10 +446,12 @@ export function pruneNodesFromReport(report: ScanReport, deletedIds: Set<number>
   }
   duplicates.sort((a, b) => b.wastedBytes - a.wastedBytes);
 
+  const extensions = computeExtensionStats(nodes, fileIds);
   return {
     rootName: report.rootName,
     nodes,
     largestFiles: fileIds,
+    extensions,
     duplicates,
     totalBytes: nodes[0]?.size ?? 0,
     totalWastedBytes,
@@ -390,14 +463,21 @@ export function pruneNodesFromReport(report: ScanReport, deletedIds: Set<number>
 }
 
 export async function readDirectoryHandle(
-  handle: FileSystemDirectoryHandle
+  handle: FileSystemDirectoryHandle,
+  signal?: AbortSignal
 ): Promise<{ rootName: string; files: VirtualFileEntry[] }> {
   const files: VirtualFileEntry[] = [];
   const walk = async (dir: FileSystemDirectoryHandle, prefix: string) => {
+    if (signal?.aborted) {
+      throw new DOMException('Scan cancelled', 'AbortError');
+    }
     const iter = (dir as unknown as {
       entries(): AsyncIterableIterator<[string, FileSystemHandle]>;
     }).entries();
     for await (const [name, child] of iter) {
+      if (signal?.aborted) {
+        throw new DOMException('Scan cancelled', 'AbortError');
+      }
       const rel = prefix ? `${prefix}/${name}` : name;
       if (child.kind === 'file') {
         const file = await (child as FileSystemFileHandle).getFile();
