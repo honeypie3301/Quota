@@ -331,15 +331,19 @@ export function computeTreemap(
     if (out.length >= maxTiles) return;
     if (x + w < 0 || x > width || y + h < 0 || y > height) return;
     const node = nodes[nodeId];
-    if (!node || w < 3 || h < 3 || node.size <= 0) return;
+    if (!node || w < 2 || h < 2 || node.size <= 0) return;
 
-    if (!node.isDir || node.children.length === 0 || depth >= maxDepth || w < 14 || h < 14) {
+    if (!node.isDir || node.children.length === 0 || depth >= maxDepth || w < 10 || h < 10) {
+      const cx1 = Math.max(-32, Math.min(width + 32, x));
+      const cy1 = Math.max(-32, Math.min(height + 32, y));
+      const cx2 = Math.max(cx1, Math.min(width + 32, x + w));
+      const cy2 = Math.max(cy1, Math.min(height + 32, y + h));
       out.push({
         nodeId,
-        x,
-        y,
-        w,
-        h,
+        x: cx1,
+        y: cy1,
+        w: cx2 - cx1,
+        h: cy2 - cy1,
         color: node.isDir ? dominantDirColor(nodes, nodeId) : categoryColor(node.ext),
         isDir: node.isDir,
       });

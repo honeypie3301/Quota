@@ -47,6 +47,19 @@ if errorlevel 1 (
     goto :fail
 )
 
+if "!REPO_MODE!"=="1" if exist "%BUILD_DIR%\Cargo.toml" if exist "%BUILD_DIR%\src\gui.rs" (
+    echo [1/4] Using live repository Rust sources in "%BUILD_DIR%"...
+    where python >nul 2>&1
+    if not errorlevel 1 (
+        if exist "%~dp0scripts\sync_build_bat.py" (
+            python "%~dp0scripts\sync_build_bat.py" >nul 2>&1
+        ) else if exist "%BUILD_DIR%\..\scripts\sync_build_bat.py" (
+            python "%BUILD_DIR%\..\scripts\sync_build_bat.py" >nul 2>&1
+        )
+    )
+    goto :step_2
+)
+
 echo [1/4] Syncing and regenerating Rust workspace in "%BUILD_DIR%"...
 set "QUOTA_BAT=%~f0"
 set "QUOTA_DEST=%BUILD_DIR%"
@@ -56,6 +69,7 @@ if errorlevel 1 (
     goto :fail
 )
 
+:step_2
 echo [2/4] Checking Rust toolchain...
 set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
 where cargo >nul 2>&1
@@ -2996,6 +3010,7 @@ pub fn compute_treemap(report: &ScanReport, root_id: u32, bounds: Rect) -> Vec<T
     compute_treemap_viewport(report, root_id, bounds, bounds, 5)
 }
 
+#[allow(dead_code)]
 pub fn compute_treemap_viewport(
     report: &ScanReport,
     root_id: u32,
@@ -3003,11 +3018,32 @@ pub fn compute_treemap_viewport(
     viewport_clip: Rect,
     max_depth: usize,
 ) -> Vec<TreemapTile> {
+    compute_treemap_viewport_f64(
+        report,
+        root_id,
+        virtual_bounds.min.x as f64,
+        virtual_bounds.min.y as f64,
+        virtual_bounds.width() as f64,
+        virtual_bounds.height() as f64,
+        viewport_clip,
+        max_depth,
+    )
+}
+
+pub fn compute_treemap_viewport_f64(
+    report: &ScanReport,
+    root_id: u32,
+    v_min_x: f64,
+    v_min_y: f64,
+    v_w: f64,
+    v_h: f64,
+    viewport_clip: Rect,
+    max_depth: usize,
+) -> Vec<TreemapTile> {
     let mut out = Vec::with_capacity(512);
-    if virtual_bounds.width() < 4.0
-        || virtual_bounds.height() < 4.0
-        || !virtual_bounds.intersects(viewport_clip)
-    {
+    let v_bounds = DRect::from_min_size(v_min_x, v_min_y, v_w, v_h);
+    let clip = DRect::from_rect(viewport_clip);
+    if v_bounds.width() < 4.0 || v_bounds.height() < 4.0 || !v_bounds.intersects(&clip) {
         return out;
     }
     let Some(root_node) = report.nodes.get(root_id as usize) else {
@@ -3020,8 +3056,8 @@ pub fn compute_treemap_viewport(
     layout_node(
         &report.nodes,
         root_id,
-        virtual_bounds,
-        viewport_clip,
+        v_bounds,
+        &clip,
         0,
         max_depth,
         max_tiles,
@@ -3031,11 +3067,96 @@ pub fn compute_treemap_viewport(
     out
 }
 
+#[derive(Clone, Copy)]
+struct DRect {
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+}
+
+impl DRect {
+    #[inline]
+    fn from_min_size(x: f64, y: f64, w: f64, h: f64) -> Self {
+        Self {
+            min_x: x,
+            min_y: y,
+            max_x: x + w.max(0.0),
+            max_y: y + h.max(0.0),
+        }
+    }
+
+    #[inline]
+    fn from_min_max(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Self {
+        Self {
+            min_x,
+            min_y,
+            max_x: max_x.max(min_x),
+            max_y: max_y.max(min_y),
+        }
+    }
+
+    #[inline]
+    fn from_rect(r: Rect) -> Self {
+        Self {
+            min_x: r.min.x as f64,
+            min_y: r.min.y as f64,
+            max_x: r.max.x as f64,
+            max_y: r.max.y as f64,
+        }
+    }
+
+    #[inline]
+    fn width(&self) -> f64 {
+        (self.max_x - self.min_x).max(0.0)
+    }
+
+    #[inline]
+    fn height(&self) -> f64 {
+        (self.max_y - self.min_y).max(0.0)
+    }
+
+    #[inline]
+    fn intersects(&self, other: &Self) -> bool {
+        self.max_x >= other.min_x
+            && self.min_x <= other.max_x
+            && self.max_y >= other.min_y
+            && self.min_y <= other.max_y
+    }
+
+    #[inline]
+    fn shrink(&self, delta: f64) -> Self {
+        let nx1 = self.min_x + delta;
+        let ny1 = self.min_y + delta;
+        let nx2 = (self.max_x - delta).max(nx1);
+        let ny2 = (self.max_y - delta).max(ny1);
+        Self {
+            min_x: nx1,
+            min_y: ny1,
+            max_x: nx2,
+            max_y: ny2,
+        }
+    }
+
+    #[inline]
+    fn to_clamped_egui_rect(&self, clip: &Self) -> Rect {
+        let pad = 32.0_f64;
+        let x1 = self.min_x.max(clip.min_x - pad).min(clip.max_x + pad);
+        let y1 = self.min_y.max(clip.min_y - pad).min(clip.max_y + pad);
+        let x2 = self.max_x.max(clip.min_x - pad).min(clip.max_x + pad);
+        let y2 = self.max_y.max(clip.min_y - pad).min(clip.max_y + pad);
+        Rect::from_min_max(
+            Pos2::new(x1 as f32, y1 as f32),
+            Pos2::new(x2.max(x1) as f32, y2.max(y1) as f32),
+        )
+    }
+}
+
 fn layout_node(
     nodes: &[FsNode],
     node_id: u32,
-    rect: Rect,
-    viewport_clip: Rect,
+    rect: DRect,
+    viewport_clip: &DRect,
     depth: usize,
     max_depth: usize,
     max_tiles: usize,
@@ -3043,8 +3164,8 @@ fn layout_node(
 ) {
     if out.len() >= max_tiles
         || !rect.intersects(viewport_clip)
-        || rect.width() < 3.0
-        || rect.height() < 3.0
+        || rect.width() < 2.0
+        || rect.height() < 2.0
     {
         return;
     }
@@ -3056,8 +3177,8 @@ fn layout_node(
     if !node.is_dir
         || node.children.is_empty()
         || depth >= max_depth
-        || rect.width() < 12.0
-        || rect.height() < 12.0
+        || rect.width() < 10.0
+        || rect.height() < 10.0
     {
         let color = if node.is_dir {
             dominant_dir_color(nodes, node_id)
@@ -3066,7 +3187,7 @@ fn layout_node(
         };
         out.push(TreemapTile {
             node_id,
-            rect,
+            rect: rect.to_clamped_egui_rect(viewport_clip),
             color,
         });
         return;
@@ -3084,7 +3205,7 @@ fn layout_node(
         return;
     }
 
-    let mut placed: Vec<(u32, Rect)> = Vec::with_capacity(items.len());
+    let mut placed: Vec<(u32, DRect)> = Vec::with_capacity(items.len());
     squarify(&items, rect, &mut placed);
 
     for (cid, child_rect) in placed {
@@ -3126,20 +3247,20 @@ fn dominant_dir_color(nodes: &[FsNode], dir_id: u32) -> Color32 {
     Color32::from_rgb(94, 102, 118)
 }
 
-fn squarify(items: &[(u32, f64)], bounds: Rect, out: &mut Vec<(u32, Rect)>) {
+fn squarify(items: &[(u32, f64)], bounds: DRect, out: &mut Vec<(u32, DRect)>) {
     let total: f64 = items.iter().map(|(_, v)| *v).sum();
     if total <= 0.0 {
         return;
     }
 
-    let area_rem = (bounds.width() as f64) * (bounds.height() as f64);
+    let area_rem = bounds.width() * bounds.height();
     let scale = area_rem / total;
 
     let mut cur_rect = bounds;
     let mut idx = 0usize;
 
     while idx < items.len() {
-        let w = cur_rect.width().min(cur_rect.height()) as f64;
+        let w = cur_rect.width().min(cur_rect.height());
         if w <= 0.5 || cur_rect.width() < 2.0 || cur_rect.height() < 2.0 {
             break;
         }
@@ -3166,39 +3287,33 @@ fn squarify(items: &[(u32, f64)], bounds: Rect, out: &mut Vec<(u32, Rect)>) {
 
         let horizontal_split = cur_rect.width() >= cur_rect.height();
         let span = if horizontal_split {
-            cur_rect.height() as f64
+            cur_rect.height()
         } else {
-            cur_rect.width() as f64
+            cur_rect.width()
         };
-        let thickness = if span > 0.0 { (row_area / span) as f32 } else { 0.0 };
+        let thickness = if span > 0.0 { row_area / span } else { 0.0 };
 
         let mut cursor = if horizontal_split {
-            cur_rect.top()
+            cur_rect.min_y
         } else {
-            cur_rect.left()
+            cur_rect.min_x
         };
 
         for (cid, a) in &row {
-            let len = if thickness > 0.0 {
-                (*a as f32) / thickness
-            } else {
-                0.0
-            };
+            let len = if thickness > 0.0 { *a / thickness } else { 0.0 };
             let tile_rect = if horizontal_split {
-                Rect::from_min_max(
-                    Pos2::new(cur_rect.left(), cursor),
-                    Pos2::new(
-                        (cur_rect.left() + thickness).min(cur_rect.right()),
-                        (cursor + len).min(cur_rect.bottom()),
-                    ),
+                DRect::from_min_max(
+                    cur_rect.min_x,
+                    cursor,
+                    (cur_rect.min_x + thickness).min(cur_rect.max_x),
+                    (cursor + len).min(cur_rect.max_y),
                 )
             } else {
-                Rect::from_min_max(
-                    Pos2::new(cursor, cur_rect.top()),
-                    Pos2::new(
-                        (cursor + len).min(cur_rect.right()),
-                        (cur_rect.top() + thickness).min(cur_rect.bottom()),
-                    ),
+                DRect::from_min_max(
+                    cursor,
+                    cur_rect.min_y,
+                    (cursor + len).min(cur_rect.max_x),
+                    (cur_rect.min_y + thickness).min(cur_rect.max_y),
                 )
             };
             cursor += len;
@@ -3208,14 +3323,18 @@ fn squarify(items: &[(u32, f64)], bounds: Rect, out: &mut Vec<(u32, Rect)>) {
         }
 
         cur_rect = if horizontal_split {
-            Rect::from_min_max(
-                Pos2::new((cur_rect.left() + thickness).min(cur_rect.right()), cur_rect.top()),
-                cur_rect.max,
+            DRect::from_min_max(
+                (cur_rect.min_x + thickness).min(cur_rect.max_x),
+                cur_rect.min_y,
+                cur_rect.max_x,
+                cur_rect.max_y,
             )
         } else {
-            Rect::from_min_max(
-                Pos2::new(cur_rect.left(), (cur_rect.top() + thickness).min(cur_rect.bottom())),
-                cur_rect.max,
+            DRect::from_min_max(
+                cur_rect.min_x,
+                (cur_rect.min_y + thickness).min(cur_rect.max_y),
+                cur_rect.max_x,
+                cur_rect.max_y,
             )
         };
     }
@@ -3407,7 +3526,7 @@ use crate::scanner::{
     ScanCounters, ScanReport, NO_PARENT,
 };
 use crate::treemap::{
-    category_color, category_name, compute_treemap_viewport, TreemapTile, CATEGORY_LEGEND,
+    category_color, category_name, compute_treemap_viewport_f64, TreemapTile, CATEGORY_LEGEND,
 };
 use eframe::egui::{
     self, Align, Color32, CursorIcon, FontData, FontDefinitions, FontFamily, Pos2, Rect, Rounding,
@@ -3482,11 +3601,13 @@ pub struct QuotaApp {
     cached_tiles: Vec<TreemapTile>,
     cached_zoom_id: u32,
     cached_bounds: Rect,
-    cached_cam_zoom: f32,
-    cached_cam_pan: Vec2,
+    cached_cam_zoom: f64,
+    cached_cam_pan_x: f64,
+    cached_cam_pan_y: f64,
     last_cam_zoom_node: u32,
-    cam_zoom: f32,
-    cam_pan: Vec2,
+    cam_zoom: f64,
+    cam_pan_x: f64,
+    cam_pan_y: f64,
     report_gen: u64,
     search_cache_query: String,
     search_cache_zoom: u32,
@@ -3606,16 +3727,13 @@ fn node_matches_search(
     false
 }
 
-fn clamp_cam_pan(pan: Vec2, avail_size: Vec2, zoom: f32) -> Vec2 {
-    if zoom <= 1.0_f32 {
-        return Vec2::ZERO;
+fn clamp_cam_pan_f64(pan_x: f64, pan_y: f64, avail_size: Vec2, zoom: f64) -> (f64, f64) {
+    if zoom <= 1.0 {
+        return (0.0, 0.0);
     }
-    let min_x = -(avail_size.x * (zoom - 1.0_f32));
-    let min_y = -(avail_size.y * (zoom - 1.0_f32));
-    Vec2::new(
-        pan.x.clamp(min_x, 0.0_f32),
-        pan.y.clamp(min_y, 0.0_f32),
-    )
+    let min_x = -((avail_size.x as f64) * (zoom - 1.0));
+    let min_y = -((avail_size.y as f64) * (zoom - 1.0));
+    (pan_x.clamp(min_x, 0.0), pan_y.clamp(min_y, 0.0))
 }
 
 #[cfg(windows)]
@@ -4022,11 +4140,13 @@ impl QuotaApp {
             cached_tiles: Vec::new(),
             cached_zoom_id: u32::MAX,
             cached_bounds: Rect::NOTHING,
-            cached_cam_zoom: 1.0_f32,
-            cached_cam_pan: Vec2::ZERO,
+            cached_cam_zoom: 1.0,
+            cached_cam_pan_x: 0.0,
+            cached_cam_pan_y: 0.0,
             last_cam_zoom_node: 0,
-            cam_zoom: 1.0_f32,
-            cam_pan: Vec2::ZERO,
+            cam_zoom: 1.0,
+            cam_pan_x: 0.0,
+            cam_pan_y: 0.0,
             report_gen: 0,
             search_cache_query: String::new(),
             search_cache_zoom: u32::MAX,
@@ -4406,8 +4526,9 @@ impl QuotaApp {
         self.pending_delete = None;
         self.cached_tiles.clear();
         self.cached_zoom_id = u32::MAX;
-        self.cam_zoom = 1.0_f32;
-        self.cam_pan = Vec2::ZERO;
+        self.cam_zoom = 1.0;
+        self.cam_pan_x = 0.0;
+        self.cam_pan_y = 0.0;
         self.push_log(format!("Scanning {}", self.target_path));
 
         let counters = Arc::new(ScanCounters::new());
@@ -4526,8 +4647,9 @@ impl QuotaApp {
                     }
                     self.zoom_node_id = 0;
                     self.last_cam_zoom_node = 0;
-                    self.cam_zoom = 1.0_f32;
-                    self.cam_pan = Vec2::ZERO;
+                    self.cam_zoom = 1.0;
+                    self.cam_pan_x = 0.0;
+                    self.cam_pan_y = 0.0;
                     self.report_gen = self.report_gen.wrapping_add(1);
                     self.active_node = None;
                     self.scroll_to_node = None;
@@ -4966,12 +5088,15 @@ impl QuotaApp {
         };
 
         if self.last_cam_zoom_node != self.zoom_node_id {
-            self.cam_zoom = 1.0_f32;
-            self.cam_pan = Vec2::ZERO;
+            self.cam_zoom = 1.0;
+            self.cam_pan_x = 0.0;
+            self.cam_pan_y = 0.0;
             self.last_cam_zoom_node = self.zoom_node_id;
         }
-        self.cam_zoom = self.cam_zoom.clamp(1.0_f32, 250.0_f32);
-        self.cam_pan = clamp_cam_pan(self.cam_pan, avail.size(), self.cam_zoom);
+        self.cam_zoom = self.cam_zoom.clamp(1.0, 50_000.0);
+        let (cx, cy) = clamp_cam_pan_f64(self.cam_pan_x, self.cam_pan_y, avail.size(), self.cam_zoom);
+        self.cam_pan_x = cx;
+        self.cam_pan_y = cy;
 
         let resp = ui.interact(
             avail,
@@ -4985,76 +5110,100 @@ impl QuotaApp {
                 (i.raw_scroll_delta.y, i.smooth_scroll_delta.y, i.zoom_delta())
             });
             let scroll_y = if raw_y.abs() > 0.01_f32 {
-                raw_y
+                raw_y as f64
             } else if smooth_y.abs() > 0.01_f32 {
-                smooth_y
+                smooth_y as f64
             } else {
-                0.0_f32
+                0.0
             };
             let factor = if (pinch - 1.0_f32).abs() > 0.001_f32 {
-                pinch.clamp(0.75_f32, 1.35_f32)
-            } else if scroll_y.abs() > 0.01_f32 {
-                (1.0_f32 + scroll_y * 0.0045_f32).clamp(0.72_f32, 1.38_f32)
+                (pinch as f64).clamp(0.72, 1.45)
+            } else if scroll_y.abs() > 0.01 {
+                (1.0 + scroll_y * 0.0055).clamp(0.68, 1.45)
             } else {
-                1.0_f32
+                1.0
             };
-            if (factor - 1.0_f32).abs() > 0.0001_f32 {
+            if (factor - 1.0).abs() > 0.0001 {
                 let old_zoom = self.cam_zoom;
-                let mut new_zoom = (old_zoom * factor).clamp(1.0_f32, 250.0_f32);
-                if factor < 1.0_f32 && new_zoom <= 1.02_f32 {
-                    new_zoom = 1.0_f32;
-                    self.cam_pan = Vec2::ZERO;
+                let mut new_zoom = (old_zoom * factor).clamp(1.0, 50_000.0);
+                if factor < 1.0 && new_zoom <= 1.02 {
+                    new_zoom = 1.0;
+                    self.cam_pan_x = 0.0;
+                    self.cam_pan_y = 0.0;
                 } else {
                     let cursor = pointer_hover.unwrap_or_else(|| avail.center());
-                    let local = cursor - avail.min;
+                    let local_x = (cursor.x - avail.min.x) as f64;
+                    let local_y = (cursor.y - avail.min.y) as f64;
                     let ratio = new_zoom / old_zoom;
-                    let new_pan = local - (local - self.cam_pan) * ratio;
-                    self.cam_pan = clamp_cam_pan(new_pan, avail.size(), new_zoom);
+                    let new_pan_x = local_x - (local_x - self.cam_pan_x) * ratio;
+                    let new_pan_y = local_y - (local_y - self.cam_pan_y) * ratio;
+                    let (ncx, ncy) = clamp_cam_pan_f64(new_pan_x, new_pan_y, avail.size(), new_zoom);
+                    self.cam_pan_x = ncx;
+                    self.cam_pan_y = ncy;
                 }
                 self.cam_zoom = new_zoom;
             }
         }
 
-        if self.cam_zoom > 1.0_f32 {
+        if self.cam_zoom > 1.0 {
             if resp.dragged_by(egui::PointerButton::Primary) {
                 ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
                 let delta = resp.drag_delta();
-                self.cam_pan = clamp_cam_pan(self.cam_pan + delta, avail.size(), self.cam_zoom);
+                let (ncx, ncy) = clamp_cam_pan_f64(
+                    self.cam_pan_x + delta.x as f64,
+                    self.cam_pan_y + delta.y as f64,
+                    avail.size(),
+                    self.cam_zoom,
+                );
+                self.cam_pan_x = ncx;
+                self.cam_pan_y = ncy;
             } else if resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::Grab);
             }
         }
 
+        let pan_dx = self.cached_cam_pan_x - self.cam_pan_x;
+        let pan_dy = self.cached_cam_pan_y - self.cam_pan_y;
         let cam_changed = self.cached_zoom_id != self.zoom_node_id
             || self.cached_bounds != avail
-            || (self.cached_cam_zoom - self.cam_zoom).abs() > 0.0001_f32
-            || (self.cached_cam_pan - self.cam_pan).length_sq() > 0.01_f32;
+            || ((self.cached_cam_zoom - self.cam_zoom) / self.cam_zoom.max(1.0)).abs() > 0.00005
+            || (pan_dx * pan_dx + pan_dy * pan_dy) > 0.01;
         if cam_changed {
             let report_ref = self.report.as_ref().unwrap();
-            let virtual_bounds =
-                Rect::from_min_size(avail.min + self.cam_pan, avail.size() * self.cam_zoom);
-            let max_depth = if self.cam_zoom > 100.0_f32 {
+            let v_min_x = avail.min.x as f64 + self.cam_pan_x;
+            let v_min_y = avail.min.y as f64 + self.cam_pan_y;
+            let v_w = (avail.size().x as f64) * self.cam_zoom;
+            let v_h = (avail.size().y as f64) * self.cam_zoom;
+            let max_depth = if self.cam_zoom > 2000.0 {
+                28
+            } else if self.cam_zoom > 500.0 {
+                22
+            } else if self.cam_zoom > 100.0 {
+                16
+            } else if self.cam_zoom > 25.0 {
                 12
-            } else if self.cam_zoom > 25.0_f32 {
-                10
-            } else if self.cam_zoom > 6.0_f32 {
-                8
-            } else if self.cam_zoom > 1.5_f32 {
+            } else if self.cam_zoom > 6.0 {
+                9
+            } else if self.cam_zoom > 1.5 {
                 7
             } else {
                 5
             };
-            self.cached_tiles = compute_treemap_viewport(
+            self.cached_tiles = compute_treemap_viewport_f64(
                 report_ref,
                 self.zoom_node_id,
-                virtual_bounds,
+                v_min_x,
+                v_min_y,
+                v_w,
+                v_h,
                 avail,
                 max_depth,
             );
             self.cached_zoom_id = self.zoom_node_id;
             self.cached_bounds = avail;
             self.cached_cam_zoom = self.cam_zoom;
-            self.cached_cam_pan = self.cam_pan;
+            self.cached_cam_pan_x = self.cam_pan_x;
+            self.cached_cam_pan_y = self.cam_pan_y;
         }
 
         let painter = ui.painter().with_clip_rect(avail);
@@ -5975,17 +6124,22 @@ impl eframe::App for QuotaApp {
                         );
                         if self.zoom_node_id != 0
                             || self.ext_filter.is_some()
-                            || self.cam_zoom > 1.01_f32
+                            || self.cam_zoom > 1.01
                         {
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                 ui.add_space(16.0);
-                                if self.cam_zoom > 1.01_f32 {
-                                    let lbl = format!("Reset {:.1}x", self.cam_zoom);
+                                if self.cam_zoom > 1.01 {
+                                    let lbl = if self.cam_zoom >= 100.0 {
+                                        format!("Reset {:.0}x", self.cam_zoom)
+                                    } else {
+                                        format!("Reset {:.1}x", self.cam_zoom)
+                                    };
                                     if Self::ui_button(ui, &lbl, BtnStyle::Ghost, true, 24.0)
                                         .clicked()
                                     {
-                                        self.cam_zoom = 1.0_f32;
-                                        self.cam_pan = Vec2::ZERO;
+                                        self.cam_zoom = 1.0;
+                                        self.cam_pan_x = 0.0;
+                                        self.cam_pan_y = 0.0;
                                     }
                                 }
                                 if self.zoom_node_id != 0 {

@@ -8,7 +8,7 @@ use crate::scanner::{
     ScanCounters, ScanReport, NO_PARENT,
 };
 use crate::treemap::{
-    category_color, category_name, compute_treemap_viewport, TreemapTile, CATEGORY_LEGEND,
+    category_color, category_name, compute_treemap_viewport_f64, TreemapTile, CATEGORY_LEGEND,
 };
 use eframe::egui::{
     self, Align, Color32, CursorIcon, FontData, FontDefinitions, FontFamily, Pos2, Rect, Rounding,
@@ -83,11 +83,13 @@ pub struct QuotaApp {
     cached_tiles: Vec<TreemapTile>,
     cached_zoom_id: u32,
     cached_bounds: Rect,
-    cached_cam_zoom: f32,
-    cached_cam_pan: Vec2,
+    cached_cam_zoom: f64,
+    cached_cam_pan_x: f64,
+    cached_cam_pan_y: f64,
     last_cam_zoom_node: u32,
-    cam_zoom: f32,
-    cam_pan: Vec2,
+    cam_zoom: f64,
+    cam_pan_x: f64,
+    cam_pan_y: f64,
     report_gen: u64,
     search_cache_query: String,
     search_cache_zoom: u32,
@@ -207,16 +209,13 @@ fn node_matches_search(
     false
 }
 
-fn clamp_cam_pan(pan: Vec2, avail_size: Vec2, zoom: f32) -> Vec2 {
-    if zoom <= 1.0_f32 {
-        return Vec2::ZERO;
+fn clamp_cam_pan_f64(pan_x: f64, pan_y: f64, avail_size: Vec2, zoom: f64) -> (f64, f64) {
+    if zoom <= 1.0 {
+        return (0.0, 0.0);
     }
-    let min_x = -(avail_size.x * (zoom - 1.0_f32));
-    let min_y = -(avail_size.y * (zoom - 1.0_f32));
-    Vec2::new(
-        pan.x.clamp(min_x, 0.0_f32),
-        pan.y.clamp(min_y, 0.0_f32),
-    )
+    let min_x = -((avail_size.x as f64) * (zoom - 1.0));
+    let min_y = -((avail_size.y as f64) * (zoom - 1.0));
+    (pan_x.clamp(min_x, 0.0), pan_y.clamp(min_y, 0.0))
 }
 
 #[cfg(windows)]
@@ -623,11 +622,13 @@ impl QuotaApp {
             cached_tiles: Vec::new(),
             cached_zoom_id: u32::MAX,
             cached_bounds: Rect::NOTHING,
-            cached_cam_zoom: 1.0_f32,
-            cached_cam_pan: Vec2::ZERO,
+            cached_cam_zoom: 1.0,
+            cached_cam_pan_x: 0.0,
+            cached_cam_pan_y: 0.0,
             last_cam_zoom_node: 0,
-            cam_zoom: 1.0_f32,
-            cam_pan: Vec2::ZERO,
+            cam_zoom: 1.0,
+            cam_pan_x: 0.0,
+            cam_pan_y: 0.0,
             report_gen: 0,
             search_cache_query: String::new(),
             search_cache_zoom: u32::MAX,
@@ -1007,8 +1008,9 @@ impl QuotaApp {
         self.pending_delete = None;
         self.cached_tiles.clear();
         self.cached_zoom_id = u32::MAX;
-        self.cam_zoom = 1.0_f32;
-        self.cam_pan = Vec2::ZERO;
+        self.cam_zoom = 1.0;
+        self.cam_pan_x = 0.0;
+        self.cam_pan_y = 0.0;
         self.push_log(format!("Scanning {}", self.target_path));
 
         let counters = Arc::new(ScanCounters::new());
@@ -1127,8 +1129,9 @@ impl QuotaApp {
                     }
                     self.zoom_node_id = 0;
                     self.last_cam_zoom_node = 0;
-                    self.cam_zoom = 1.0_f32;
-                    self.cam_pan = Vec2::ZERO;
+                    self.cam_zoom = 1.0;
+                    self.cam_pan_x = 0.0;
+                    self.cam_pan_y = 0.0;
                     self.report_gen = self.report_gen.wrapping_add(1);
                     self.active_node = None;
                     self.scroll_to_node = None;
@@ -1567,12 +1570,15 @@ impl QuotaApp {
         };
 
         if self.last_cam_zoom_node != self.zoom_node_id {
-            self.cam_zoom = 1.0_f32;
-            self.cam_pan = Vec2::ZERO;
+            self.cam_zoom = 1.0;
+            self.cam_pan_x = 0.0;
+            self.cam_pan_y = 0.0;
             self.last_cam_zoom_node = self.zoom_node_id;
         }
-        self.cam_zoom = self.cam_zoom.clamp(1.0_f32, 250.0_f32);
-        self.cam_pan = clamp_cam_pan(self.cam_pan, avail.size(), self.cam_zoom);
+        self.cam_zoom = self.cam_zoom.clamp(1.0, 50_000.0);
+        let (cx, cy) = clamp_cam_pan_f64(self.cam_pan_x, self.cam_pan_y, avail.size(), self.cam_zoom);
+        self.cam_pan_x = cx;
+        self.cam_pan_y = cy;
 
         let resp = ui.interact(
             avail,
@@ -1586,76 +1592,100 @@ impl QuotaApp {
                 (i.raw_scroll_delta.y, i.smooth_scroll_delta.y, i.zoom_delta())
             });
             let scroll_y = if raw_y.abs() > 0.01_f32 {
-                raw_y
+                raw_y as f64
             } else if smooth_y.abs() > 0.01_f32 {
-                smooth_y
+                smooth_y as f64
             } else {
-                0.0_f32
+                0.0
             };
             let factor = if (pinch - 1.0_f32).abs() > 0.001_f32 {
-                pinch.clamp(0.75_f32, 1.35_f32)
-            } else if scroll_y.abs() > 0.01_f32 {
-                (1.0_f32 + scroll_y * 0.0045_f32).clamp(0.72_f32, 1.38_f32)
+                (pinch as f64).clamp(0.72, 1.45)
+            } else if scroll_y.abs() > 0.01 {
+                (1.0 + scroll_y * 0.0055).clamp(0.68, 1.45)
             } else {
-                1.0_f32
+                1.0
             };
-            if (factor - 1.0_f32).abs() > 0.0001_f32 {
+            if (factor - 1.0).abs() > 0.0001 {
                 let old_zoom = self.cam_zoom;
-                let mut new_zoom = (old_zoom * factor).clamp(1.0_f32, 250.0_f32);
-                if factor < 1.0_f32 && new_zoom <= 1.02_f32 {
-                    new_zoom = 1.0_f32;
-                    self.cam_pan = Vec2::ZERO;
+                let mut new_zoom = (old_zoom * factor).clamp(1.0, 50_000.0);
+                if factor < 1.0 && new_zoom <= 1.02 {
+                    new_zoom = 1.0;
+                    self.cam_pan_x = 0.0;
+                    self.cam_pan_y = 0.0;
                 } else {
                     let cursor = pointer_hover.unwrap_or_else(|| avail.center());
-                    let local = cursor - avail.min;
+                    let local_x = (cursor.x - avail.min.x) as f64;
+                    let local_y = (cursor.y - avail.min.y) as f64;
                     let ratio = new_zoom / old_zoom;
-                    let new_pan = local - (local - self.cam_pan) * ratio;
-                    self.cam_pan = clamp_cam_pan(new_pan, avail.size(), new_zoom);
+                    let new_pan_x = local_x - (local_x - self.cam_pan_x) * ratio;
+                    let new_pan_y = local_y - (local_y - self.cam_pan_y) * ratio;
+                    let (ncx, ncy) = clamp_cam_pan_f64(new_pan_x, new_pan_y, avail.size(), new_zoom);
+                    self.cam_pan_x = ncx;
+                    self.cam_pan_y = ncy;
                 }
                 self.cam_zoom = new_zoom;
             }
         }
 
-        if self.cam_zoom > 1.0_f32 {
+        if self.cam_zoom > 1.0 {
             if resp.dragged_by(egui::PointerButton::Primary) {
                 ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
                 let delta = resp.drag_delta();
-                self.cam_pan = clamp_cam_pan(self.cam_pan + delta, avail.size(), self.cam_zoom);
+                let (ncx, ncy) = clamp_cam_pan_f64(
+                    self.cam_pan_x + delta.x as f64,
+                    self.cam_pan_y + delta.y as f64,
+                    avail.size(),
+                    self.cam_zoom,
+                );
+                self.cam_pan_x = ncx;
+                self.cam_pan_y = ncy;
             } else if resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::Grab);
             }
         }
 
+        let pan_dx = self.cached_cam_pan_x - self.cam_pan_x;
+        let pan_dy = self.cached_cam_pan_y - self.cam_pan_y;
         let cam_changed = self.cached_zoom_id != self.zoom_node_id
             || self.cached_bounds != avail
-            || (self.cached_cam_zoom - self.cam_zoom).abs() > 0.0001_f32
-            || (self.cached_cam_pan - self.cam_pan).length_sq() > 0.01_f32;
+            || ((self.cached_cam_zoom - self.cam_zoom) / self.cam_zoom.max(1.0)).abs() > 0.00005
+            || (pan_dx * pan_dx + pan_dy * pan_dy) > 0.01;
         if cam_changed {
             let report_ref = self.report.as_ref().unwrap();
-            let virtual_bounds =
-                Rect::from_min_size(avail.min + self.cam_pan, avail.size() * self.cam_zoom);
-            let max_depth = if self.cam_zoom > 100.0_f32 {
+            let v_min_x = avail.min.x as f64 + self.cam_pan_x;
+            let v_min_y = avail.min.y as f64 + self.cam_pan_y;
+            let v_w = (avail.size().x as f64) * self.cam_zoom;
+            let v_h = (avail.size().y as f64) * self.cam_zoom;
+            let max_depth = if self.cam_zoom > 2000.0 {
+                28
+            } else if self.cam_zoom > 500.0 {
+                22
+            } else if self.cam_zoom > 100.0 {
+                16
+            } else if self.cam_zoom > 25.0 {
                 12
-            } else if self.cam_zoom > 25.0_f32 {
-                10
-            } else if self.cam_zoom > 6.0_f32 {
-                8
-            } else if self.cam_zoom > 1.5_f32 {
+            } else if self.cam_zoom > 6.0 {
+                9
+            } else if self.cam_zoom > 1.5 {
                 7
             } else {
                 5
             };
-            self.cached_tiles = compute_treemap_viewport(
+            self.cached_tiles = compute_treemap_viewport_f64(
                 report_ref,
                 self.zoom_node_id,
-                virtual_bounds,
+                v_min_x,
+                v_min_y,
+                v_w,
+                v_h,
                 avail,
                 max_depth,
             );
             self.cached_zoom_id = self.zoom_node_id;
             self.cached_bounds = avail;
             self.cached_cam_zoom = self.cam_zoom;
-            self.cached_cam_pan = self.cam_pan;
+            self.cached_cam_pan_x = self.cam_pan_x;
+            self.cached_cam_pan_y = self.cam_pan_y;
         }
 
         let painter = ui.painter().with_clip_rect(avail);
@@ -2576,17 +2606,22 @@ impl eframe::App for QuotaApp {
                         );
                         if self.zoom_node_id != 0
                             || self.ext_filter.is_some()
-                            || self.cam_zoom > 1.01_f32
+                            || self.cam_zoom > 1.01
                         {
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                 ui.add_space(16.0);
-                                if self.cam_zoom > 1.01_f32 {
-                                    let lbl = format!("Reset {:.1}x", self.cam_zoom);
+                                if self.cam_zoom > 1.01 {
+                                    let lbl = if self.cam_zoom >= 100.0 {
+                                        format!("Reset {:.0}x", self.cam_zoom)
+                                    } else {
+                                        format!("Reset {:.1}x", self.cam_zoom)
+                                    };
                                     if Self::ui_button(ui, &lbl, BtnStyle::Ghost, true, 24.0)
                                         .clicked()
                                     {
-                                        self.cam_zoom = 1.0_f32;
-                                        self.cam_pan = Vec2::ZERO;
+                                        self.cam_zoom = 1.0;
+                                        self.cam_pan_x = 0.0;
+                                        self.cam_pan_y = 0.0;
                                     }
                                 }
                                 if self.zoom_node_id != 0 {

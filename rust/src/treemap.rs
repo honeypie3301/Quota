@@ -239,6 +239,7 @@ pub fn compute_treemap(report: &ScanReport, root_id: u32, bounds: Rect) -> Vec<T
     compute_treemap_viewport(report, root_id, bounds, bounds, 5)
 }
 
+#[allow(dead_code)]
 pub fn compute_treemap_viewport(
     report: &ScanReport,
     root_id: u32,
@@ -246,11 +247,32 @@ pub fn compute_treemap_viewport(
     viewport_clip: Rect,
     max_depth: usize,
 ) -> Vec<TreemapTile> {
+    compute_treemap_viewport_f64(
+        report,
+        root_id,
+        virtual_bounds.min.x as f64,
+        virtual_bounds.min.y as f64,
+        virtual_bounds.width() as f64,
+        virtual_bounds.height() as f64,
+        viewport_clip,
+        max_depth,
+    )
+}
+
+pub fn compute_treemap_viewport_f64(
+    report: &ScanReport,
+    root_id: u32,
+    v_min_x: f64,
+    v_min_y: f64,
+    v_w: f64,
+    v_h: f64,
+    viewport_clip: Rect,
+    max_depth: usize,
+) -> Vec<TreemapTile> {
     let mut out = Vec::with_capacity(512);
-    if virtual_bounds.width() < 4.0
-        || virtual_bounds.height() < 4.0
-        || !virtual_bounds.intersects(viewport_clip)
-    {
+    let v_bounds = DRect::from_min_size(v_min_x, v_min_y, v_w, v_h);
+    let clip = DRect::from_rect(viewport_clip);
+    if v_bounds.width() < 4.0 || v_bounds.height() < 4.0 || !v_bounds.intersects(&clip) {
         return out;
     }
     let Some(root_node) = report.nodes.get(root_id as usize) else {
@@ -263,8 +285,8 @@ pub fn compute_treemap_viewport(
     layout_node(
         &report.nodes,
         root_id,
-        virtual_bounds,
-        viewport_clip,
+        v_bounds,
+        &clip,
         0,
         max_depth,
         max_tiles,
@@ -274,11 +296,96 @@ pub fn compute_treemap_viewport(
     out
 }
 
+#[derive(Clone, Copy)]
+struct DRect {
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+}
+
+impl DRect {
+    #[inline]
+    fn from_min_size(x: f64, y: f64, w: f64, h: f64) -> Self {
+        Self {
+            min_x: x,
+            min_y: y,
+            max_x: x + w.max(0.0),
+            max_y: y + h.max(0.0),
+        }
+    }
+
+    #[inline]
+    fn from_min_max(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Self {
+        Self {
+            min_x,
+            min_y,
+            max_x: max_x.max(min_x),
+            max_y: max_y.max(min_y),
+        }
+    }
+
+    #[inline]
+    fn from_rect(r: Rect) -> Self {
+        Self {
+            min_x: r.min.x as f64,
+            min_y: r.min.y as f64,
+            max_x: r.max.x as f64,
+            max_y: r.max.y as f64,
+        }
+    }
+
+    #[inline]
+    fn width(&self) -> f64 {
+        (self.max_x - self.min_x).max(0.0)
+    }
+
+    #[inline]
+    fn height(&self) -> f64 {
+        (self.max_y - self.min_y).max(0.0)
+    }
+
+    #[inline]
+    fn intersects(&self, other: &Self) -> bool {
+        self.max_x >= other.min_x
+            && self.min_x <= other.max_x
+            && self.max_y >= other.min_y
+            && self.min_y <= other.max_y
+    }
+
+    #[inline]
+    fn shrink(&self, delta: f64) -> Self {
+        let nx1 = self.min_x + delta;
+        let ny1 = self.min_y + delta;
+        let nx2 = (self.max_x - delta).max(nx1);
+        let ny2 = (self.max_y - delta).max(ny1);
+        Self {
+            min_x: nx1,
+            min_y: ny1,
+            max_x: nx2,
+            max_y: ny2,
+        }
+    }
+
+    #[inline]
+    fn to_clamped_egui_rect(&self, clip: &Self) -> Rect {
+        let pad = 32.0_f64;
+        let x1 = self.min_x.max(clip.min_x - pad).min(clip.max_x + pad);
+        let y1 = self.min_y.max(clip.min_y - pad).min(clip.max_y + pad);
+        let x2 = self.max_x.max(clip.min_x - pad).min(clip.max_x + pad);
+        let y2 = self.max_y.max(clip.min_y - pad).min(clip.max_y + pad);
+        Rect::from_min_max(
+            Pos2::new(x1 as f32, y1 as f32),
+            Pos2::new(x2.max(x1) as f32, y2.max(y1) as f32),
+        )
+    }
+}
+
 fn layout_node(
     nodes: &[FsNode],
     node_id: u32,
-    rect: Rect,
-    viewport_clip: Rect,
+    rect: DRect,
+    viewport_clip: &DRect,
     depth: usize,
     max_depth: usize,
     max_tiles: usize,
@@ -286,8 +393,8 @@ fn layout_node(
 ) {
     if out.len() >= max_tiles
         || !rect.intersects(viewport_clip)
-        || rect.width() < 3.0
-        || rect.height() < 3.0
+        || rect.width() < 2.0
+        || rect.height() < 2.0
     {
         return;
     }
@@ -299,8 +406,8 @@ fn layout_node(
     if !node.is_dir
         || node.children.is_empty()
         || depth >= max_depth
-        || rect.width() < 12.0
-        || rect.height() < 12.0
+        || rect.width() < 10.0
+        || rect.height() < 10.0
     {
         let color = if node.is_dir {
             dominant_dir_color(nodes, node_id)
@@ -309,7 +416,7 @@ fn layout_node(
         };
         out.push(TreemapTile {
             node_id,
-            rect,
+            rect: rect.to_clamped_egui_rect(viewport_clip),
             color,
         });
         return;
@@ -327,7 +434,7 @@ fn layout_node(
         return;
     }
 
-    let mut placed: Vec<(u32, Rect)> = Vec::with_capacity(items.len());
+    let mut placed: Vec<(u32, DRect)> = Vec::with_capacity(items.len());
     squarify(&items, rect, &mut placed);
 
     for (cid, child_rect) in placed {
@@ -369,20 +476,20 @@ fn dominant_dir_color(nodes: &[FsNode], dir_id: u32) -> Color32 {
     Color32::from_rgb(94, 102, 118)
 }
 
-fn squarify(items: &[(u32, f64)], bounds: Rect, out: &mut Vec<(u32, Rect)>) {
+fn squarify(items: &[(u32, f64)], bounds: DRect, out: &mut Vec<(u32, DRect)>) {
     let total: f64 = items.iter().map(|(_, v)| *v).sum();
     if total <= 0.0 {
         return;
     }
 
-    let area_rem = (bounds.width() as f64) * (bounds.height() as f64);
+    let area_rem = bounds.width() * bounds.height();
     let scale = area_rem / total;
 
     let mut cur_rect = bounds;
     let mut idx = 0usize;
 
     while idx < items.len() {
-        let w = cur_rect.width().min(cur_rect.height()) as f64;
+        let w = cur_rect.width().min(cur_rect.height());
         if w <= 0.5 || cur_rect.width() < 2.0 || cur_rect.height() < 2.0 {
             break;
         }
@@ -409,39 +516,33 @@ fn squarify(items: &[(u32, f64)], bounds: Rect, out: &mut Vec<(u32, Rect)>) {
 
         let horizontal_split = cur_rect.width() >= cur_rect.height();
         let span = if horizontal_split {
-            cur_rect.height() as f64
+            cur_rect.height()
         } else {
-            cur_rect.width() as f64
+            cur_rect.width()
         };
-        let thickness = if span > 0.0 { (row_area / span) as f32 } else { 0.0 };
+        let thickness = if span > 0.0 { row_area / span } else { 0.0 };
 
         let mut cursor = if horizontal_split {
-            cur_rect.top()
+            cur_rect.min_y
         } else {
-            cur_rect.left()
+            cur_rect.min_x
         };
 
         for (cid, a) in &row {
-            let len = if thickness > 0.0 {
-                (*a as f32) / thickness
-            } else {
-                0.0
-            };
+            let len = if thickness > 0.0 { *a / thickness } else { 0.0 };
             let tile_rect = if horizontal_split {
-                Rect::from_min_max(
-                    Pos2::new(cur_rect.left(), cursor),
-                    Pos2::new(
-                        (cur_rect.left() + thickness).min(cur_rect.right()),
-                        (cursor + len).min(cur_rect.bottom()),
-                    ),
+                DRect::from_min_max(
+                    cur_rect.min_x,
+                    cursor,
+                    (cur_rect.min_x + thickness).min(cur_rect.max_x),
+                    (cursor + len).min(cur_rect.max_y),
                 )
             } else {
-                Rect::from_min_max(
-                    Pos2::new(cursor, cur_rect.top()),
-                    Pos2::new(
-                        (cursor + len).min(cur_rect.right()),
-                        (cur_rect.top() + thickness).min(cur_rect.bottom()),
-                    ),
+                DRect::from_min_max(
+                    cursor,
+                    cur_rect.min_y,
+                    (cursor + len).min(cur_rect.max_x),
+                    (cur_rect.min_y + thickness).min(cur_rect.max_y),
                 )
             };
             cursor += len;
@@ -451,14 +552,18 @@ fn squarify(items: &[(u32, f64)], bounds: Rect, out: &mut Vec<(u32, Rect)>) {
         }
 
         cur_rect = if horizontal_split {
-            Rect::from_min_max(
-                Pos2::new((cur_rect.left() + thickness).min(cur_rect.right()), cur_rect.top()),
-                cur_rect.max,
+            DRect::from_min_max(
+                (cur_rect.min_x + thickness).min(cur_rect.max_x),
+                cur_rect.min_y,
+                cur_rect.max_x,
+                cur_rect.max_y,
             )
         } else {
-            Rect::from_min_max(
-                Pos2::new(cur_rect.left(), (cur_rect.top() + thickness).min(cur_rect.bottom())),
-                cur_rect.max,
+            DRect::from_min_max(
+                cur_rect.min_x,
+                (cur_rect.min_y + thickness).min(cur_rect.max_y),
+                cur_rect.max_x,
+                cur_rect.max_y,
             )
         };
     }

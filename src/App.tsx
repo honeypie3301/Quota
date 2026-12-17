@@ -488,7 +488,19 @@ export default function App() {
     if (!report || view !== 'app' || tab !== 'treemap') return [];
     const clamped = clampCamPan(cam.panX, cam.panY, canvasSize.width, canvasSize.height, cam.zoom);
     const maxDepth =
-      cam.zoom > 100 ? 12 : cam.zoom > 25 ? 10 : cam.zoom > 6 ? 8 : cam.zoom > 1.5 ? 7 : 5;
+      cam.zoom > 2000
+        ? 28
+        : cam.zoom > 500
+          ? 22
+          : cam.zoom > 100
+            ? 16
+            : cam.zoom > 25
+              ? 12
+              : cam.zoom > 6
+                ? 9
+                : cam.zoom > 1.5
+                  ? 7
+                  : 5;
     const maxTiles =
       ramLimitMb >= 2048 ? 4500 : Math.max(600, Math.round((ramLimitMb / 2048) * 4500));
     return computeTreemap(
@@ -658,10 +670,10 @@ export default function App() {
       const ly = e.clientY - rect.top;
       const w = Math.max(1, rect.width);
       const h = Math.max(1, rect.height);
-      const factor = Math.min(1.35, Math.max(0.75, 1 - e.deltaY * 0.0018));
+      const factor = Math.min(1.45, Math.max(0.68, 1 - e.deltaY * 0.0024));
 
       setCam((prev) => {
-        const nextZoom = Math.min(250, Math.max(1, prev.zoom * factor));
+        const nextZoom = Math.min(50000, Math.max(1, prev.zoom * factor));
         if (nextZoom <= 1.02) {
           return prev.zoom === 1 && prev.panX === 0 && prev.panY === 0
             ? prev
@@ -1487,7 +1499,7 @@ export default function App() {
                 onClick={() => setCam({ zoom: 1, panX: 0, panY: 0 })}
                 className="text-white hover:underline cursor-pointer"
               >
-                Reset {cam.zoom.toFixed(1)}x
+                Reset {cam.zoom >= 100 ? cam.zoom.toFixed(0) : cam.zoom.toFixed(1)}x
               </button>
             )}
             {zoomNodeId !== 0 && report && (
