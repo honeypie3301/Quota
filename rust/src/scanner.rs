@@ -4,7 +4,7 @@ use crate::treemap::category_name;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
 pub const NO_PARENT: u32 = u32::MAX;
@@ -1408,9 +1408,7 @@ pub fn scan_path(root: &Path, counters: &ScanCounters) -> ScanReport {
             counters.dirs.store(0, Ordering::Relaxed);
             counters.bytes.store(0, Ordering::Relaxed);
 
-            let threads = std::thread::available_parallelism()
-                .map(|n| (n.get() * 2).clamp(8, 32))
-                .unwrap_or(16);
+            let threads = effective_worker_threads(true);
 
             let wide_root = win_fast::root_to_extended_wide(root);
             let raw = match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
@@ -1418,12 +1416,17 @@ pub fn scan_path(root: &Path, counters: &ScanCounters) -> ScanReport {
                 Err(_) => scan_dir_recursive_wide(wide_root, root_name, counters),
             };
 
+            let node_cap = if ram_limit_mb() < 2048 {
+                (ram_limit_mb() as usize).saturating_mul(256).clamp(16_384, 500_000)
+            } else {
+                2_000_000
+            };
             let estimated_nodes = (counters.files.load(Ordering::Relaxed)
                 + counters.dirs.load(Ordering::Relaxed)
                 + 16) as usize;
-            let mut n = Vec::with_capacity(estimated_nodes.min(2_000_000));
+            let mut n = Vec::with_capacity(estimated_nodes.min(node_cap));
             let mut f = Vec::with_capacity(
-                (counters.files.load(Ordering::Relaxed) as usize).min(2_000_000),
+                (counters.files.load(Ordering::Relaxed) as usize).min(node_cap),
             );
             let mut skipped = 0u64;
             flatten_tree(raw, NO_PARENT, &mut n, &mut f, &mut skipped);
@@ -1450,12 +1453,15 @@ pub fn scan_path(root: &Path, counters: &ScanCounters) -> ScanReport {
     }
 
     // Sort compact (size, id) pairs so Rayon avoids random cache misses into nodes
-    let mut pairs: Vec<(u64, u32)> = file_ids
-        .par_iter()
-        .map(|&id| (nodes[id as usize].size, id))
-        .collect();
-    pairs.par_sort_unstable_by(|a, b| b.0.cmp(&a.0));
-    file_ids = pairs.into_iter().map(|(_, id)| id).collect();
+    let mut pairs: Vec<(u64, u32)> = run_in_cpu_pool(false, || {
+        let mut p: Vec<(u64, u32)> = file_ids
+            .par_iter()
+            .map(|&id| (nodes[id as usize].size, id))
+            .collect();
+        p.par_sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        p
+    });
+    file_ids = pairs.drain(..).map(|(_, id)| id).collect();
 
     let extensions = compute_extension_stats(&nodes, &file_ids);
     nodes.shrink_to_fit();
@@ -2121,7 +2127,7 @@ pub fn is_elevated() -> bool {
     }
     extern "system" {
         fn GetCurrentProcess() -> *mut std::ffi::c_void;
-        fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
     }
 
     unsafe {
@@ -2140,7 +2146,7 @@ pub fn is_elevated() -> bool {
             std::mem::size_of::<TokenElevation>() as u32,
             &mut ret_len,
         );
-        CloseHandle(token);
+        CloseHandle(token as isize);
         ok != 0 && elevation.token_is_elevated != 0
     }
 }
@@ -2285,4 +2291,99 @@ impl DiskLimiter {
 pub fn disk_limiter() -> &'static DiskLimiter {
     static LIMITER: std::sync::OnceLock<DiskLimiter> = std::sync::OnceLock::new();
     LIMITER.get_or_init(DiskLimiter::new)
+}
+
+static CPU_LIMIT_PCT: AtomicU32 = AtomicU32::new(100);
+static RAM_LIMIT_MB: AtomicU32 = AtomicU32::new(2048);
+
+#[cfg(windows)]
+fn apply_process_priority(pct: u32) {
+    const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+    const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
+    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn SetPriorityClass(h_process: *mut std::ffi::c_void, dw_priority_class: u32) -> i32;
+    }
+    let class = if pct <= 35 {
+        IDLE_PRIORITY_CLASS
+    } else if pct <= 75 {
+        BELOW_NORMAL_PRIORITY_CLASS
+    } else {
+        NORMAL_PRIORITY_CLASS
+    };
+    unsafe {
+        let _ = SetPriorityClass(GetCurrentProcess(), class);
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_process_priority(_pct: u32) {}
+
+pub fn set_cpu_limit_pct(pct: u32) {
+    let clamped = pct.clamp(10, 100);
+    CPU_LIMIT_PCT.store(clamped, Ordering::Relaxed);
+    apply_process_priority(clamped);
+}
+
+pub fn cpu_limit_pct() -> u32 {
+    CPU_LIMIT_PCT.load(Ordering::Relaxed).clamp(10, 100)
+}
+
+pub fn effective_worker_threads(io_heavy: bool) -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let pct = cpu_limit_pct();
+    if pct >= 100 {
+        if io_heavy {
+            (cores * 2).clamp(8, 32)
+        } else {
+            cores.clamp(1, 32)
+        }
+    } else {
+        let scaled = ((cores as f32) * (pct as f32 / 100.0)).round() as usize;
+        scaled.clamp(1, cores.max(1))
+    }
+}
+
+pub fn run_in_cpu_pool<F, R>(io_heavy: bool, op: F) -> R
+where
+    F: FnOnce() -> R + Send,
+    R: Send,
+{
+    if cpu_limit_pct() >= 100 {
+        return op();
+    }
+    let threads = effective_worker_threads(io_heavy);
+    match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+        Ok(pool) => pool.install(op),
+        Err(_) => op(),
+    }
+}
+
+pub fn set_ram_limit_mb(mb: u32) {
+    RAM_LIMIT_MB.store(mb.clamp(128, 2048), Ordering::Relaxed);
+}
+
+pub fn ram_limit_mb() -> u32 {
+    RAM_LIMIT_MB.load(Ordering::Relaxed).clamp(128, 2048)
+}
+
+pub fn effective_treemap_tile_cap() -> usize {
+    let mb = ram_limit_mb();
+    if mb >= 2048 {
+        4000
+    } else {
+        ((mb as usize * 4000) / 2048).clamp(600, 4000)
+    }
+}
+
+pub fn effective_tree_row_cap() -> usize {
+    let mb = ram_limit_mb();
+    if mb >= 2048 {
+        2500
+    } else {
+        ((mb as usize * 2500) / 2048).clamp(350, 2500)
+    }
 }

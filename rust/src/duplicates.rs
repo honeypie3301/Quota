@@ -91,13 +91,15 @@ pub fn find_duplicates(report: &ScanReport, min_bytes: u64) -> DuplicateReport {
         .flat_map(|(sz, ids)| ids.into_iter().map(move |id| (id, sz)))
         .collect();
 
-    let partial_hashed: Vec<(u32, u64, [u8; 32])> = size_candidates
-        .par_iter()
-        .filter_map(|&(fid, sz)| {
-            let p = report.node_path(fid);
-            partial_hash(&p, sz).map(|h| (fid, sz, h))
-        })
-        .collect();
+    let partial_hashed: Vec<(u32, u64, [u8; 32])> = crate::scanner::run_in_cpu_pool(false, || {
+        size_candidates
+            .par_iter()
+            .filter_map(|&(fid, sz)| {
+                let p = report.node_path(fid);
+                partial_hash(&p, sz).map(|h| (fid, sz, h))
+            })
+            .collect()
+    });
 
     let mut by_partial: HashMap<(u64, [u8; 32]), Vec<u32>> = HashMap::new();
     for (fid, sz, ph) in partial_hashed {
@@ -111,13 +113,15 @@ pub fn find_duplicates(report: &ScanReport, min_bytes: u64) -> DuplicateReport {
         .collect();
 
     let hashed_candidates = full_candidates.len();
-    let full_hashed: Vec<(u32, u64, [u8; 32])> = full_candidates
-        .par_iter()
-        .filter_map(|&(fid, sz)| {
-            let p = report.node_path(fid);
-            full_hash(&p).map(|h| (fid, sz, h))
-        })
-        .collect();
+    let full_hashed: Vec<(u32, u64, [u8; 32])> = crate::scanner::run_in_cpu_pool(false, || {
+        full_candidates
+            .par_iter()
+            .filter_map(|&(fid, sz)| {
+                let p = report.node_path(fid);
+                full_hash(&p).map(|h| (fid, sz, h))
+            })
+            .collect()
+    });
 
     let mut by_full: HashMap<(u64, [u8; 32]), Vec<u32>> = HashMap::new();
     for (fid, sz, fh) in full_hashed {

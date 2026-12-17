@@ -9,6 +9,19 @@ echo   Quota - Regenerative Rust Builder
 echo ============================================================
 echo.
 
+if /i "%~1"=="--update" (
+    echo [UPDATE] Downloading latest build_quota.bat from GitHub...
+    set "QUOTA_SELF=%~f0"
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/honeypie3301/Quota/main/build_quota.bat' -OutFile ($env:QUOTA_SELF + '.tmp'); Move-Item -Force ($env:QUOTA_SELF + '.tmp') $env:QUOTA_SELF"
+    if errorlevel 1 (
+        echo [ERROR] Could not update build_quota.bat from GitHub.
+        goto :fail
+    )
+    echo [UPDATE] Updated build_quota.bat. Starting build...
+    cmd /c ""%~f0" %~2"
+    exit /b !errorlevel!
+)
+
 set "REPO_MODE=0"
 set "BUILD_DIR=%TEMP%\quota_build"
 if exist "%~dp0Cargo.toml" (
@@ -357,7 +370,7 @@ use crate::treemap::category_name;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
 pub const NO_PARENT: u32 = u32::MAX;
@@ -1761,9 +1774,7 @@ pub fn scan_path(root: &Path, counters: &ScanCounters) -> ScanReport {
             counters.dirs.store(0, Ordering::Relaxed);
             counters.bytes.store(0, Ordering::Relaxed);
 
-            let threads = std::thread::available_parallelism()
-                .map(|n| (n.get() * 2).clamp(8, 32))
-                .unwrap_or(16);
+            let threads = effective_worker_threads(true);
 
             let wide_root = win_fast::root_to_extended_wide(root);
             let raw = match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
@@ -1771,12 +1782,17 @@ pub fn scan_path(root: &Path, counters: &ScanCounters) -> ScanReport {
                 Err(_) => scan_dir_recursive_wide(wide_root, root_name, counters),
             };
 
+            let node_cap = if ram_limit_mb() < 2048 {
+                (ram_limit_mb() as usize).saturating_mul(256).clamp(16_384, 500_000)
+            } else {
+                2_000_000
+            };
             let estimated_nodes = (counters.files.load(Ordering::Relaxed)
                 + counters.dirs.load(Ordering::Relaxed)
                 + 16) as usize;
-            let mut n = Vec::with_capacity(estimated_nodes.min(2_000_000));
+            let mut n = Vec::with_capacity(estimated_nodes.min(node_cap));
             let mut f = Vec::with_capacity(
-                (counters.files.load(Ordering::Relaxed) as usize).min(2_000_000),
+                (counters.files.load(Ordering::Relaxed) as usize).min(node_cap),
             );
             let mut skipped = 0u64;
             flatten_tree(raw, NO_PARENT, &mut n, &mut f, &mut skipped);
@@ -1803,12 +1819,15 @@ pub fn scan_path(root: &Path, counters: &ScanCounters) -> ScanReport {
     }
 
     // Sort compact (size, id) pairs so Rayon avoids random cache misses into nodes
-    let mut pairs: Vec<(u64, u32)> = file_ids
-        .par_iter()
-        .map(|&id| (nodes[id as usize].size, id))
-        .collect();
-    pairs.par_sort_unstable_by(|a, b| b.0.cmp(&a.0));
-    file_ids = pairs.into_iter().map(|(_, id)| id).collect();
+    let mut pairs: Vec<(u64, u32)> = run_in_cpu_pool(false, || {
+        let mut p: Vec<(u64, u32)> = file_ids
+            .par_iter()
+            .map(|&id| (nodes[id as usize].size, id))
+            .collect();
+        p.par_sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        p
+    });
+    file_ids = pairs.drain(..).map(|(_, id)| id).collect();
 
     let extensions = compute_extension_stats(&nodes, &file_ids);
     nodes.shrink_to_fit();
@@ -2474,7 +2493,7 @@ pub fn is_elevated() -> bool {
     }
     extern "system" {
         fn GetCurrentProcess() -> *mut std::ffi::c_void;
-        fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
     }
 
     unsafe {
@@ -2493,7 +2512,7 @@ pub fn is_elevated() -> bool {
             std::mem::size_of::<TokenElevation>() as u32,
             &mut ret_len,
         );
-        CloseHandle(token);
+        CloseHandle(token as isize);
         ok != 0 && elevation.token_is_elevated != 0
     }
 }
@@ -2638,6 +2657,101 @@ impl DiskLimiter {
 pub fn disk_limiter() -> &'static DiskLimiter {
     static LIMITER: std::sync::OnceLock<DiskLimiter> = std::sync::OnceLock::new();
     LIMITER.get_or_init(DiskLimiter::new)
+}
+
+static CPU_LIMIT_PCT: AtomicU32 = AtomicU32::new(100);
+static RAM_LIMIT_MB: AtomicU32 = AtomicU32::new(2048);
+
+#[cfg(windows)]
+fn apply_process_priority(pct: u32) {
+    const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+    const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
+    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn SetPriorityClass(h_process: *mut std::ffi::c_void, dw_priority_class: u32) -> i32;
+    }
+    let class = if pct <= 35 {
+        IDLE_PRIORITY_CLASS
+    } else if pct <= 75 {
+        BELOW_NORMAL_PRIORITY_CLASS
+    } else {
+        NORMAL_PRIORITY_CLASS
+    };
+    unsafe {
+        let _ = SetPriorityClass(GetCurrentProcess(), class);
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_process_priority(_pct: u32) {}
+
+pub fn set_cpu_limit_pct(pct: u32) {
+    let clamped = pct.clamp(10, 100);
+    CPU_LIMIT_PCT.store(clamped, Ordering::Relaxed);
+    apply_process_priority(clamped);
+}
+
+pub fn cpu_limit_pct() -> u32 {
+    CPU_LIMIT_PCT.load(Ordering::Relaxed).clamp(10, 100)
+}
+
+pub fn effective_worker_threads(io_heavy: bool) -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let pct = cpu_limit_pct();
+    if pct >= 100 {
+        if io_heavy {
+            (cores * 2).clamp(8, 32)
+        } else {
+            cores.clamp(1, 32)
+        }
+    } else {
+        let scaled = ((cores as f32) * (pct as f32 / 100.0)).round() as usize;
+        scaled.clamp(1, cores.max(1))
+    }
+}
+
+pub fn run_in_cpu_pool<F, R>(io_heavy: bool, op: F) -> R
+where
+    F: FnOnce() -> R + Send,
+    R: Send,
+{
+    if cpu_limit_pct() >= 100 {
+        return op();
+    }
+    let threads = effective_worker_threads(io_heavy);
+    match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+        Ok(pool) => pool.install(op),
+        Err(_) => op(),
+    }
+}
+
+pub fn set_ram_limit_mb(mb: u32) {
+    RAM_LIMIT_MB.store(mb.clamp(128, 2048), Ordering::Relaxed);
+}
+
+pub fn ram_limit_mb() -> u32 {
+    RAM_LIMIT_MB.load(Ordering::Relaxed).clamp(128, 2048)
+}
+
+pub fn effective_treemap_tile_cap() -> usize {
+    let mb = ram_limit_mb();
+    if mb >= 2048 {
+        4000
+    } else {
+        ((mb as usize * 4000) / 2048).clamp(600, 4000)
+    }
+}
+
+pub fn effective_tree_row_cap() -> usize {
+    let mb = ram_limit_mb();
+    if mb >= 2048 {
+        2500
+    } else {
+        ((mb as usize * 2500) / 2048).clamp(350, 2500)
+    }
 }
 ###__QUOTA_FILE_END:src/scanner.rs
 ###__QUOTA_FILE_BEGIN:src/treemap.rs
@@ -2902,6 +3016,7 @@ pub fn compute_treemap_viewport(
     if root_node.size == 0 {
         return out;
     }
+    let max_tiles = crate::scanner::effective_treemap_tile_cap();
     layout_node(
         &report.nodes,
         root_id,
@@ -2909,6 +3024,7 @@ pub fn compute_treemap_viewport(
         viewport_clip,
         0,
         max_depth,
+        max_tiles,
         &mut out,
     );
     out.shrink_to_fit();
@@ -2922,9 +3038,10 @@ fn layout_node(
     viewport_clip: Rect,
     depth: usize,
     max_depth: usize,
+    max_tiles: usize,
     out: &mut Vec<TreemapTile>,
 ) {
-    if out.len() >= 4000
+    if out.len() >= max_tiles
         || !rect.intersects(viewport_clip)
         || rect.width() < 3.0
         || rect.height() < 3.0
@@ -2982,7 +3099,16 @@ fn layout_node(
         } else {
             child_rect
         };
-        layout_node(nodes, cid, inset, viewport_clip, depth + 1, max_depth, out);
+        layout_node(
+            nodes,
+            cid,
+            inset,
+            viewport_clip,
+            depth + 1,
+            max_depth,
+            max_tiles,
+            out,
+        );
     }
 }
 
@@ -3207,13 +3333,15 @@ pub fn find_duplicates(report: &ScanReport, min_bytes: u64) -> DuplicateReport {
         .flat_map(|(sz, ids)| ids.into_iter().map(move |id| (id, sz)))
         .collect();
 
-    let partial_hashed: Vec<(u32, u64, [u8; 32])> = size_candidates
-        .par_iter()
-        .filter_map(|&(fid, sz)| {
-            let p = report.node_path(fid);
-            partial_hash(&p, sz).map(|h| (fid, sz, h))
-        })
-        .collect();
+    let partial_hashed: Vec<(u32, u64, [u8; 32])> = crate::scanner::run_in_cpu_pool(false, || {
+        size_candidates
+            .par_iter()
+            .filter_map(|&(fid, sz)| {
+                let p = report.node_path(fid);
+                partial_hash(&p, sz).map(|h| (fid, sz, h))
+            })
+            .collect()
+    });
 
     let mut by_partial: HashMap<(u64, [u8; 32]), Vec<u32>> = HashMap::new();
     for (fid, sz, ph) in partial_hashed {
@@ -3227,13 +3355,15 @@ pub fn find_duplicates(report: &ScanReport, min_bytes: u64) -> DuplicateReport {
         .collect();
 
     let hashed_candidates = full_candidates.len();
-    let full_hashed: Vec<(u32, u64, [u8; 32])> = full_candidates
-        .par_iter()
-        .filter_map(|&(fid, sz)| {
-            let p = report.node_path(fid);
-            full_hash(&p).map(|h| (fid, sz, h))
-        })
-        .collect();
+    let full_hashed: Vec<(u32, u64, [u8; 32])> = crate::scanner::run_in_cpu_pool(false, || {
+        full_candidates
+            .par_iter()
+            .filter_map(|&(fid, sz)| {
+                let p = report.node_path(fid);
+                full_hash(&p).map(|h| (fid, sz, h))
+            })
+            .collect()
+    });
 
     let mut by_full: HashMap<(u64, [u8; 32]), Vec<u32>> = HashMap::new();
     for (fid, sz, fh) in full_hashed {
@@ -3271,8 +3401,9 @@ pub fn find_duplicates(report: &ScanReport, min_bytes: u64) -> DuplicateReport {
 
 use crate::duplicates::{find_duplicates, DuplicateReport};
 use crate::scanner::{
-    delete_targets, disk_limiter, format_bytes, fs_watcher::FsWatcher, is_elevated,
-    is_protected_system_path, list_drives, relaunch_as_admin, scan_path, DeleteResult, DriveInfo,
+    delete_targets, disk_limiter, effective_tree_row_cap, format_bytes,
+    fs_watcher::FsWatcher, is_elevated, is_protected_system_path, list_drives, ram_limit_mb,
+    relaunch_as_admin, scan_path, set_cpu_limit_pct, set_ram_limit_mb, DeleteResult, DriveInfo,
     ScanCounters, ScanReport, NO_PARENT,
 };
 use crate::treemap::{
@@ -3368,6 +3499,8 @@ pub struct QuotaApp {
     startup_trimmed: bool,
     elevated: bool,
     disk_limit_mbps: u32,
+    cpu_limit_pct: u32,
+    ram_limit_mb: u32,
     fs_watcher: Option<FsWatcher>,
 }
 
@@ -3562,29 +3695,75 @@ fn save_split_ratio(ratio: f32) {
     let _ = std::fs::write(path, format!("{:.4}", ratio.clamp(0.18, 0.78)));
 }
 
-fn disk_limit_config_path() -> PathBuf {
+#[derive(Clone, Copy)]
+struct ResourceSettings {
+    disk_limit_mbps: u32,
+    cpu_limit_pct: u32,
+    ram_limit_mb: u32,
+}
+
+impl Default for ResourceSettings {
+    fn default() -> Self {
+        Self {
+            disk_limit_mbps: 1020,
+            cpu_limit_pct: 100,
+            ram_limit_mb: 2048,
+        }
+    }
+}
+
+fn legacy_disk_limit_config_path() -> PathBuf {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         return PathBuf::from(local).join("Quota").join("disk_limit.cfg");
     }
     std::env::temp_dir().join("quota_disk_limit.cfg")
 }
 
-fn load_disk_limit() -> u32 {
-    let path = disk_limit_config_path();
-    if let Ok(text) = std::fs::read_to_string(path) {
-        if let Ok(v) = text.trim().parse::<u32>() {
-            return v.clamp(20, 1020);
-        }
+fn resources_config_path() -> PathBuf {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        return PathBuf::from(local).join("Quota").join("resources.cfg");
     }
-    1020
+    std::env::temp_dir().join("quota_resources.cfg")
 }
 
-fn save_disk_limit(mbps: u32) {
-    let path = disk_limit_config_path();
+fn load_resource_settings() -> ResourceSettings {
+    let mut cfg = ResourceSettings::default();
+    let path = resources_config_path();
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                if let Ok(num) = v.trim().parse::<u32>() {
+                    match k.trim() {
+                        "disk_mbps" => cfg.disk_limit_mbps = num.clamp(20, 1020),
+                        "cpu_pct" => cfg.cpu_limit_pct = num.clamp(10, 100),
+                        "ram_mb" => cfg.ram_limit_mb = num.clamp(128, 2048),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        return cfg;
+    }
+    if let Ok(text) = std::fs::read_to_string(legacy_disk_limit_config_path()) {
+        if let Ok(v) = text.trim().parse::<u32>() {
+            cfg.disk_limit_mbps = v.clamp(20, 1020);
+        }
+    }
+    cfg
+}
+
+fn save_resource_settings(cfg: ResourceSettings) {
+    let path = resources_config_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(path, format!("{}", mbps.clamp(20, 1020)));
+    let body = format!(
+        "disk_mbps={}\ncpu_pct={}\nram_mb={}\n",
+        cfg.disk_limit_mbps.clamp(20, 1020),
+        cfg.cpu_limit_pct.clamp(10, 100),
+        cfg.ram_limit_mb.clamp(128, 2048)
+    );
+    let _ = std::fs::write(path, body);
 }
 
 fn csv_escape(s: &str) -> String {
@@ -3801,8 +3980,10 @@ impl QuotaApp {
         Self::configure_theme(&cc.egui_ctx);
         let drives = list_drives();
         let elevated = is_elevated();
-        let disk_limit_mbps = load_disk_limit();
-        disk_limiter().set_limit_mbps(disk_limit_mbps);
+        let res_cfg = load_resource_settings();
+        disk_limiter().set_limit_mbps(res_cfg.disk_limit_mbps);
+        set_cpu_limit_pct(res_cfg.cpu_limit_pct);
+        set_ram_limit_mb(res_cfg.ram_limit_mb);
         let default_target = initial_scan
             .as_ref()
             .map(|p| p.display().to_string())
@@ -3857,7 +4038,9 @@ impl QuotaApp {
             has_serif,
             startup_trimmed: false,
             elevated,
-            disk_limit_mbps,
+            disk_limit_mbps: res_cfg.disk_limit_mbps,
+            cpu_limit_pct: res_cfg.cpu_limit_pct,
+            ram_limit_mb: res_cfg.ram_limit_mb,
             fs_watcher: None,
         };
         if let Some(dir) = initial_scan {
@@ -4062,10 +4245,11 @@ impl QuotaApp {
             return;
         }
 
+        let max_rows = effective_tree_row_cap();
         let mut row_stack = vec![(self.zoom_node_id, 0usize)];
         while let Some((nid, depth)) = row_stack.pop() {
             self.search_rows.push((nid, depth));
-            if self.search_rows.len() >= 2500 {
+            if self.search_rows.len() >= max_rows {
                 break;
             }
             let node = &nodes[nid as usize];
@@ -4083,9 +4267,10 @@ impl QuotaApp {
     }
 
     fn push_log(&mut self, msg: String) {
+        let max_logs = if ram_limit_mb() < 512 { 40 } else { 120 };
         self.logs.push(msg);
-        if self.logs.len() > 120 {
-            let excess = self.logs.len() - 120;
+        if self.logs.len() > max_logs {
+            let excess = self.logs.len() - max_logs;
             self.logs.drain(0..excess);
         }
     }
@@ -4642,11 +4827,14 @@ impl QuotaApp {
         );
     }
 
-    fn ui_disk_slider(
+    fn ui_resource_slider(
         ui: &mut egui::Ui,
         value: &mut u32,
         min_v: u32,
         max_v: u32,
+        step: u32,
+        snap_max_from: u32,
+        label: String,
         width: f32,
         height: f32,
     ) -> egui::Response {
@@ -4659,9 +4847,14 @@ impl QuotaApp {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let t = ((pos.x - rect.left()) / rect.width().max(1.0_f32))
                     .clamp(0.0_f32, 1.0_f32);
+                let step_f = step.max(1) as f32;
                 let raw = min_v as f32 + t * ((max_v - min_v) as f32);
-                let snapped = (((raw / 10.0_f32).round() as u32) * 10).clamp(min_v, max_v);
-                *value = if snapped >= 1010 { max_v } else { snapped };
+                let snapped = (((raw / step_f).round() as u32) * step.max(1)).clamp(min_v, max_v);
+                *value = if snapped >= snap_max_from {
+                    max_v
+                } else {
+                    snapped
+                };
             }
         }
         if ui.is_rect_visible(rect) {
@@ -4691,12 +4884,7 @@ impl QuotaApp {
                     Color32::from_rgb(31, 31, 31),
                 );
             }
-            let label = if *value >= 1010 {
-                "Disk: Max".to_string()
-            } else {
-                format!("Disk: {} MB/s", *value)
-            };
-            let font_id = egui::FontId::monospace(11.0_f32);
+            let font_id = egui::FontId::monospace(11.5_f32);
             let fg = if active {
                 Color32::WHITE
             } else {
@@ -4705,7 +4893,7 @@ impl QuotaApp {
             let g = ui.fonts(|f| f.layout_no_wrap(label, font_id, fg));
             let pos = Pos2::new(
                 rect.center().x - g.size().x * 0.5_f32,
-                rect.center().y - g.size().y * 0.5_f32 + 0.5_f32,
+                rect.center().y - g.size().y * 0.5_f32 + 1.5_f32,
             );
             ui.painter().galley(pos, g, fg);
         }
@@ -4782,7 +4970,7 @@ impl QuotaApp {
             self.cam_pan = Vec2::ZERO;
             self.last_cam_zoom_node = self.zoom_node_id;
         }
-        self.cam_zoom = self.cam_zoom.clamp(1.0_f32, 40.0_f32);
+        self.cam_zoom = self.cam_zoom.clamp(1.0_f32, 250.0_f32);
         self.cam_pan = clamp_cam_pan(self.cam_pan, avail.size(), self.cam_zoom);
 
         let resp = ui.interact(
@@ -4812,7 +5000,7 @@ impl QuotaApp {
             };
             if (factor - 1.0_f32).abs() > 0.0001_f32 {
                 let old_zoom = self.cam_zoom;
-                let mut new_zoom = (old_zoom * factor).clamp(1.0_f32, 40.0_f32);
+                let mut new_zoom = (old_zoom * factor).clamp(1.0_f32, 250.0_f32);
                 if factor < 1.0_f32 && new_zoom <= 1.02_f32 {
                     new_zoom = 1.0_f32;
                     self.cam_pan = Vec2::ZERO;
@@ -4845,7 +5033,11 @@ impl QuotaApp {
             let report_ref = self.report.as_ref().unwrap();
             let virtual_bounds =
                 Rect::from_min_size(avail.min + self.cam_pan, avail.size() * self.cam_zoom);
-            let max_depth = if self.cam_zoom > 4.0_f32 {
+            let max_depth = if self.cam_zoom > 100.0_f32 {
+                12
+            } else if self.cam_zoom > 25.0_f32 {
+                10
+            } else if self.cam_zoom > 6.0_f32 {
                 8
             } else if self.cam_zoom > 1.5_f32 {
                 7
@@ -5203,15 +5395,16 @@ fn collect_visible_tree_rows(
     depth: usize,
     out: &mut Vec<(u32, usize)>,
 ) {
+    let cap = effective_tree_row_cap();
     out.push((node_id, depth));
-    if out.len() > 2500 {
+    if out.len() > cap {
         return;
     }
     let node = &report.nodes[node_id as usize];
     if node.is_dir && expanded_dirs.contains(&node_id) {
         for &cid in node.children.iter() {
             collect_visible_tree_rows(report, expanded_dirs, cid, depth + 1, out);
-            if out.len() > 2500 {
+            if out.len() > cap {
                 break;
             }
         }
@@ -5417,24 +5610,178 @@ impl eframe::App for QuotaApp {
                     }
 
                     ui.add_space(4.0);
-                    let prev_limit = self.disk_limit_mbps;
-                    let slider_resp = Self::ui_disk_slider(
+                    let any_capped = self.disk_limit_mbps < 1010
+                        || self.cpu_limit_pct < 100
+                        || self.ram_limit_mb < 2048;
+                    let res_resp = Self::ui_button(
                         ui,
-                        &mut self.disk_limit_mbps,
-                        20,
-                        1020,
-                        132.0_f32,
-                        30.0_f32,
+                        "Resources",
+                        if any_capped {
+                            BtnStyle::ActiveOutline
+                        } else {
+                            BtnStyle::Outline
+                        },
+                        true,
+                        30.0,
                     );
-                    if self.disk_limit_mbps != prev_limit {
-                        disk_limiter().set_limit_mbps(self.disk_limit_mbps);
+                    let resources_popup_id = ui.make_persistent_id("resources_popup");
+                    if res_resp.clicked() {
+                        ui.memory_mut(|m| m.toggle_popup(resources_popup_id));
                     }
-                    if slider_resp.drag_stopped() || slider_resp.clicked() {
-                        save_disk_limit(self.disk_limit_mbps);
-                    }
-                    slider_resp.on_hover_text(
-                        "Drag left/right to limit disk read speed (20–1000 MB/s or Max)",
+                    let mut should_save_res = false;
+                    egui::popup_below_widget(
+                        ui,
+                        resources_popup_id,
+                        &res_resp,
+                        egui::PopupCloseBehavior::CloseOnClickOutside,
+                        |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0_f32, 0.0_f32);
+                            ui.set_min_width(228.0_f32);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Resource Limits")
+                                        .size(11.5_f32)
+                                        .color(Color32::WHITE)
+                                        .strong(),
+                                );
+                                if any_capped {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if Self::ui_button(
+                                                ui,
+                                                "Reset Max",
+                                                BtnStyle::Ghost,
+                                                true,
+                                                20.0_f32,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.disk_limit_mbps = 1020;
+                                                self.cpu_limit_pct = 100;
+                                                self.ram_limit_mb = 2048;
+                                                disk_limiter().set_limit_mbps(1020);
+                                                set_cpu_limit_pct(100);
+                                                set_ram_limit_mb(2048);
+                                                self.cached_zoom_id = u32::MAX;
+                                                should_save_res = true;
+                                            }
+                                        },
+                                    );
+                                }
+                            });
+                            ui.add_space(8.0_f32);
+
+                            let prev_disk = self.disk_limit_mbps;
+                            let disk_lbl = if self.disk_limit_mbps >= 1010 {
+                                "Disk: Max".to_string()
+                            } else {
+                                format!("Disk: {} MB/s", self.disk_limit_mbps)
+                            };
+                            let d_resp = Self::ui_resource_slider(
+                                ui,
+                                &mut self.disk_limit_mbps,
+                                20,
+                                1020,
+                                10,
+                                1010,
+                                disk_lbl,
+                                228.0_f32,
+                                28.0_f32,
+                            );
+                            if self.disk_limit_mbps != prev_disk {
+                                disk_limiter().set_limit_mbps(self.disk_limit_mbps);
+                                if !d_resp.dragged() {
+                                    should_save_res = true;
+                                }
+                            }
+                            if d_resp.drag_stopped() {
+                                should_save_res = true;
+                            }
+                            d_resp.on_hover_text("Limit disk read throughput (20–1000 MB/s or Max)");
+
+                            ui.add_space(6.0_f32);
+                            let prev_cpu = self.cpu_limit_pct;
+                            let cpu_lbl = if self.cpu_limit_pct >= 100 {
+                                "CPU: Max".to_string()
+                            } else {
+                                format!("CPU: {}%", self.cpu_limit_pct)
+                            };
+                            let c_resp = Self::ui_resource_slider(
+                                ui,
+                                &mut self.cpu_limit_pct,
+                                10,
+                                100,
+                                5,
+                                100,
+                                cpu_lbl,
+                                228.0_f32,
+                                28.0_f32,
+                            );
+                            if self.cpu_limit_pct != prev_cpu {
+                                set_cpu_limit_pct(self.cpu_limit_pct);
+                                if !c_resp.dragged() {
+                                    should_save_res = true;
+                                }
+                            }
+                            if c_resp.drag_stopped() {
+                                should_save_res = true;
+                            }
+                            c_resp.on_hover_text(
+                                "Cap worker thread count and OS process priority (10–100%)",
+                            );
+
+                            ui.add_space(6.0_f32);
+                            let prev_ram = self.ram_limit_mb;
+                            let ram_lbl = if self.ram_limit_mb >= 2048 {
+                                "RAM: Max".to_string()
+                            } else {
+                                format!("RAM: {} MB", self.ram_limit_mb)
+                            };
+                            let r_resp = Self::ui_resource_slider(
+                                ui,
+                                &mut self.ram_limit_mb,
+                                128,
+                                2048,
+                                128,
+                                2048,
+                                ram_lbl,
+                                228.0_f32,
+                                28.0_f32,
+                            );
+                            if self.ram_limit_mb != prev_ram {
+                                set_ram_limit_mb(self.ram_limit_mb);
+                                self.cached_zoom_id = u32::MAX;
+                                if !r_resp.dragged() {
+                                    should_save_res = true;
+                                    trim_working_set();
+                                }
+                            }
+                            if r_resp.drag_stopped() {
+                                should_save_res = true;
+                                trim_working_set();
+                            }
+                            r_resp.on_hover_text(
+                                "Cap tile/tree caches & trim Windows working set (128–2048 MB)",
+                            );
+
+                            ui.add_space(6.0_f32);
+                            ui.label(
+                                egui::RichText::new(
+                                    "Saved automatically for scans & hashing.",
+                                )
+                                .size(10.5_f32)
+                                .color(Color32::from_rgb(130, 130, 130)),
+                            );
+                        },
                     );
+                    if should_save_res {
+                        save_resource_settings(ResourceSettings {
+                            disk_limit_mbps: self.disk_limit_mbps,
+                            cpu_limit_pct: self.cpu_limit_pct,
+                            ram_limit_mb: self.ram_limit_mb,
+                        });
+                    }
 
                     ui.add_space(4.0);
                     let exp_resp = Self::ui_button(

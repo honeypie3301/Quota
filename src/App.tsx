@@ -31,6 +31,8 @@ type DeleteMode = 'recycle' | 'permanent';
 const SPLIT_STORAGE_KEY = 'quota_split_ratio';
 const LOG_STORAGE_KEY = 'quota_show_log';
 const DISK_LIMIT_STORAGE_KEY = 'quota_disk_limit';
+const CPU_LIMIT_STORAGE_KEY = 'quota_cpu_limit';
+const RAM_LIMIT_STORAGE_KEY = 'quota_ram_limit';
 
 function readSavedDiskLimit(): number {
   try {
@@ -45,6 +47,36 @@ function readSavedDiskLimit(): number {
     // ignore storage errors
   }
   return 1020;
+}
+
+function readSavedCpuLimit(): number {
+  try {
+    const raw = localStorage.getItem(CPU_LIMIT_STORAGE_KEY);
+    if (raw) {
+      const parsed = Number.parseInt(raw, 10);
+      if (Number.isFinite(parsed)) {
+        return Math.min(100, Math.max(10, parsed));
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 100;
+}
+
+function readSavedRamLimit(): number {
+  try {
+    const raw = localStorage.getItem(RAM_LIMIT_STORAGE_KEY);
+    if (raw) {
+      const parsed = Number.parseInt(raw, 10);
+      if (Number.isFinite(parsed)) {
+        return Math.min(2048, Math.max(128, parsed));
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 2048;
 }
 
 function readSavedShowLog(): boolean {
@@ -201,6 +233,9 @@ export default function App() {
   });
   const [isPanning, setIsPanning] = useState(false);
   const [diskLimitMbps, setDiskLimitMbps] = useState<number>(readSavedDiskLimit);
+  const [cpuLimitPct, setCpuLimitPct] = useState<number>(readSavedCpuLimit);
+  const [ramLimitMb, setRamLimitMb] = useState<number>(readSavedRamLimit);
+  const [resourcesMenuOpen, setResourcesMenuOpen] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [showLog, setShowLog] = useState<boolean>(readSavedShowLog);
   const [logs, setLogs] = useState<string[]>(['Initializing preview volume...']);
@@ -212,6 +247,7 @@ export default function App() {
   const treeRowRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const scanAbortRef = useRef<AbortController | null>(null);
   const diskLimitBpsRef = useRef<number>(0);
+  const cpuLimitPctRef = useRef<number>(100);
   const panStateRef = useRef<{
     active: boolean;
     pointerId: number;
@@ -339,10 +375,28 @@ export default function App() {
   }, [diskLimitMbps]);
 
   useEffect(() => {
-    if (!contextMenu && !exportMenuOpen) return;
+    cpuLimitPctRef.current = cpuLimitPct;
+    try {
+      localStorage.setItem(CPU_LIMIT_STORAGE_KEY, String(cpuLimitPct));
+    } catch {
+      // ignore storage errors
+    }
+  }, [cpuLimitPct]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(RAM_LIMIT_STORAGE_KEY, String(ramLimitMb));
+    } catch {
+      // ignore storage errors
+    }
+  }, [ramLimitMb]);
+
+  useEffect(() => {
+    if (!contextMenu && !exportMenuOpen && !resourcesMenuOpen) return;
     const close = () => {
       setContextMenu(null);
       setExportMenuOpen(false);
+      setResourcesMenuOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') close();
@@ -353,7 +407,7 @@ export default function App() {
       window.removeEventListener('click', close);
       window.removeEventListener('keydown', onKey);
     };
-  }, [contextMenu, exportMenuOpen]);
+  }, [contextMenu, exportMenuOpen, resourcesMenuOpen]);
 
   useEffect(() => {
     if (scrollTargetId === null) return;
@@ -433,7 +487,10 @@ export default function App() {
   const tiles = useMemo(() => {
     if (!report || view !== 'app' || tab !== 'treemap') return [];
     const clamped = clampCamPan(cam.panX, cam.panY, canvasSize.width, canvasSize.height, cam.zoom);
-    const maxDepth = cam.zoom > 4 ? 8 : cam.zoom > 1.5 ? 7 : 5;
+    const maxDepth =
+      cam.zoom > 100 ? 12 : cam.zoom > 25 ? 10 : cam.zoom > 6 ? 8 : cam.zoom > 1.5 ? 7 : 5;
+    const maxTiles =
+      ramLimitMb >= 2048 ? 4500 : Math.max(600, Math.round((ramLimitMb / 2048) * 4500));
     return computeTreemap(
       report.nodes,
       zoomNodeId,
@@ -442,9 +499,10 @@ export default function App() {
       clamped.panX,
       clamped.panY,
       cam.zoom,
-      maxDepth
+      maxDepth,
+      maxTiles
     );
-  }, [report, view, tab, zoomNodeId, canvasSize, cam]);
+  }, [report, view, tab, zoomNodeId, canvasSize, cam, ramLimitMb]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -603,7 +661,7 @@ export default function App() {
       const factor = Math.min(1.35, Math.max(0.75, 1 - e.deltaY * 0.0018));
 
       setCam((prev) => {
-        const nextZoom = Math.min(40, Math.max(1, prev.zoom * factor));
+        const nextZoom = Math.min(250, Math.max(1, prev.zoom * factor));
         if (nextZoom <= 1.02) {
           return prev.zoom === 1 && prev.panX === 0 && prev.panY === 0
             ? prev
@@ -644,7 +702,8 @@ export default function App() {
           files,
           handle,
           controller.signal,
-          () => diskLimitBpsRef.current
+          () => diskLimitBpsRef.current,
+          () => cpuLimitPctRef.current
         );
         setIsBusy(false);
         scanAbortRef.current = null;
@@ -673,7 +732,8 @@ export default function App() {
           virtualFiles,
           undefined,
           controller.signal,
-          () => diskLimitBpsRef.current
+          () => diskLimitBpsRef.current,
+          () => cpuLimitPctRef.current
         );
         setIsBusy(false);
         scanAbortRef.current = null;
@@ -711,7 +771,8 @@ export default function App() {
           files,
           undefined,
           controller.signal,
-          () => diskLimitBpsRef.current
+          () => diskLimitBpsRef.current,
+          () => cpuLimitPctRef.current
         );
         setIsBusy(false);
         scanAbortRef.current = null;
@@ -1180,40 +1241,139 @@ export default function App() {
               Delete: {deleteMode === 'recycle' ? 'Recycle Bin' : 'Permanent'}
             </button>
 
-            <label
-              title="Limit disk read speed during local folder duplicate hashing (20-1000 MB/s or Max)"
-              className="relative inline-flex items-center justify-center min-h-[34px] w-[132px] border border-neutral-800 hover:border-white bg-black px-2 cursor-ew-resize select-none shrink-0 transition-colors duration-150"
-            >
-              <span
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-y-0 left-0 bg-neutral-800/80"
-                style={{ width: `${((diskLimitMbps - 20) / 1000) * 100}%` }}
-              />
-              <span className="relative z-10 pointer-events-none font-code text-[11px] text-neutral-200 tabular-nums whitespace-nowrap">
-                {diskLimitMbps >= 1010 ? 'Disk: Max' : `Disk: ${diskLimitMbps} MB/s`}
-              </span>
-              <input
-                type="range"
-                min={20}
-                max={1020}
-                step={10}
-                value={diskLimitMbps}
-                onChange={(e) => {
-                  const val = Number.parseInt(e.target.value, 10);
-                  setDiskLimitMbps(val >= 1010 ? 1020 : val);
+            <div className="relative shrink-0" onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                onClick={() => {
+                  setExportMenuOpen(false);
+                  setResourcesMenuOpen((prev) => !prev);
                 }}
-                aria-label="Disk read speed limit"
-                className="absolute inset-0 w-full h-full opacity-0 cursor-ew-resize"
-              />
-            </label>
+                aria-expanded={resourcesMenuOpen}
+                className={`min-h-[34px] px-2.5 sm:px-3 text-xs border transition-colors duration-150 cursor-pointer whitespace-nowrap leading-none inline-flex items-center justify-center ${
+                  diskLimitMbps < 1010 || cpuLimitPct < 100 || ramLimitMb < 2048
+                    ? 'border-white text-white bg-black'
+                    : 'border-neutral-800 text-neutral-300 hover:border-white hover:text-white'
+                }`}
+              >
+                Resources
+              </button>
+              {resourcesMenuOpen && (
+                <div
+                  role="dialog"
+                  aria-label="Resource Limits"
+                  className="absolute right-0 sm:left-0 sm:right-auto top-full mt-1 z-50 w-60 bg-black border border-neutral-700 p-3 space-y-2.5"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-medium text-white leading-none">
+                      Resource Limits
+                    </span>
+                    {(diskLimitMbps < 1010 || cpuLimitPct < 100 || ramLimitMb < 2048) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDiskLimitMbps(1020);
+                          setCpuLimitPct(100);
+                          setRamLimitMb(2048);
+                        }}
+                        className="text-[11px] text-neutral-400 hover:text-white cursor-pointer leading-none"
+                      >
+                        Reset Max
+                      </button>
+                    )}
+                  </div>
+
+                  <label
+                    title="Limit disk read throughput (20–1000 MB/s or Max)"
+                    className="relative flex items-center justify-center h-7 w-full border border-neutral-800 hover:border-white bg-black px-2 cursor-ew-resize select-none transition-colors duration-150"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-y-0 left-0 bg-neutral-800/80"
+                      style={{ width: `${((diskLimitMbps - 20) / 1000) * 100}%` }}
+                    />
+                    <span className="relative z-10 pointer-events-none font-code text-[11px] leading-none text-neutral-200 tabular-nums whitespace-nowrap">
+                      {diskLimitMbps >= 1010 ? 'Disk: Max' : `Disk: ${diskLimitMbps} MB/s`}
+                    </span>
+                    <input
+                      type="range"
+                      min={20}
+                      max={1020}
+                      step={10}
+                      value={diskLimitMbps}
+                      onChange={(e) => {
+                        const val = Number.parseInt(e.target.value, 10);
+                        setDiskLimitMbps(val >= 1010 ? 1020 : val);
+                      }}
+                      aria-label="Disk read speed limit"
+                      className="absolute inset-0 w-full h-full opacity-0 cursor-ew-resize"
+                    />
+                  </label>
+
+                  <label
+                    title="Cap worker threads / cooperative CPU pacing (10–100%)"
+                    className="relative flex items-center justify-center h-7 w-full border border-neutral-800 hover:border-white bg-black px-2 cursor-ew-resize select-none transition-colors duration-150"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-y-0 left-0 bg-neutral-800/80"
+                      style={{ width: `${((cpuLimitPct - 10) / 90) * 100}%` }}
+                    />
+                    <span className="relative z-10 pointer-events-none font-code text-[11px] leading-none text-neutral-200 tabular-nums whitespace-nowrap">
+                      {cpuLimitPct >= 100 ? 'CPU: Max' : `CPU: ${cpuLimitPct}%`}
+                    </span>
+                    <input
+                      type="range"
+                      min={10}
+                      max={100}
+                      step={5}
+                      value={cpuLimitPct}
+                      onChange={(e) => setCpuLimitPct(Number.parseInt(e.target.value, 10))}
+                      aria-label="CPU usage limit"
+                      className="absolute inset-0 w-full h-full opacity-0 cursor-ew-resize"
+                    />
+                  </label>
+
+                  <label
+                    title="Cap treemap & tree cache memory budget (128–2048 MB)"
+                    className="relative flex items-center justify-center h-7 w-full border border-neutral-800 hover:border-white bg-black px-2 cursor-ew-resize select-none transition-colors duration-150"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-y-0 left-0 bg-neutral-800/80"
+                      style={{ width: `${((ramLimitMb - 128) / (2048 - 128)) * 100}%` }}
+                    />
+                    <span className="relative z-10 pointer-events-none font-code text-[11px] leading-none text-neutral-200 tabular-nums whitespace-nowrap">
+                      {ramLimitMb >= 2048 ? 'RAM: Max' : `RAM: ${ramLimitMb} MB`}
+                    </span>
+                    <input
+                      type="range"
+                      min={128}
+                      max={2048}
+                      step={128}
+                      value={ramLimitMb}
+                      onChange={(e) => setRamLimitMb(Number.parseInt(e.target.value, 10))}
+                      aria-label="RAM cache limit"
+                      className="absolute inset-0 w-full h-full opacity-0 cursor-ew-resize"
+                    />
+                  </label>
+
+                  <p className="text-[10px] text-neutral-500 leading-snug">
+                    Saved automatically for scans & hashing.
+                  </p>
+                </div>
+              )}
+            </div>
 
             <div className="relative shrink-0" onClick={(e) => e.stopPropagation()}>
               <button
                 type="button"
                 disabled={!report || isBusy}
-                onClick={() => setExportMenuOpen((prev) => !prev)}
+                onClick={() => {
+                  setResourcesMenuOpen(false);
+                  setExportMenuOpen((prev) => !prev);
+                }}
                 aria-expanded={exportMenuOpen}
-                className="min-h-[34px] px-2.5 sm:px-3 text-xs border border-neutral-800 text-neutral-300 hover:border-white hover:text-white disabled:text-neutral-600 disabled:border-neutral-900 transition-colors duration-150 cursor-pointer disabled:cursor-default whitespace-nowrap"
+                className="min-h-[34px] px-2.5 sm:px-3 text-xs border border-neutral-800 text-neutral-300 hover:border-white hover:text-white disabled:text-neutral-600 disabled:border-neutral-900 transition-colors duration-150 cursor-pointer disabled:cursor-default whitespace-nowrap leading-none inline-flex items-center justify-center"
               >
                 Export
               </button>

@@ -11,3 +11,4 @@ target/
 *.exe
 /public/assets/aistudio
 /.aistudio/artifacts
+.env.example

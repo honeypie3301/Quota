@@ -318,7 +318,8 @@ export function computeTreemap(
   panX = 0,
   panY = 0,
   zoom = 1,
-  maxDepth = 5
+  maxDepth = 5,
+  maxTiles = 4500
 ): TreemapTile[] {
   const out: TreemapTile[] = [];
   const root = nodes[rootId];
@@ -327,7 +328,7 @@ export function computeTreemap(
   if (!root || root.size <= 0 || vw < 4 || vh < 4) return out;
 
   const visit = (nodeId: number, x: number, y: number, w: number, h: number, depth: number) => {
-    if (out.length >= 4500) return;
+    if (out.length >= maxTiles) return;
     if (x + w < 0 || x > width || y + h < 0 || y > height) return;
     const node = nodes[nodeId];
     if (!node || w < 3 || h < 3 || node.size <= 0) return;

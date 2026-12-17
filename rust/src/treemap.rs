@@ -259,6 +259,7 @@ pub fn compute_treemap_viewport(
     if root_node.size == 0 {
         return out;
     }
+    let max_tiles = crate::scanner::effective_treemap_tile_cap();
     layout_node(
         &report.nodes,
         root_id,
@@ -266,6 +267,7 @@ pub fn compute_treemap_viewport(
         viewport_clip,
         0,
         max_depth,
+        max_tiles,
         &mut out,
     );
     out.shrink_to_fit();
@@ -279,9 +281,10 @@ fn layout_node(
     viewport_clip: Rect,
     depth: usize,
     max_depth: usize,
+    max_tiles: usize,
     out: &mut Vec<TreemapTile>,
 ) {
-    if out.len() >= 4000
+    if out.len() >= max_tiles
         || !rect.intersects(viewport_clip)
         || rect.width() < 3.0
         || rect.height() < 3.0
@@ -339,7 +342,16 @@ fn layout_node(
         } else {
             child_rect
         };
-        layout_node(nodes, cid, inset, viewport_clip, depth + 1, max_depth, out);
+        layout_node(
+            nodes,
+            cid,
+            inset,
+            viewport_clip,
+            depth + 1,
+            max_depth,
+            max_tiles,
+            out,
+        );
     }
 }
 

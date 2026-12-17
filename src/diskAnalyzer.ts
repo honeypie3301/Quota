@@ -146,7 +146,8 @@ export async function buildScanReport(
   entries: VirtualFileEntry[],
   dirHandle?: FileSystemDirectoryHandle,
   signal?: AbortSignal,
-  getDiskLimitBps?: () => number
+  getDiskLimitBps?: () => number,
+  getCpuLimitPct?: () => number
 ): Promise<ScanReport> {
   const started = performance.now();
 
@@ -268,6 +269,18 @@ export async function buildScanReport(
     }
   };
 
+  let hashOps = 0;
+  const maybeYieldCpu = async () => {
+    const pct = getCpuLimitPct ? getCpuLimitPct() : 100;
+    if (pct >= 100) return;
+    hashOps += 1;
+    const stride = pct <= 35 ? 1 : pct <= 70 ? 2 : 4;
+    if (hashOps % stride === 0) {
+      const pauseMs = Math.max(2, Math.round(((100 - pct) / 100) * 24));
+      await new Promise((r) => setTimeout(r, pauseMs));
+    }
+  };
+
   const byHash = new Map<string, { size: number; hashHex: string; ids: number[] }>();
   for (const [sz, ids] of bySize.entries()) {
     if (signal?.aborted) {
@@ -284,6 +297,7 @@ export async function buildScanReport(
         const f = fileRefs.get(fid);
         if (f && f.size <= 32 * 1024 * 1024) {
           await throttleBytes(f.size);
+          await maybeYieldCpu();
           if (signal?.aborted) {
             throw new DOMException('Scan cancelled', 'AbortError');
           }
