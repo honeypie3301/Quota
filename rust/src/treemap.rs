@@ -10,6 +10,16 @@ pub struct TreemapTile {
     pub color: Color32,
 }
 
+pub const CATEGORY_LEGEND: [(&str, Color32); 7] = [
+    ("Video", Color32::from_rgb(184, 61, 61)),
+    ("Archive / ISO", Color32::from_rgb(184, 123, 36)),
+    ("Binary / App", Color32::from_rgb(47, 104, 189)),
+    ("Code / Build", Color32::from_rgb(27, 140, 98)),
+    ("Image", Color32::from_rgb(110, 73, 184)),
+    ("Audio", Color32::from_rgb(22, 135, 156)),
+    ("Data / Doc", Color32::from_rgb(75, 91, 112)),
+];
+
 pub fn category_color(ext: &str) -> Color32 {
     if ext.eq_ignore_ascii_case("mp4")
         || ext.eq_ignore_ascii_case("mkv")

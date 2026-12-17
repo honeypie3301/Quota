@@ -6,7 +6,9 @@ use crate::scanner::{
     is_protected_system_path, list_drives, relaunch_as_admin, scan_path, DeleteResult, DriveInfo,
     ScanCounters, ScanReport, NO_PARENT,
 };
-use crate::treemap::{category_color, category_name, compute_treemap_viewport, TreemapTile};
+use crate::treemap::{
+    category_color, category_name, compute_treemap_viewport, TreemapTile, CATEGORY_LEGEND,
+};
 use eframe::egui::{
     self, Align, Color32, CursorIcon, FontData, FontDefinitions, FontFamily, Pos2, Rect, Rounding,
     Sense, Stroke, Vec2,
@@ -1340,7 +1342,7 @@ impl QuotaApp {
         for (idx, (val, label)) in options.iter().enumerate() {
             let w = widths[idx];
             let rect = Rect::from_min_size(Pos2::new(x, full.top()), Vec2::new(w, height));
-            let resp = ui.interact(rect, ui.id().with(("seg", label, idx)), Sense::click());
+            let resp = ui.interact(rect, ui.id().with(("seg", idx)), Sense::click());
             let active = *current == *val;
             if resp.clicked() {
                 *current = *val;
@@ -1490,10 +1492,28 @@ impl QuotaApp {
         best
     }
 
-    fn draw_treemap_panel(&mut self, ui: &mut egui::Ui, avail: Rect) {
+    fn draw_treemap_panel(&mut self, ui: &mut egui::Ui, full_avail: Rect) {
         if self.report.is_none() {
             return;
         }
+
+        let (avail, footer_rect) = if full_avail.height() > 64.0_f32 {
+            let legend_h = 24.0_f32;
+            let map_rect = Rect::from_min_max(
+                full_avail.min,
+                Pos2::new(
+                    full_avail.right(),
+                    (full_avail.bottom() - legend_h).max(full_avail.top() + 20.0_f32),
+                ),
+            );
+            let leg_rect = Rect::from_min_max(
+                Pos2::new(full_avail.left(), map_rect.bottom()),
+                full_avail.max,
+            );
+            (map_rect, Some(leg_rect))
+        } else {
+            (full_avail, None)
+        };
 
         if self.last_cam_zoom_node != self.zoom_node_id {
             self.cam_zoom = 1.0_f32;
@@ -1719,6 +1739,7 @@ impl QuotaApp {
         }
 
         let mut clicked_node: Option<(u32, bool)> = None;
+        let mut hover_summary: Option<String> = None;
         if let Some(nid) = hovered_node_id {
             let report_ref = self.report.as_ref().unwrap();
             let node = &report_ref.nodes[nid as usize];
@@ -1728,9 +1749,10 @@ impl QuotaApp {
             } else {
                 category_name(node.ext())
             };
+            let sz_str = format_bytes(node.size);
+            hover_summary = Some(format!("{rel} · {sz_str} · {cat}"));
             resp.clone().on_hover_text(format!(
-                "{rel}\n{} · {cat}\nClick: Select · Scroll: Zoom · Drag: Pan · Double-click: Folder",
-                format_bytes(node.size)
+                "{rel}\n{sz_str} · {cat}\nClick: Select · Scroll: Zoom · Drag: Pan · Double-click: Folder",
             ));
 
             if resp.double_clicked() {
@@ -1826,6 +1848,72 @@ impl QuotaApp {
                     self.selected_nodes.insert(nid);
                 }
                 self.reveal_in_tree(nid);
+            }
+        }
+
+        if let Some(f_rect) = footer_rect {
+            let fp = ui.painter().with_clip_rect(f_rect);
+            fp.rect_filled(f_rect, Rounding::ZERO, Color32::BLACK);
+            fp.line_segment(
+                [f_rect.left_top(), f_rect.right_top()],
+                Stroke::new(1.0_f32, Color32::from_rgb(24, 24, 24)),
+            );
+
+            let leg_font = egui::FontId::monospace(10.5_f32);
+            let leg_fg = Color32::from_rgb(163, 163, 163);
+            let mut item_layouts: Vec<(egui::Arc<egui::Galley>, Color32, f32)> =
+                Vec::with_capacity(CATEGORY_LEGEND.len());
+            let mut total_leg_w = 0.0_f32;
+            for (idx, &(lbl, col)) in CATEGORY_LEGEND.iter().enumerate() {
+                let g = ui.fonts(|f| f.layout_no_wrap(lbl.to_owned(), leg_font.clone(), leg_fg));
+                let item_w = 8.0_f32 + 5.0_f32 + g.size().x;
+                total_leg_w += item_w;
+                if idx + 1 < CATEGORY_LEGEND.len() {
+                    total_leg_w += 10.0_f32;
+                }
+                item_layouts.push((g, col, item_w));
+            }
+
+            let show_legend = f_rect.width() >= total_leg_w + 140.0_f32;
+            let hint_max_w = if show_legend {
+                (f_rect.width() - total_leg_w - 28.0_f32).max(0.0_f32)
+            } else {
+                (f_rect.width() - 16.0_f32).max(0.0_f32)
+            };
+
+            let hint_text = hover_summary
+                .as_deref()
+                .unwrap_or("Click tile to select · Scroll to zoom · Drag to pan · Double-click folder");
+            let hint_fg = if hover_summary.is_some() {
+                Color32::from_rgb(228, 228, 228)
+            } else {
+                Color32::from_rgb(150, 150, 150)
+            };
+            if let Some(fitted) = Self::fit_text_with_ellipsis(ui, hint_text, &leg_font, hint_max_w)
+            {
+                let g_hint = ui.fonts(|f| f.layout_no_wrap(fitted, leg_font.clone(), hint_fg));
+                let pos = Pos2::new(
+                    f_rect.left() + 8.0_f32,
+                    f_rect.center().y - g_hint.size().y * 0.5_f32,
+                );
+                fp.galley(pos, g_hint, hint_fg);
+            }
+
+            if show_legend {
+                let mut lx = f_rect.right() - 8.0_f32 - total_leg_w;
+                for (g, col, item_w) in item_layouts {
+                    let sq = Rect::from_min_size(
+                        Pos2::new(lx, f_rect.center().y - 4.0_f32),
+                        Vec2::splat(8.0_f32),
+                    );
+                    fp.rect_filled(sq, Rounding::ZERO, col);
+                    let tpos = Pos2::new(
+                        lx + 13.0_f32,
+                        f_rect.center().y - g.size().y * 0.5_f32,
+                    );
+                    fp.galley(tpos, g, leg_fg);
+                    lx += item_w + 10.0_f32;
+                }
             }
         }
     }
@@ -1987,14 +2075,33 @@ impl eframe::App for QuotaApp {
                     ui.add_space(16.0);
                     ui.set_height(44.0);
                     let prev_tab = self.tab;
+                    let (ext_tab_lbl, large_tab_lbl, dup_tab_lbl) =
+                        if let Some(report) = &self.report {
+                            let d_count = self
+                                .dup_report
+                                .as_ref()
+                                .map(|d| d.groups.len())
+                                .unwrap_or(0);
+                            (
+                                format!("Extensions ({})", report.extensions.len()),
+                                format!("Large Files ({})", report.largest_files.len()),
+                                format!("Duplicates ({d_count})"),
+                            )
+                        } else {
+                            (
+                                "Extensions".to_string(),
+                                "Large Files".to_string(),
+                                "Duplicates".to_string(),
+                            )
+                        };
                     Self::ui_segmented(
                         ui,
                         &mut self.tab,
                         &[
                             (ViewTab::Treemap, "Treemap".to_string()),
-                            (ViewTab::Extensions, "Extensions".to_string()),
-                            (ViewTab::LargeFiles, "Large Files".to_string()),
-                            (ViewTab::Duplicates, "Duplicates".to_string()),
+                            (ViewTab::Extensions, ext_tab_lbl),
+                            (ViewTab::LargeFiles, large_tab_lbl),
+                            (ViewTab::Duplicates, dup_tab_lbl),
                         ],
                         30.0,
                     );
@@ -2152,7 +2259,7 @@ impl eframe::App for QuotaApp {
                         }
 
                         if sel_count > 0
-                            && Self::ui_button(ui, "Clear Selection", BtnStyle::Ghost, !self.busy, 30.0)
+                            && Self::ui_button(ui, "Clear", BtnStyle::Ghost, !self.busy, 30.0)
                                 .clicked()
                         {
                             self.selected_nodes.clear();
@@ -2212,12 +2319,19 @@ impl eframe::App for QuotaApp {
                         } else {
                             format!("View: {}", report.node_rel_path(self.zoom_node_id))
                         };
+                        let wasted_seg = if let Some(dup) = &self.dup_report {
+                            format!("  ·  Wasted: {}", format_bytes(dup.total_wasted_bytes))
+                        } else {
+                            String::new()
+                        };
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(format!(
-                                    "Files: {}  ·  Total: {}  ·  Scan: {} ms  ·  {}",
+                                    "Files: {}  ·  Folders: {}  ·  Total: {}{}  ·  Scan: {} ms  ·  {}",
                                     report.total_files,
+                                    report.total_dirs,
                                     format_bytes(report.total_bytes),
+                                    wasted_seg,
                                     report.duration_ms,
                                     active_text
                                 ))
@@ -2714,6 +2828,14 @@ impl eframe::App for QuotaApp {
                                                     ui.close_menu();
                                                 }
                                             });
+                                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                                ui.add_space(16.0);
+                                                ui.label(
+                                                    egui::RichText::new(category_name(node.ext()))
+                                                        .size(11.5)
+                                                        .color(Color32::from_rgb(140, 140, 140)),
+                                                );
+                                            });
                                         });
                                     }
                                 });
@@ -2753,7 +2875,7 @@ impl eframe::App for QuotaApp {
                                                     .color(Color32::WHITE),
                                                 );
                                             });
-                                            for &nid in &g.node_ids {
+                                            for (idx, &nid) in g.node_ids.iter().enumerate() {
                                                 let rel = report_ref.node_rel_path(nid);
                                                 ui.horizontal(|ui| {
                                                     ui.add_space(32.0);
@@ -2772,6 +2894,7 @@ impl eframe::App for QuotaApp {
                                                                 .size(11.5)
                                                                 .color(Color32::from_rgb(180, 180, 180)),
                                                         )
+                                                        .truncate()
                                                         .sense(Sense::click()),
                                                     );
                                                     lbl_resp.context_menu(|ui| {
@@ -2784,6 +2907,18 @@ impl eframe::App for QuotaApp {
                                                             ui.ctx().copy_text(full.display().to_string());
                                                             ui.close_menu();
                                                         }
+                                                    });
+                                                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                                        ui.add_space(16.0);
+                                                        ui.label(
+                                                            egui::RichText::new(if idx == 0 {
+                                                                "Original"
+                                                            } else {
+                                                                "Duplicate"
+                                                            })
+                                                            .size(11.0)
+                                                            .color(Color32::from_rgb(115, 115, 115)),
+                                                        );
                                                     });
                                                 });
                                             }
