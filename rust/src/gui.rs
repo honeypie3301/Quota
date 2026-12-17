@@ -1313,7 +1313,7 @@ impl QuotaApp {
             let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font_id, text_color));
             let text_pos = Pos2::new(
                 rect.center().x - galley.size().x * 0.5_f32,
-                rect.center().y - galley.size().y * 0.5_f32,
+                rect.center().y - galley.size().y * 0.5_f32 + 1.0_f32,
             );
             ui.painter().galley(text_pos, galley, text_color);
         }
@@ -1360,7 +1360,7 @@ impl QuotaApp {
                 let g = ui.fonts(|f| f.layout_no_wrap(label.clone(), font_id.clone(), fg));
                 let pos = Pos2::new(
                     rect.center().x - g.size().x * 0.5_f32,
-                    rect.center().y - g.size().y * 0.5_f32,
+                    rect.center().y - g.size().y * 0.5_f32 + 1.0_f32,
                 );
                 ui.painter().galley(pos, g, fg);
             }
@@ -1383,6 +1383,9 @@ impl QuotaApp {
     ) -> egui::Response {
         let (rect, resp) =
             ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+        }
         if resp.clicked() || resp.dragged() {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let t = ((pos.x - rect.left()) / rect.width().max(1.0_f32))
@@ -1416,34 +1419,24 @@ impl QuotaApp {
                 ui.painter().rect_filled(
                     fill_rect,
                     Rounding::ZERO,
-                    Color32::from_rgb(42, 42, 42),
+                    Color32::from_rgb(31, 31, 31),
                 );
-                if *value < max_v {
-                    let mark_x = fill_rect.right();
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(mark_x, fill_rect.top()),
-                            Pos2::new(mark_x, fill_rect.bottom()),
-                        ],
-                        Stroke::new(1.5_f32, Color32::WHITE),
-                    );
-                }
             }
-            let label = if *value >= max_v {
+            let label = if *value >= 1010 {
                 "Disk: Max".to_string()
             } else {
                 format!("Disk: {} MB/s", *value)
             };
-            let font_id = egui::FontId::monospace(11.5_f32);
+            let font_id = egui::FontId::monospace(11.0_f32);
             let fg = if active {
                 Color32::WHITE
             } else {
-                Color32::from_rgb(220, 220, 220)
+                Color32::from_rgb(229, 229, 229)
             };
             let g = ui.fonts(|f| f.layout_no_wrap(label, font_id, fg));
             let pos = Pos2::new(
                 rect.center().x - g.size().x * 0.5_f32,
-                rect.center().y - g.size().y * 0.5_f32,
+                rect.center().y - g.size().y * 0.5_f32 + 0.5_f32,
             );
             ui.painter().galley(pos, g, fg);
         }
@@ -1528,19 +1521,34 @@ impl QuotaApp {
             ui.id().with("treemap_canvas"),
             Sense::click_and_drag(),
         );
-        if resp.hovered() {
-            let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll_y.abs() > 0.1_f32 {
+        let pointer_hover = ui.input(|i| i.pointer.hover_pos());
+        let pointer_in_map = pointer_hover.is_some_and(|p| avail.contains(p));
+        if resp.hovered() || pointer_in_map {
+            let (raw_y, smooth_y, pinch) = ui.input(|i| {
+                (i.raw_scroll_delta.y, i.smooth_scroll_delta.y, i.zoom_delta())
+            });
+            let scroll_y = if raw_y.abs() > 0.01_f32 {
+                raw_y
+            } else if smooth_y.abs() > 0.01_f32 {
+                smooth_y
+            } else {
+                0.0_f32
+            };
+            let factor = if (pinch - 1.0_f32).abs() > 0.001_f32 {
+                pinch.clamp(0.75_f32, 1.35_f32)
+            } else if scroll_y.abs() > 0.01_f32 {
+                (1.0_f32 + scroll_y * 0.0045_f32).clamp(0.72_f32, 1.38_f32)
+            } else {
+                1.0_f32
+            };
+            if (factor - 1.0_f32).abs() > 0.0001_f32 {
                 let old_zoom = self.cam_zoom;
-                let factor = (1.0_f32 + scroll_y * 0.0025_f32).clamp(0.75_f32, 1.35_f32);
                 let mut new_zoom = (old_zoom * factor).clamp(1.0_f32, 40.0_f32);
-                if new_zoom <= 1.02_f32 {
+                if factor < 1.0_f32 && new_zoom <= 1.02_f32 {
                     new_zoom = 1.0_f32;
                     self.cam_pan = Vec2::ZERO;
                 } else {
-                    let cursor = ui
-                        .input(|i| i.pointer.hover_pos())
-                        .unwrap_or_else(|| avail.center());
+                    let cursor = pointer_hover.unwrap_or_else(|| avail.center());
                     let local = cursor - avail.min;
                     let ratio = new_zoom / old_zoom;
                     let new_pan = local - (local - self.cam_pan) * ratio;
@@ -1861,7 +1869,7 @@ impl QuotaApp {
 
             let leg_font = egui::FontId::monospace(10.5_f32);
             let leg_fg = Color32::from_rgb(163, 163, 163);
-            let mut item_layouts: Vec<(egui::Arc<egui::Galley>, Color32, f32)> =
+            let mut item_layouts: Vec<(Arc<egui::Galley>, Color32, f32)> =
                 Vec::with_capacity(CATEGORY_LEGEND.len());
             let mut total_leg_w = 0.0_f32;
             for (idx, &(lbl, col)) in CATEGORY_LEGEND.iter().enumerate() {
@@ -1894,7 +1902,7 @@ impl QuotaApp {
                 let g_hint = ui.fonts(|f| f.layout_no_wrap(fitted, leg_font.clone(), hint_fg));
                 let pos = Pos2::new(
                     f_rect.left() + 8.0_f32,
-                    f_rect.center().y - g_hint.size().y * 0.5_f32,
+                    f_rect.center().y - g_hint.size().y * 0.5_f32 + 0.5_f32,
                 );
                 fp.galley(pos, g_hint, hint_fg);
             }
@@ -1909,7 +1917,7 @@ impl QuotaApp {
                     fp.rect_filled(sq, Rounding::ZERO, col);
                     let tpos = Pos2::new(
                         lx + 13.0_f32,
-                        f_rect.center().y - g.size().y * 0.5_f32,
+                        f_rect.center().y - g.size().y * 0.5_f32 + 0.5_f32,
                     );
                     fp.galley(tpos, g, leg_fg);
                     lx += item_w + 10.0_f32;
@@ -1984,9 +1992,12 @@ impl eframe::App for QuotaApp {
                 ui.set_clip_rect(inner);
 
                 // Header
-                ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 48.0),
+                    egui::Layout::left_to_right(Align::Center),
+                    |ui| {
+                    ui.set_min_height(48.0);
                     ui.add_space(16.0);
-                    ui.set_height(48.0);
                     let title_font = if self.has_serif {
                         egui::FontId::new(24.0, FontFamily::Name("EditorialSerif".into()))
                     } else {
@@ -2071,9 +2082,12 @@ impl eframe::App for QuotaApp {
 
                 // Toolbar
                 let mut export_action: Option<ExportAction> = None;
-                ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 44.0),
+                    egui::Layout::left_to_right(Align::Center),
+                    |ui| {
+                    ui.set_min_height(44.0);
                     ui.add_space(16.0);
-                    ui.set_height(44.0);
                     let prev_tab = self.tab;
                     let (ext_tab_lbl, large_tab_lbl, dup_tab_lbl) =
                         if let Some(report) = &self.report {
@@ -2140,7 +2154,7 @@ impl eframe::App for QuotaApp {
                         &mut self.disk_limit_mbps,
                         20,
                         1020,
-                        136.0_f32,
+                        132.0_f32,
                         30.0_f32,
                     );
                     if self.disk_limit_mbps != prev_limit {
@@ -2273,9 +2287,12 @@ impl eframe::App for QuotaApp {
                 Self::draw_hline(&mut ui, Color32::from_rgb(24, 24, 24));
 
                 // Status strip
-                ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 28.0),
+                    egui::Layout::left_to_right(Align::Center),
+                    |ui| {
+                    ui.set_min_height(28.0);
                     ui.add_space(16.0);
-                    ui.set_height(28.0);
                     let mono = egui::FontId::monospace(11.5);
                     if self.busy {
                         if let Some(c) = &self.counters {
@@ -2941,8 +2958,11 @@ impl eframe::App for QuotaApp {
                 Self::draw_hline(&mut ui, Color32::from_rgb(38, 38, 38));
 
                 // Toggleable Summary Log footer
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 26.0),
+                    egui::Layout::left_to_right(Align::Center),
+                    |ui| {
+                    ui.set_min_height(26.0);
                     ui.add_space(16.0);
                     ui.label(
                         egui::RichText::new("Summary Log")
