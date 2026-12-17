@@ -850,7 +850,7 @@ impl QuotaApp {
                     painter.rect_stroke(
                         block,
                         Rounding::ZERO,
-                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
                     );
                 }
 
@@ -858,19 +858,19 @@ impl QuotaApp {
                     painter.rect_stroke(
                         block,
                         Rounding::ZERO,
-                        Stroke::new(2.0, Color32::WHITE),
+                        Stroke::new(2.0_f32, Color32::WHITE),
                     );
                 } else if active_ext.is_some() && ext_match {
                     painter.rect_stroke(
                         block,
                         Rounding::ZERO,
-                        Stroke::new(1.5, Color32::WHITE),
+                        Stroke::new(1.5_f32, Color32::WHITE),
                     );
                 } else if is_hov {
                     painter.rect_stroke(
                         block,
                         Rounding::ZERO,
-                        Stroke::new(1.5, Color32::WHITE),
+                        Stroke::new(1.5_f32, Color32::WHITE),
                     );
                 }
 
@@ -1164,7 +1164,7 @@ impl eframe::App for QuotaApp {
                     ui.set_height(44.0);
                     let prev_tab = self.tab;
                     Self::ui_segmented(
-                        &mut ui,
+                        ui,
                         &mut self.tab,
                         &[
                             (ViewTab::Treemap, "Treemap".to_string()),
@@ -1434,7 +1434,7 @@ impl eframe::App for QuotaApp {
                                     Pos2::new(divider_x, work_rect.top()),
                                     Pos2::new(divider_x, work_rect.bottom()),
                                 ],
-                                Stroke::new(1.0, div_color),
+                                Stroke::new(1.0_f32, div_color),
                             );
 
                             let mut tree_ui =
@@ -1478,7 +1478,7 @@ impl eframe::App for QuotaApp {
                                                 );
                                                 ui.painter().line_segment(
                                                     [bg.left_top(), bg.left_bottom()],
-                                                    Stroke::new(2.0, Color32::WHITE),
+                                                    Stroke::new(2.0_f32, Color32::WHITE),
                                                 );
                                             }
                                             ui.add_space(10.0 + (depth as f32) * 14.0);
@@ -1873,7 +1873,7 @@ impl eframe::App for QuotaApp {
                 .frame(
                     egui::Frame::none()
                         .fill(Color32::BLACK)
-                        .stroke(Stroke::new(1.0, Color32::WHITE))
+                        .stroke(Stroke::new(1.0_f32, Color32::WHITE))
                         .inner_margin(20.0),
                 )
                 .show(ctx, |ui| {
