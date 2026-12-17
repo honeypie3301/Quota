@@ -1,0 +1,590 @@
+export interface FsNode {
+  id: number;
+  parent: number | null;
+  name: string;
+  isDir: boolean;
+  size: number;
+  fileCount: number;
+  dirCount: number;
+  ext: string;
+  children: number[];
+  hashHint?: string;
+}
+
+export interface DuplicateGroup {
+  id: string;
+  size: number;
+  wastedBytes: number;
+  hashHex: string;
+  nodeIds: number[];
+}
+
+export interface ScanReport {
+  rootName: string;
+  nodes: FsNode[];
+  largestFiles: number[];
+  duplicates: DuplicateGroup[];
+  totalBytes: number;
+  totalWastedBytes: number;
+  totalFiles: number;
+  totalDirs: number;
+  durationMs: number;
+  dirHandle?: FileSystemDirectoryHandle;
+}
+
+export interface VirtualFileEntry {
+  relPath: string;
+  size: number;
+  file?: File;
+  hashHint?: string;
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(1)} KB`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${mb.toFixed(1)} MB`;
+  const gb = mb / 1024;
+  if (gb < 1024) return `${gb.toFixed(2)} GB`;
+  return `${(gb / 1024).toFixed(2)} TB`;
+}
+
+export function getNodeRelPath(nodes: FsNode[], id: number): string {
+  const parts: string[] = [];
+  let cur: number | null = id;
+  while (cur !== null) {
+    const node: FsNode | undefined = nodes[cur];
+    if (!node || node.parent === null) break;
+    parts.push(node.name);
+    cur = node.parent;
+  }
+  return parts.reverse().join('\\');
+}
+
+function getExtension(name: string): string {
+  const idx = name.lastIndexOf('.');
+  if (idx <= 0 || idx === name.length - 1) return '';
+  return name.slice(idx + 1).toLowerCase();
+}
+
+async function computeFileHash(file: File): Promise<string> {
+  const buf = await file.arrayBuffer();
+  const digest = await crypto.subtle.digest('SHA-256', buf);
+  const bytes = new Uint8Array(digest);
+  let hex = '';
+  for (let i = 0; i < 8; i++) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+export async function buildScanReport(
+  rootName: string,
+  entries: VirtualFileEntry[],
+  dirHandle?: FileSystemDirectoryHandle
+): Promise<ScanReport> {
+  const started = performance.now();
+
+  interface DirBuild {
+    name: string;
+    files: VirtualFileEntry[];
+    subdirs: Map<string, DirBuild>;
+  }
+
+  const rootDir: DirBuild = { name: rootName, files: [], subdirs: new Map() };
+
+  for (const entry of entries) {
+    const parts = entry.relPath.split(/[\\/]+/).filter(Boolean);
+    if (parts.length === 0) continue;
+    let cur = rootDir;
+    for (let i = 0; i < parts.length - 1; i++) {
+      const seg = parts[i];
+      let sub = cur.subdirs.get(seg);
+      if (!sub) {
+        sub = { name: seg, files: [], subdirs: new Map() };
+        cur.subdirs.set(seg, sub);
+      }
+      cur = sub;
+    }
+    cur.files.push({
+      ...entry,
+      relPath: parts[parts.length - 1],
+    });
+  }
+
+  const nodes: FsNode[] = [];
+  const fileIds: number[] = [];
+  const fileRefs = new Map<number, File>();
+
+  const flatten = (dir: DirBuild, parent: number | null): number => {
+    const id = nodes.length;
+    nodes.push({
+      id,
+      parent,
+      name: dir.name,
+      isDir: true,
+      size: 0,
+      fileCount: 0,
+      dirCount: 0,
+      ext: '',
+      children: [],
+    });
+
+    let totalSize = 0;
+    let totalFiles = 0;
+    let totalDirs = 0;
+    const childIds: number[] = [];
+
+    for (const sub of dir.subdirs.values()) {
+      const cid = flatten(sub, id);
+      const child = nodes[cid];
+      totalSize += child.size;
+      totalFiles += child.fileCount;
+      totalDirs += 1 + child.dirCount;
+      childIds.push(cid);
+    }
+
+    for (const f of dir.files) {
+      const fid = nodes.length;
+      nodes.push({
+        id: fid,
+        parent: id,
+        name: f.relPath,
+        isDir: false,
+        size: f.size,
+        fileCount: 1,
+        dirCount: 0,
+        ext: getExtension(f.relPath),
+        children: [],
+        hashHint: f.hashHint,
+      });
+      if (f.file) {
+        fileRefs.set(fid, f.file);
+      }
+      totalSize += f.size;
+      totalFiles += 1;
+      fileIds.push(fid);
+      childIds.push(fid);
+    }
+
+    childIds.sort((a, b) => nodes[b].size - nodes[a].size);
+    nodes[id].size = totalSize;
+    nodes[id].fileCount = totalFiles;
+    nodes[id].dirCount = totalDirs;
+    nodes[id].children = childIds;
+    return id;
+  };
+
+  flatten(rootDir, null);
+  fileIds.sort((a, b) => nodes[b].size - nodes[a].size);
+
+  // Duplicate detection: group by size first, then verify hash
+  const bySize = new Map<number, number[]>();
+  for (const fid of fileIds) {
+    const sz = nodes[fid].size;
+    if (sz <= 0) continue;
+    const arr = bySize.get(sz) || [];
+    arr.push(fid);
+    bySize.set(sz, arr);
+  }
+
+  const byHash = new Map<string, { size: number; hashHex: string; ids: number[] }>();
+  for (const [sz, ids] of bySize.entries()) {
+    if (ids.length < 2) continue;
+    for (const fid of ids) {
+      const node = nodes[fid];
+      let hex = node.hashHint;
+      if (!hex) {
+        const f = fileRefs.get(fid);
+        if (f && f.size <= 32 * 1024 * 1024) {
+          hex = await computeFileHash(f);
+        } else {
+          hex = `sz-${sz.toString(16)}`;
+        }
+      }
+      const key = `${sz}:${hex}`;
+      const bucket = byHash.get(key) || { size: sz, hashHex: hex, ids: [] };
+      bucket.ids.push(fid);
+      byHash.set(key, bucket);
+    }
+  }
+
+  const duplicates: DuplicateGroup[] = [];
+  let totalWastedBytes = 0;
+  for (const [key, bucket] of byHash.entries()) {
+    if (bucket.ids.length < 2) continue;
+    const wasted = bucket.size * (bucket.ids.length - 1);
+    totalWastedBytes += wasted;
+    duplicates.push({
+      id: key,
+      size: bucket.size,
+      wastedBytes: wasted,
+      hashHex: bucket.hashHex,
+      nodeIds: bucket.ids,
+    });
+  }
+  duplicates.sort((a, b) => b.wastedBytes - a.wastedBytes);
+
+  const root = nodes[0];
+  return {
+    rootName,
+    nodes,
+    largestFiles: fileIds,
+    duplicates,
+    totalBytes: root?.size ?? 0,
+    totalWastedBytes,
+    totalFiles: root?.fileCount ?? 0,
+    totalDirs: root?.dirCount ?? 0,
+    durationMs: Math.max(1, Math.round(performance.now() - started)),
+    dirHandle,
+  };
+}
+
+export function pruneNodesFromReport(report: ScanReport, deletedIds: Set<number>): ScanReport {
+  const skipped = new Set<number>();
+
+  const isDeletedOrUnderDeleted = (id: number): boolean => {
+    let cur: number | null = id;
+    while (cur !== null) {
+      if (deletedIds.has(cur)) return true;
+      cur = report.nodes[cur]?.parent ?? null;
+    }
+    return false;
+  };
+
+  for (let i = 1; i < report.nodes.length; i++) {
+    if (isDeletedOrUnderDeleted(i)) skipped.add(i);
+  }
+
+  const newEntries: VirtualFileEntry[] = [];
+  for (const fid of report.largestFiles) {
+    if (skipped.has(fid)) continue;
+    newEntries.push({
+      relPath: getNodeRelPath(report.nodes, fid),
+      size: report.nodes[fid].size,
+      hashHint: report.nodes[fid].hashHint,
+    });
+  }
+
+  // Reconstruct synchronously without re-hashing
+  const nodes: FsNode[] = [];
+  const fileIds: number[] = [];
+
+  interface DirBuild {
+    name: string;
+    files: Array<{ name: string; size: number; ext: string; hashHint?: string }>;
+    subdirs: Map<string, DirBuild>;
+  }
+
+  const rootDir: DirBuild = { name: report.rootName, files: [], subdirs: new Map() };
+  for (const entry of newEntries) {
+    const parts = entry.relPath.split(/[\\/]+/).filter(Boolean);
+    if (parts.length === 0) continue;
+    let cur = rootDir;
+    for (let i = 0; i < parts.length - 1; i++) {
+      let sub = cur.subdirs.get(parts[i]);
+      if (!sub) {
+        sub = { name: parts[i], files: [], subdirs: new Map() };
+        cur.subdirs.set(parts[i], sub);
+      }
+      cur = sub;
+    }
+    const name = parts[parts.length - 1];
+    cur.files.push({ name, size: entry.size, ext: getExtension(name), hashHint: entry.hashHint });
+  }
+
+  const flatten = (dir: DirBuild, parent: number | null): number => {
+    const id = nodes.length;
+    nodes.push({
+      id,
+      parent,
+      name: dir.name,
+      isDir: true,
+      size: 0,
+      fileCount: 0,
+      dirCount: 0,
+      ext: '',
+      children: [],
+    });
+    let totalSize = 0;
+    let totalFiles = 0;
+    let totalDirs = 0;
+    const childIds: number[] = [];
+
+    for (const sub of dir.subdirs.values()) {
+      const cid = flatten(sub, id);
+      const child = nodes[cid];
+      totalSize += child.size;
+      totalFiles += child.fileCount;
+      totalDirs += 1 + child.dirCount;
+      childIds.push(cid);
+    }
+    for (const f of dir.files) {
+      const fid = nodes.length;
+      nodes.push({
+        id: fid,
+        parent: id,
+        name: f.name,
+        isDir: false,
+        size: f.size,
+        fileCount: 1,
+        dirCount: 0,
+        ext: f.ext,
+        children: [],
+        hashHint: f.hashHint,
+      });
+      totalSize += f.size;
+      totalFiles += 1;
+      fileIds.push(fid);
+      childIds.push(fid);
+    }
+    childIds.sort((a, b) => nodes[b].size - nodes[a].size);
+    nodes[id].size = totalSize;
+    nodes[id].fileCount = totalFiles;
+    nodes[id].dirCount = totalDirs;
+    nodes[id].children = childIds;
+    return id;
+  };
+
+  flatten(rootDir, null);
+  fileIds.sort((a, b) => nodes[b].size - nodes[a].size);
+
+  const byKey = new Map<string, { size: number; hashHex: string; ids: number[] }>();
+  for (const fid of fileIds) {
+    const n = nodes[fid];
+    if (n.size <= 0 || !n.hashHint) continue;
+    const key = `${n.size}:${n.hashHint}`;
+    const bucket = byKey.get(key) || { size: n.size, hashHex: n.hashHint, ids: [] };
+    bucket.ids.push(fid);
+    byKey.set(key, bucket);
+  }
+  const duplicates: DuplicateGroup[] = [];
+  let totalWastedBytes = 0;
+  for (const [key, b] of byKey.entries()) {
+    if (b.ids.length < 2) continue;
+    const wasted = b.size * (b.ids.length - 1);
+    totalWastedBytes += wasted;
+    duplicates.push({
+      id: key,
+      size: b.size,
+      wastedBytes: wasted,
+      hashHex: b.hashHex,
+      nodeIds: b.ids,
+    });
+  }
+  duplicates.sort((a, b) => b.wastedBytes - a.wastedBytes);
+
+  return {
+    rootName: report.rootName,
+    nodes,
+    largestFiles: fileIds,
+    duplicates,
+    totalBytes: nodes[0]?.size ?? 0,
+    totalWastedBytes,
+    totalFiles: nodes[0]?.fileCount ?? 0,
+    totalDirs: nodes[0]?.dirCount ?? 0,
+    durationMs: report.durationMs,
+    dirHandle: report.dirHandle,
+  };
+}
+
+export async function readDirectoryHandle(
+  handle: FileSystemDirectoryHandle
+): Promise<{ rootName: string; files: VirtualFileEntry[] }> {
+  const files: VirtualFileEntry[] = [];
+  const walk = async (dir: FileSystemDirectoryHandle, prefix: string) => {
+    const iter = (dir as unknown as {
+      entries(): AsyncIterableIterator<[string, FileSystemHandle]>;
+    }).entries();
+    for await (const [name, child] of iter) {
+      const rel = prefix ? `${prefix}/${name}` : name;
+      if (child.kind === 'file') {
+        const file = await (child as FileSystemFileHandle).getFile();
+        files.push({ relPath: rel, size: file.size, file });
+      } else if (child.kind === 'directory') {
+        if (name === '.git') continue;
+        await walk(child as FileSystemDirectoryHandle, rel);
+      }
+    }
+  };
+  await walk(handle, '');
+  return { rootName: handle.name, files };
+}
+
+export async function readFileList(
+  fileList: FileList
+): Promise<{ rootName: string; files: VirtualFileEntry[] }> {
+  const files: VirtualFileEntry[] = [];
+  let rootName = 'Selected Folder';
+  for (let i = 0; i < fileList.length; i++) {
+    const file = fileList[i];
+    const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+    const parts = rel.split('/');
+    if (i === 0 && parts.length > 1) rootName = parts[0];
+    const trimmed = parts.length > 1 ? parts.slice(1).join('/') : rel;
+    files.push({ relPath: trimmed, size: file.size, file });
+  }
+  return { rootName, files };
+}
+
+export async function readDroppedItems(
+  items: DataTransferItemList
+): Promise<{ rootName: string; files: VirtualFileEntry[] }> {
+  const files: VirtualFileEntry[] = [];
+  let rootName = 'Dropped Folder';
+
+  const readEntry = (entry: FileSystemEntry, prefix: string): Promise<void> =>
+    new Promise((resolve) => {
+      if (entry.isFile) {
+        (entry as FileSystemFileEntry).file(
+          (file) => {
+            files.push({
+              relPath: prefix ? `${prefix}/${entry.name}` : entry.name,
+              size: file.size,
+              file,
+            });
+            resolve();
+          },
+          () => resolve()
+        );
+      } else if (entry.isDirectory) {
+        const reader = (entry as FileSystemDirectoryEntry).createReader();
+        const allEntries: FileSystemEntry[] = [];
+        const readBatch = () => {
+          reader.readEntries(
+            async (batch) => {
+              if (batch.length === 0) {
+                const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+                for (const child of allEntries) {
+                  await readEntry(child, nextPrefix);
+                }
+                resolve();
+              } else {
+                allEntries.push(...batch);
+                readBatch();
+              }
+            },
+            () => resolve()
+          );
+        };
+        readBatch();
+      } else {
+        resolve();
+      }
+    });
+
+  const roots: FileSystemEntry[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const entry = items[i].webkitGetAsEntry?.();
+    if (entry) roots.push(entry);
+  }
+  if (roots.length === 1 && roots[0].isDirectory) {
+    rootName = roots[0].name;
+    const reader = (roots[0] as FileSystemDirectoryEntry).createReader();
+    await new Promise<void>((resolve) => {
+      const all: FileSystemEntry[] = [];
+      const readBatch = () => {
+        reader.readEntries(
+          async (batch) => {
+            if (batch.length === 0) {
+              for (const child of all) {
+                await readEntry(child, '');
+              }
+              resolve();
+            } else {
+              all.push(...batch);
+              readBatch();
+            }
+          },
+          () => resolve()
+        );
+      };
+      readBatch();
+    });
+  } else {
+    for (const r of roots) {
+      await readEntry(r, '');
+    }
+  }
+
+  return { rootName, files };
+}
+
+export async function deletePathsFromDirectoryHandle(
+  rootHandle: FileSystemDirectoryHandle,
+  relPaths: string[]
+): Promise<{ deleted: number; errors: string[] }> {
+  let deleted = 0;
+  const errors: string[] = [];
+  for (const rel of relPaths) {
+    const parts = rel.split(/[\\/]+/).filter(Boolean);
+    if (parts.length === 0) continue;
+    try {
+      let cur = rootHandle;
+      for (let i = 0; i < parts.length - 1; i++) {
+        cur = await cur.getDirectoryHandle(parts[i]);
+      }
+      await cur.removeEntry(parts[parts.length - 1], { recursive: true });
+      deleted++;
+    } catch (err) {
+      errors.push(`${rel}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return { deleted, errors };
+}
+
+const MB = 1024 * 1024;
+const GB = 1024 * MB;
+
+export function generatePreviewVolume(variant = 0): {
+  rootName: string;
+  files: VirtualFileEntry[];
+} {
+  const volumes: Array<{ rootName: string; files: VirtualFileEntry[] }> = [
+    {
+      rootName: 'C:\\ (Local Disk)',
+      files: [
+        { relPath: 'Users/Dev/Videos/4K_Capture_Raw.mkv', size: Math.round(14.8 * GB), hashHint: 'a19f08c2e14b9011' },
+        { relPath: 'Users/Dev/Videos/Backups/4K_Capture_Raw_Copy.mkv', size: Math.round(14.8 * GB), hashHint: 'a19f08c2e14b9011' },
+        { relPath: 'Users/Dev/VirtualMachines/Win11_Dev.vhdx', size: Math.round(28.4 * GB), hashHint: 'b822c4a10f9d2210' },
+        { relPath: 'Users/Dev/Downloads/ubuntu-24.04-desktop-amd64.iso', size: Math.round(5.7 * GB), hashHint: 'c41190fa12349811' },
+        { relPath: 'Users/Dev/Downloads/Archive/ubuntu-24.04-desktop-amd64.iso', size: Math.round(5.7 * GB), hashHint: 'c41190fa12349811' },
+        { relPath: 'Games/CyberCity/Data/textures_ultra.pak', size: Math.round(18.2 * GB), hashHint: 'd90184bb1200451a' },
+        { relPath: 'Games/CyberCity/Binaries/CyberCity.exe', size: Math.round(420 * MB), hashHint: 'e1240019aa8812bc' },
+        { relPath: 'Games/CyberCity/Audio/soundtrack_lossless.flac', size: Math.round(2.4 * GB), hashHint: 'f4019922cc11aa09' },
+        { relPath: 'Users/Dev/Projects/quota/target/release/deps.rlib', size: Math.round(1.9 * GB), hashHint: '1122aabbccddeeff' },
+        { relPath: 'Users/Dev/Projects/quota/target/debug/quota.pdb', size: Math.round(3.1 * GB), hashHint: '2233445566778899' },
+        { relPath: 'Users/Dev/Projects/render-engine/assets/hdr_sky_8k.psd', size: Math.round(2.8 * GB), hashHint: '3344556677889900' },
+        { relPath: 'Users/Dev/Projects/render-engine/assets/renders_pack.zip', size: Math.round(4.6 * GB), hashHint: '445566778899aabb' },
+        { relPath: 'Users/Dev/Pictures/RAW/Camera_Roll_2025.zip', size: Math.round(6.3 * GB), hashHint: '5566778899aabbcc' },
+        { relPath: 'Users/Dev/Pictures/RAW/Studio_Shot_01.raw', size: Math.round(1.4 * GB), hashHint: '66778899aabbccdd' },
+        { relPath: 'Users/Dev/Pictures/RAW/Studio_Shot_01_dup.raw', size: Math.round(1.4 * GB), hashHint: '66778899aabbccdd' },
+        { relPath: 'Users/Dev/AppData/Local/Temp/installer_bundle.msi', size: Math.round(1.7 * GB), hashHint: '778899aabbccddee' },
+        { relPath: 'Users/Dev/AppData/Local/CrashDumps/memory.dmp', size: Math.round(2.2 * GB), hashHint: '8899aabbccddeeff' },
+        { relPath: 'Program Files/Adobe/Cache/media_cache_01.db', size: Math.round(3.5 * GB), hashHint: '99aabbccddeeff00' },
+        { relPath: 'Program Files/NVIDIA/Installer2/driver_pkg.exe', size: Math.round(890 * MB), hashHint: 'aa11bb22cc33dd44' },
+        { relPath: 'Windows/SoftwareDistribution/Download/update_payload.cab', size: Math.round(2.9 * GB), hashHint: 'bb22cc33dd44ee55' },
+        { relPath: 'Users/Dev/Music/Masters/Session_04.wav', size: Math.round(980 * MB), hashHint: 'cc33dd44ee55ff66' },
+        { relPath: 'Users/Dev/Documents/Exports/Telemetry_2025.csv', size: Math.round(640 * MB), hashHint: 'dd44ee55ff667788' },
+      ],
+    },
+    {
+      rootName: 'D:\\ (Media & Builds)',
+      files: [
+        { relPath: 'Footage/Documentary/A_Roll_ProRes.mov', size: Math.round(24.5 * GB), hashHint: 'ff00112233445566' },
+        { relPath: 'Footage/Documentary/Backup/A_Roll_ProRes.mov', size: Math.round(24.5 * GB), hashHint: 'ff00112233445566' },
+        { relPath: 'Footage/Documentary/Drone_4K_02.mp4', size: Math.round(9.2 * GB), hashHint: 'ee11223344556677' },
+        { relPath: 'Audio/Stems/Master_Mix_24bit.wav', size: Math.round(3.4 * GB), hashHint: 'dd22334455667788' },
+        { relPath: 'Audio/Stems/Master_Mix_24bit_copy.wav', size: Math.round(3.4 * GB), hashHint: 'dd22334455667788' },
+        { relPath: 'Archives/Client_Delivery_Q4.7z', size: Math.round(12.1 * GB), hashHint: 'cc33445566778899' },
+        { relPath: 'Builds/Windows/quota_symbols.pdb', size: Math.round(4.1 * GB), hashHint: 'bb44556677889900' },
+        { relPath: 'Builds/Windows/quota_release.exe', size: Math.round(8.4 * MB), hashHint: 'aa55667788990011' },
+        { relPath: 'Photos/Lightroom/Catalog_Previews.lrdata', size: Math.round(7.8 * GB), hashHint: '9966778899001122' },
+        { relPath: 'Photos/Exports/Cover_Editorial.png', size: Math.round(520 * MB), hashHint: '8877889900112233' },
+        { relPath: 'Datasets/Training/corpus_shards.sqlite', size: Math.round(6.4 * GB), hashHint: '7788990011223344' },
+      ],
+    },
+  ];
+  return volumes[variant % volumes.length];
+}

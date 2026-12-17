@@ -1,0 +1,6 @@
+{
+  "name": "Quota",
+  "description": "Blazingly fast Windows desktop and CLI disk space analyzer with a colorful treemap, large-file cleanup, and duplicate file finder.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

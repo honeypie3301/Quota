@@ -1,0 +1,1500 @@
+// Constant reminder: ALWAYS regenerate and sync build_quota.bat and rust/build_quota.bat whenever any file in rust/ changes.
+
+use crate::duplicates::{find_duplicates, DuplicateReport};
+use crate::scanner::{
+    delete_targets, format_bytes, list_drives, scan_path, DeleteResult, DriveInfo, ScanCounters,
+    ScanReport, NO_PARENT,
+};
+use crate::treemap::{category_name, compute_treemap, TreemapTile};
+use eframe::egui::{
+    self, Align, Color32, CursorIcon, FontData, FontDefinitions, FontFamily, Pos2, Rect, Rounding,
+    Sense, Stroke, Vec2,
+};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::thread;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewTab {
+    Treemap,
+    LargeFiles,
+    Duplicates,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BtnStyle {
+    Primary,
+    Outline,
+    ActiveOutline,
+    Ghost,
+}
+
+enum WorkerMsg {
+    Scanned(ScanReport),
+    Duplicates(DuplicateReport),
+    Deleted(DeleteResult),
+}
+
+pub struct QuotaApp {
+    drives: Vec<DriveInfo>,
+    target_path: String,
+    report: Option<ScanReport>,
+    dup_report: Option<DuplicateReport>,
+    tab: ViewTab,
+    zoom_node_id: u32,
+    active_node: Option<u32>,
+    scroll_to_node: Option<u32>,
+    split_ratio: f32,
+    expanded_dirs: HashSet<u32>,
+    selected_nodes: HashSet<u32>,
+    permanent_delete: bool,
+    min_dup_mb: u64,
+    search_filter: String,
+    busy: bool,
+    busy_label: String,
+    counters: Option<Arc<ScanCounters>>,
+    rx: Option<Receiver<WorkerMsg>>,
+    logs: Vec<String>,
+    cached_tiles: Vec<TreemapTile>,
+    cached_zoom_id: u32,
+    cached_bounds: Rect,
+    show_log: bool,
+    has_serif: bool,
+    startup_trimmed: bool,
+    was_focused: bool,
+}
+
+#[cfg(windows)]
+fn apply_dark_title_bar() {
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut std::ffi::c_void,
+            dw_attribute: u32,
+            pv_attribute: *const i32,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+    extern "system" {
+        fn GetActiveWindow() -> *mut std::ffi::c_void;
+    }
+    unsafe {
+        let hwnd = GetActiveWindow();
+        if !hwnd.is_null() {
+            let dark: i32 = 1;
+            let _ = DwmSetWindowAttribute(hwnd, 20, &dark, std::mem::size_of::<i32>() as u32);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_dark_title_bar() {}
+
+#[cfg(windows)]
+fn trim_working_set() {
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn GetProcessHeap() -> *mut std::ffi::c_void;
+        fn HeapCompact(h_heap: *mut std::ffi::c_void, dw_flags: u32) -> usize;
+        fn SetProcessWorkingSetSize(
+            h_process: *mut std::ffi::c_void,
+            dw_minimum_working_set_size: usize,
+            dw_maximum_working_set_size: usize,
+        ) -> i32;
+    }
+    unsafe {
+        let heap = GetProcessHeap();
+        if !heap.is_null() {
+            let _ = HeapCompact(heap, 0);
+        }
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(windows))]
+fn trim_working_set() {}
+
+fn split_config_path() -> PathBuf {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        return PathBuf::from(local).join("Quota").join("layout.cfg");
+    }
+    std::env::temp_dir().join("quota_layout.cfg")
+}
+
+fn load_split_ratio() -> f32 {
+    let path = split_config_path();
+    if let Ok(text) = std::fs::read_to_string(path) {
+        if let Ok(v) = text.trim().parse::<f32>() {
+            if v.is_finite() {
+                return v.clamp(0.18, 0.78);
+            }
+        }
+    }
+    0.40
+}
+
+fn save_split_ratio(ratio: f32) {
+    let path = split_config_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, format!("{:.4}", ratio.clamp(0.18, 0.78)));
+}
+
+impl QuotaApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let has_serif = Self::configure_fonts(&cc.egui_ctx);
+        Self::configure_theme(&cc.egui_ctx);
+        let drives = list_drives();
+        let default_target = drives.first().map(|d| d.root.clone()).unwrap_or_default();
+
+        Self {
+            drives,
+            target_path: default_target,
+            report: None,
+            dup_report: None,
+            tab: ViewTab::Treemap,
+            zoom_node_id: 0,
+            active_node: None,
+            scroll_to_node: None,
+            split_ratio: load_split_ratio(),
+            expanded_dirs: HashSet::from([0]),
+            selected_nodes: HashSet::new(),
+            permanent_delete: false,
+            min_dup_mb: 1,
+            search_filter: String::new(),
+            busy: false,
+            busy_label: String::new(),
+            counters: None,
+            rx: None,
+            logs: vec!["Select a drive above or Browse Folder to scan disk space.".to_string()],
+            cached_tiles: Vec::new(),
+            cached_zoom_id: u32::MAX,
+            cached_bounds: Rect::NOTHING,
+            show_log: true,
+            has_serif,
+            startup_trimmed: false,
+            was_focused: true,
+        }
+    }
+
+    fn push_log(&mut self, msg: String) {
+        self.logs.push(msg);
+        if self.logs.len() > 120 {
+            let excess = self.logs.len() - 120;
+            self.logs.drain(0..excess);
+        }
+    }
+
+    fn configure_fonts(ctx: &egui::Context) -> bool {
+        let mut fonts = FontDefinitions::empty();
+        let mut has_serif = false;
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
+        for name in ["times.ttf", "georgia.ttf"] {
+            let path = format!("{windir}\\Fonts\\{name}");
+            if let Ok(bytes) = std::fs::read(&path) {
+                fonts
+                    .font_data
+                    .insert("editorial_serif".to_owned(), FontData::from_owned(bytes));
+                fonts
+                    .families
+                    .entry(FontFamily::Name("EditorialSerif".into()))
+                    .or_default()
+                    .push("editorial_serif".to_owned());
+                has_serif = true;
+                break;
+            }
+        }
+        for name in ["segoeui.ttf", "arial.ttf"] {
+            let path = format!("{windir}\\Fonts\\{name}");
+            if let Ok(bytes) = std::fs::read(&path) {
+                fonts
+                    .font_data
+                    .insert("ui_sans".to_owned(), FontData::from_owned(bytes));
+                fonts
+                    .families
+                    .entry(FontFamily::Proportional)
+                    .or_default()
+                    .push("ui_sans".to_owned());
+                break;
+            }
+        }
+        for name in ["consola.ttf", "cour.ttf"] {
+            let path = format!("{windir}\\Fonts\\{name}");
+            if let Ok(bytes) = std::fs::read(&path) {
+                fonts
+                    .font_data
+                    .insert("ui_mono".to_owned(), FontData::from_owned(bytes));
+                fonts
+                    .families
+                    .entry(FontFamily::Monospace)
+                    .or_default()
+                    .push("ui_mono".to_owned());
+                break;
+            }
+        }
+        ctx.set_fonts(fonts);
+        has_serif
+    }
+
+    fn configure_theme(ctx: &egui::Context) {
+        let mut style = (*ctx.style()).clone();
+        let mut visuals = egui::Visuals::dark();
+        let black = Color32::BLACK;
+        let thumb = Color32::from_rgb(38, 38, 38);
+        let thumb_hover = Color32::from_rgb(82, 82, 82);
+
+        visuals.dark_mode = true;
+        visuals.panel_fill = black;
+        visuals.window_fill = black;
+        visuals.extreme_bg_color = black;
+        visuals.faint_bg_color = Color32::from_rgb(10, 10, 10);
+        visuals.selection.bg_fill = Color32::from_rgb(38, 38, 38);
+        visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
+        visuals.text_cursor.stroke = Stroke::new(1.5_f32, Color32::WHITE);
+        visuals.popup_shadow = egui::epaint::Shadow::NONE;
+        visuals.window_shadow = egui::epaint::Shadow::NONE;
+        visuals.window_rounding = Rounding::ZERO;
+        visuals.menu_rounding = Rounding::ZERO;
+        visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(38, 38, 38));
+        visuals.widgets.noninteractive.bg_fill = black;
+        visuals.widgets.noninteractive.weak_bg_fill = black;
+        visuals.widgets.noninteractive.bg_stroke =
+            Stroke::new(1.0_f32, Color32::from_rgb(28, 28, 28));
+        visuals.widgets.noninteractive.fg_stroke =
+            Stroke::new(1.0_f32, Color32::from_rgb(163, 163, 163));
+        visuals.widgets.noninteractive.rounding = Rounding::ZERO;
+        visuals.widgets.inactive.bg_fill = thumb;
+        visuals.widgets.inactive.weak_bg_fill = thumb;
+        visuals.widgets.inactive.bg_stroke =
+            Stroke::new(1.0_f32, Color32::from_rgb(38, 38, 38));
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(212, 212, 212));
+        visuals.widgets.inactive.rounding = Rounding::ZERO;
+        visuals.widgets.hovered.bg_fill = thumb_hover;
+        visuals.widgets.hovered.weak_bg_fill = thumb_hover;
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+        visuals.widgets.hovered.rounding = Rounding::ZERO;
+        visuals.widgets.active.bg_fill = thumb_hover;
+        visuals.widgets.active.weak_bg_fill = thumb_hover;
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+        visuals.widgets.active.rounding = Rounding::ZERO;
+        visuals.widgets.open.bg_fill = black;
+        visuals.widgets.open.weak_bg_fill = black;
+        visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+        visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+        visuals.widgets.open.rounding = Rounding::ZERO;
+        style.visuals = visuals;
+        style.spacing.item_spacing = Vec2::new(8.0_f32, 0.0_f32);
+        style.spacing.scroll = egui::style::ScrollStyle {
+            floating: false,
+            bar_width: 6.0_f32,
+            handle_min_length: 24.0_f32,
+            bar_inner_margin: 0.0_f32,
+            bar_outer_margin: 0.0_f32,
+            ..Default::default()
+        };
+        ctx.set_style(style);
+    }
+
+    fn start_scan(&mut self, path: PathBuf) {
+        if self.busy {
+            return;
+        }
+        self.target_path = path.display().to_string();
+        self.busy = true;
+        self.busy_label = format!("Scanning {}...", self.target_path);
+        self.dup_report = None;
+        self.selected_nodes.clear();
+        self.active_node = None;
+        self.scroll_to_node = None;
+        self.cached_tiles.clear();
+        self.cached_zoom_id = u32::MAX;
+        self.push_log(format!("Scanning {}", self.target_path));
+
+        let counters = Arc::new(ScanCounters::new());
+        self.counters = Some(Arc::clone(&counters));
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+
+        thread::spawn(move || {
+            let report = scan_path(&path, &counters);
+            let _ = tx.send(WorkerMsg::Scanned(report));
+        });
+    }
+
+    fn start_duplicates(&mut self) {
+        let Some(report) = self.report.clone() else {
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.busy_label = "Hashing duplicate candidates...".to_string();
+        self.push_log(format!("Searching duplicates (>= {} MB)...", self.min_dup_mb));
+        let min_bytes = self.min_dup_mb.saturating_mul(1024 * 1024);
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+
+        thread::spawn(move || {
+            let dup = find_duplicates(&report, min_bytes);
+            let _ = tx.send(WorkerMsg::Duplicates(dup));
+        });
+    }
+
+    fn start_delete_selected(&mut self) {
+        let Some(report) = &self.report else {
+            return;
+        };
+        if self.busy || self.selected_nodes.is_empty() {
+            return;
+        }
+        let mut items = Vec::new();
+        for &id in &self.selected_nodes {
+            if let Some(node) = report.nodes.get(id as usize) {
+                if node.parent != NO_PARENT {
+                    items.push((report.node_path(id), node.size, node.is_dir));
+                }
+            }
+        }
+        if items.is_empty() {
+            return;
+        }
+        let permanent = self.permanent_delete;
+        self.busy = true;
+        self.busy_label = format!("Deleting {} items...", items.len());
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+
+        thread::spawn(move || {
+            let res = delete_targets(&items, permanent);
+            let _ = tx.send(WorkerMsg::Deleted(res));
+        });
+    }
+
+    fn poll_worker(&mut self) {
+        let mut rescan_root: Option<PathBuf> = None;
+        let mut finished: Option<WorkerMsg> = None;
+
+        if let Some(rx) = &self.rx {
+            if let Ok(msg) = rx.try_recv() {
+                finished = Some(msg);
+            }
+        }
+
+        match finished {
+            Some(WorkerMsg::Scanned(report)) => {
+                self.push_log(format!(
+                    "Scanned {} files across {} dirs ({}) in {} ms (skipped {})",
+                    report.total_files,
+                    report.total_dirs,
+                    format_bytes(report.total_bytes),
+                    report.duration_ms,
+                    report.skipped_entries
+                ));
+                self.report = Some(report);
+                self.zoom_node_id = 0;
+                self.active_node = None;
+                self.scroll_to_node = None;
+                self.expanded_dirs = HashSet::from([0]);
+                self.cached_tiles.clear();
+                self.cached_zoom_id = u32::MAX;
+                self.busy = false;
+                self.busy_label.clear();
+                self.counters = None;
+                self.rx = None;
+                trim_working_set();
+            }
+            Some(WorkerMsg::Duplicates(dup)) => {
+                self.push_log(format!(
+                    "Found {} duplicate groups ({} reclaimable, hashed {} candidates) in {} ms",
+                    dup.groups.len(),
+                    format_bytes(dup.total_wasted_bytes),
+                    dup.hashed_candidates,
+                    dup.duration_ms
+                ));
+                self.dup_report = Some(dup);
+                self.busy = false;
+                self.busy_label.clear();
+                self.rx = None;
+                trim_working_set();
+            }
+            Some(WorkerMsg::Deleted(res)) => {
+                self.push_log(format!(
+                    "Deleted {} items ({} freed, mode: {})",
+                    res.deleted_count,
+                    format_bytes(res.freed_bytes),
+                    if self.permanent_delete {
+                        "Permanent"
+                    } else {
+                        "Recycle Bin"
+                    }
+                ));
+                for err in res.errors {
+                    self.push_log(format!("Error: {err}"));
+                }
+                self.selected_nodes.clear();
+                self.active_node = None;
+                self.drives = list_drives();
+                self.busy = false;
+                self.busy_label.clear();
+                self.rx = None;
+                rescan_root = self.report.as_ref().map(|r| r.root.clone());
+                trim_working_set();
+            }
+            None => {}
+        }
+
+        if let Some(root) = rescan_root {
+            self.start_scan(root);
+        }
+    }
+
+    fn selected_bytes(&self) -> u64 {
+        let Some(report) = &self.report else {
+            return 0;
+        };
+        self.selected_nodes
+            .iter()
+            .filter_map(|&id| report.nodes.get(id as usize))
+            .map(|n| n.size)
+            .sum()
+    }
+
+    fn reveal_in_tree(&mut self, node_id: u32) {
+        let Some(report) = &self.report else {
+            return;
+        };
+        let mut cur = report
+            .nodes
+            .get(node_id as usize)
+            .map(|n| n.parent)
+            .unwrap_or(NO_PARENT);
+        while cur != NO_PARENT {
+            self.expanded_dirs.insert(cur);
+            if cur == self.zoom_node_id {
+                break;
+            }
+            cur = report
+                .nodes
+                .get(cur as usize)
+                .map(|n| n.parent)
+                .unwrap_or(NO_PARENT);
+        }
+        self.expanded_dirs.insert(self.zoom_node_id);
+        self.active_node = Some(node_id);
+        self.scroll_to_node = Some(node_id);
+    }
+
+    fn draw_hline(ui: &mut egui::Ui, color: Color32) {
+        let width = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 1.0_f32), Sense::hover());
+        if ui.is_rect_visible(rect) {
+            ui.painter().line_segment(
+                [
+                    Pos2::new(rect.left(), rect.center().y),
+                    Pos2::new(rect.right(), rect.center().y),
+                ],
+                Stroke::new(1.0_f32, color),
+            );
+        }
+    }
+
+    fn ui_button(
+        ui: &mut egui::Ui,
+        label: &str,
+        style: BtnStyle,
+        enabled: bool,
+        height: f32,
+    ) -> egui::Response {
+        let font_id = egui::FontId::proportional(12.0_f32);
+        let measure =
+            ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font_id.clone(), Color32::WHITE));
+        let pad_x = match style {
+            BtnStyle::Ghost => 8.0_f32,
+            BtnStyle::Primary => 18.0_f32,
+            _ => 12.0_f32,
+        };
+        let size = Vec2::new(measure.size().x + pad_x * 2.0_f32, height);
+        let (rect, response) = ui.allocate_exact_size(
+            size,
+            if enabled {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
+        if ui.is_rect_visible(rect) {
+            let hovered = enabled && response.hovered();
+            let (fill, stroke, text_color) = match style {
+                BtnStyle::Primary => {
+                    if !enabled {
+                        (
+                            Color32::from_rgb(20, 20, 20),
+                            Stroke::NONE,
+                            Color32::from_rgb(82, 82, 82),
+                        )
+                    } else if hovered {
+                        (
+                            Color32::from_rgb(230, 230, 230),
+                            Stroke::NONE,
+                            Color32::BLACK,
+                        )
+                    } else {
+                        (Color32::WHITE, Stroke::NONE, Color32::BLACK)
+                    }
+                }
+                BtnStyle::ActiveOutline => (
+                    Color32::BLACK,
+                    Stroke::new(1.0_f32, Color32::WHITE),
+                    Color32::WHITE,
+                ),
+                BtnStyle::Outline => (
+                    Color32::BLACK,
+                    Stroke::new(
+                        1.0_f32,
+                        if hovered {
+                            Color32::WHITE
+                        } else {
+                            Color32::from_rgb(38, 38, 38)
+                        },
+                    ),
+                    if hovered {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgb(212, 212, 212)
+                    },
+                ),
+                BtnStyle::Ghost => (
+                    Color32::TRANSPARENT,
+                    Stroke::NONE,
+                    if !enabled {
+                        Color32::from_rgb(64, 64, 64)
+                    } else if hovered {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgb(163, 163, 163)
+                    },
+                ),
+            };
+            if fill != Color32::TRANSPARENT || stroke != Stroke::NONE {
+                ui.painter().rect(rect, Rounding::ZERO, fill, stroke);
+            }
+            let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font_id, text_color));
+            let text_pos = Pos2::new(
+                rect.center().x - galley.size().x * 0.5_f32,
+                rect.center().y - galley.size().y * 0.5_f32,
+            );
+            ui.painter().galley(text_pos, galley, text_color);
+        }
+        response
+    }
+
+    fn ui_segmented<T: Copy + PartialEq>(
+        ui: &mut egui::Ui,
+        current: &mut T,
+        options: &[(T, String)],
+        height: f32,
+    ) {
+        let font_id = egui::FontId::proportional(12.0_f32);
+        let widths: Vec<f32> = options
+            .iter()
+            .map(|(_, label)| {
+                let g =
+                    ui.fonts(|f| f.layout_no_wrap(label.clone(), font_id.clone(), Color32::WHITE));
+                g.size().x + 22.0_f32
+            })
+            .collect();
+        let total_w: f32 = widths.iter().sum();
+        let (full, _) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::hover());
+
+        let mut x = full.left();
+        for (idx, (val, label)) in options.iter().enumerate() {
+            let w = widths[idx];
+            let rect = Rect::from_min_size(Pos2::new(x, full.top()), Vec2::new(w, height));
+            let resp = ui.interact(rect, ui.id().with(("seg", label, idx)), Sense::click());
+            let active = *current == *val;
+            if resp.clicked() {
+                *current = *val;
+            }
+            if ui.is_rect_visible(rect) {
+                let fill = if active { Color32::WHITE } else { Color32::BLACK };
+                let fg = if active {
+                    Color32::BLACK
+                } else if resp.hovered() {
+                    Color32::WHITE
+                } else {
+                    Color32::from_rgb(163, 163, 163)
+                };
+                ui.painter().rect_filled(rect, Rounding::ZERO, fill);
+                let g = ui.fonts(|f| f.layout_no_wrap(label.clone(), font_id.clone(), fg));
+                let pos = Pos2::new(
+                    rect.center().x - g.size().x * 0.5_f32,
+                    rect.center().y - g.size().y * 0.5_f32,
+                );
+                ui.painter().galley(pos, g, fg);
+            }
+            x += w;
+        }
+        ui.painter().rect_stroke(
+            full,
+            Rounding::ZERO,
+            Stroke::new(1.0_f32, Color32::from_rgb(38, 38, 38)),
+        );
+    }
+
+    fn fit_text_with_ellipsis(
+        ui: &egui::Ui,
+        text: &str,
+        font: &egui::FontId,
+        max_width: f32,
+    ) -> Option<String> {
+        if max_width < 18.0 {
+            return None;
+        }
+        let full_w = ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE).size().x);
+        if full_w <= max_width {
+            return Some(text.to_owned());
+        }
+        let chars: Vec<char> = text.chars().collect();
+        if chars.len() <= 3 {
+            return None;
+        }
+        let mut lo = 1usize;
+        let mut hi = chars.len();
+        let mut best: Option<String> = None;
+        while lo <= hi {
+            let mid = (lo + hi) / 2;
+            let mut candidate: String = chars[..mid].iter().collect();
+            candidate.push_str("...");
+            let w = ui.fonts(|f| {
+                f.layout_no_wrap(candidate.clone(), font.clone(), Color32::WHITE)
+                    .size()
+                    .x
+            });
+            if w <= max_width {
+                best = Some(candidate);
+                lo = mid + 1;
+            } else {
+                if mid == 0 {
+                    break;
+                }
+                hi = mid - 1;
+            }
+        }
+        best
+    }
+
+    fn draw_treemap_panel(&mut self, ui: &mut egui::Ui, avail: Rect) {
+        let Some(report) = self.report.as_ref() else {
+            return;
+        };
+
+        if self.cached_zoom_id != self.zoom_node_id || self.cached_bounds != avail {
+            self.cached_tiles = compute_treemap(report, self.zoom_node_id, avail);
+            self.cached_zoom_id = self.zoom_node_id;
+            self.cached_bounds = avail;
+        }
+
+        let painter = ui.painter().with_clip_rect(avail);
+        painter.rect_filled(avail, Rounding::ZERO, Color32::BLACK);
+
+        let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+        let mut hovered_node_id: Option<u32> = None;
+
+        for tile in &self.cached_tiles {
+            let selected = self.selected_nodes.contains(&tile.node_id);
+            let active = self.active_node == Some(tile.node_id);
+            let is_hov = pointer_pos.map(|p| tile.rect.contains(p)).unwrap_or(false);
+            if is_hov {
+                hovered_node_id = Some(tile.node_id);
+            }
+
+            let block = if tile.rect.width() > 6.0 && tile.rect.height() > 6.0 {
+                tile.rect.shrink(1.0)
+            } else {
+                tile.rect
+            };
+
+            painter.rect_filled(block, Rounding::ZERO, tile.color);
+
+            if block.width() > 6.0 && block.height() > 6.0 {
+                let top_band = Rect::from_min_max(
+                    block.min,
+                    Pos2::new(block.right(), (block.top() + block.height() * 0.45).min(block.bottom())),
+                );
+                painter.rect_filled(
+                    top_band,
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                );
+                painter.rect_stroke(
+                    block,
+                    Rounding::ZERO,
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+                );
+            }
+
+            if selected || active {
+                painter.rect_stroke(
+                    block,
+                    Rounding::ZERO,
+                    Stroke::new(2.0, Color32::WHITE),
+                );
+            } else if is_hov {
+                painter.rect_stroke(
+                    block,
+                    Rounding::ZERO,
+                    Stroke::new(1.5, Color32::WHITE),
+                );
+            }
+
+            let inner_w = block.width() - 12.0;
+            let inner_h = block.height() - 8.0;
+            if inner_w >= 26.0 && inner_h >= 16.0 {
+                let node = &report.nodes[tile.node_id as usize];
+                let font = egui::FontId::monospace(10.5);
+                let size_str = format_bytes(node.size);
+
+                if inner_h >= 30.0 {
+                    if let Some(fitted_name) = Self::fit_text_with_ellipsis(ui, &node.name, &font, inner_w) {
+                        let g1 = ui.fonts(|f| f.layout_no_wrap(fitted_name, font.clone(), Color32::WHITE));
+                        let p1 = Pos2::new(block.left() + 6.0, block.top() + 5.0);
+                        painter.galley(p1, g1, Color32::WHITE);
+
+                        if let Some(fitted_sz) = Self::fit_text_with_ellipsis(ui, &size_str, &font, inner_w) {
+                            let g2 = ui.fonts(|f| {
+                                f.layout_no_wrap(
+                                    fitted_sz,
+                                    font.clone(),
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 195),
+                                )
+                            });
+                            let p2 = Pos2::new(block.left() + 6.0, block.top() + 19.0);
+                            painter.galley(
+                                p2,
+                                g2,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 195),
+                            );
+                        }
+                    }
+                } else {
+                    let combined = format!("{} ({})", node.name, size_str);
+                    let chosen = Self::fit_text_with_ellipsis(ui, &combined, &font, inner_w)
+                        .or_else(|| Self::fit_text_with_ellipsis(ui, &node.name, &font, inner_w));
+                    if let Some(label) = chosen {
+                        let g = ui.fonts(|f| f.layout_no_wrap(label, font, Color32::WHITE));
+                        let pos = Pos2::new(block.left() + 6.0, block.top() + 4.0);
+                        painter.galley(pos, g, Color32::WHITE);
+                    }
+                }
+            }
+        }
+
+        let resp = ui.interact(avail, ui.id().with("treemap_canvas"), Sense::click());
+        let mut clicked_node: Option<(u32, bool)> = None;
+        if let Some(nid) = hovered_node_id {
+            let node = &report.nodes[nid as usize];
+            let rel = report.node_rel_path(nid);
+            let cat = if node.is_dir {
+                "Folder"
+            } else {
+                category_name(node.ext())
+            };
+            resp.clone().on_hover_text(format!(
+                "{rel}\n{} · {cat}\nClick: Select & locate in tree · Double-click: Zoom",
+                format_bytes(node.size)
+            ));
+
+            if resp.double_clicked() {
+                clicked_node = Some((nid, true));
+            } else if resp.clicked() {
+                clicked_node = Some((nid, false));
+            }
+        }
+
+        if let Some((nid, is_double)) = clicked_node {
+            let (is_dir, parent) = {
+                let n = &self.report.as_ref().unwrap().nodes[nid as usize];
+                (n.is_dir, n.parent)
+            };
+            if is_double {
+                if is_dir {
+                    self.zoom_node_id = nid;
+                    self.expanded_dirs.insert(nid);
+                    self.active_node = Some(nid);
+                } else if parent != NO_PARENT {
+                    self.zoom_node_id = parent;
+                    self.expanded_dirs.insert(parent);
+                }
+            } else {
+                if self.selected_nodes.contains(&nid) {
+                    self.selected_nodes.remove(&nid);
+                } else {
+                    self.selected_nodes.insert(nid);
+                }
+                self.reveal_in_tree(nid);
+            }
+        }
+    }
+}
+
+fn collect_visible_tree_rows(
+    report: &ScanReport,
+    expanded_dirs: &HashSet<u32>,
+    node_id: u32,
+    depth: usize,
+    out: &mut Vec<(u32, usize)>,
+) {
+    out.push((node_id, depth));
+    if out.len() > 2500 {
+        return;
+    }
+    let node = &report.nodes[node_id as usize];
+    if node.is_dir && expanded_dirs.contains(&node_id) {
+        for &cid in node.children.iter() {
+            collect_visible_tree_rows(report, expanded_dirs, cid, depth + 1, out);
+            if out.len() > 2500 {
+                break;
+            }
+        }
+    }
+}
+
+impl eframe::App for QuotaApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.startup_trimmed {
+            self.startup_trimmed = true;
+            apply_dark_title_bar();
+            trim_working_set();
+        }
+        let is_focused = ctx.input(|i| i.focused);
+        if self.was_focused && !is_focused {
+            trim_working_set();
+        }
+        self.was_focused = is_focused;
+
+        self.poll_worker();
+        if self.busy {
+            ctx.request_repaint();
+        }
+
+        let dropped_dir = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .find(|p| p.is_dir())
+        });
+        if let Some(dir) = dropped_dir {
+            self.start_scan(dir);
+        }
+
+        let screen_rect = ctx.screen_rect();
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(Color32::BLACK).inner_margin(0.0))
+            .show(ctx, |ui| {
+                let inner = screen_rect;
+                let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+                ui.set_clip_rect(inner);
+
+                // Header
+                ui.horizontal(|ui| {
+                    ui.add_space(16.0);
+                    ui.set_height(48.0);
+                    let title_font = if self.has_serif {
+                        egui::FontId::new(24.0, FontFamily::Name("EditorialSerif".into()))
+                    } else {
+                        egui::FontId::proportional(22.0)
+                    };
+                    ui.label(egui::RichText::new("Quota").font(title_font).color(Color32::WHITE));
+
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(16.0);
+                        if Self::ui_button(ui, "Browse Folder", BtnStyle::Outline, !self.busy, 32.0)
+                            .clicked()
+                        {
+                            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                                self.start_scan(folder);
+                            }
+                        }
+
+                        if !self.target_path.is_empty()
+                            && Self::ui_button(ui, "Rescan", BtnStyle::Ghost, !self.busy, 32.0)
+                                .clicked()
+                        {
+                            let p = PathBuf::from(&self.target_path);
+                            if p.is_dir() {
+                                self.start_scan(p);
+                            }
+                        }
+
+                        let drives = self.drives.clone();
+                        for d in drives.into_iter().rev() {
+                            let active = self.target_path == d.root;
+                            let style = if active {
+                                BtnStyle::ActiveOutline
+                            } else {
+                                BtnStyle::Outline
+                            };
+                            let lbl = if d.total_bytes > 0 {
+                                format!("{} ({} free)", d.root, format_bytes(d.free_bytes))
+                            } else {
+                                d.root.clone()
+                            };
+                            if Self::ui_button(ui, &lbl, style, !self.busy, 32.0).clicked() {
+                                self.start_scan(PathBuf::from(&d.root));
+                            }
+                        }
+                    });
+                });
+
+                Self::draw_hline(&mut ui, Color32::from_rgb(38, 38, 38));
+
+                // Toolbar
+                ui.horizontal(|ui| {
+                    ui.add_space(16.0);
+                    ui.set_height(44.0);
+                    let prev_tab = self.tab;
+                    Self::ui_segmented(
+                        &mut ui,
+                        &mut self.tab,
+                        &[
+                            (ViewTab::Treemap, "Treemap".to_string()),
+                            (ViewTab::LargeFiles, "Large Files".to_string()),
+                            (ViewTab::Duplicates, "Duplicates".to_string()),
+                        ],
+                        30.0,
+                    );
+                    if prev_tab == ViewTab::Treemap && self.tab != ViewTab::Treemap {
+                        self.cached_tiles.clear();
+                        self.cached_zoom_id = u32::MAX;
+                        trim_working_set();
+                    }
+
+                    ui.add_space(8.0);
+                    let recycle_lbl = if self.permanent_delete {
+                        "Delete: Permanent"
+                    } else {
+                        "Delete: Recycle Bin"
+                    };
+                    if Self::ui_button(
+                        ui,
+                        recycle_lbl,
+                        if self.permanent_delete {
+                            BtnStyle::ActiveOutline
+                        } else {
+                            BtnStyle::Outline
+                        },
+                        !self.busy,
+                        30.0,
+                    )
+                    .clicked()
+                    {
+                        self.permanent_delete = !self.permanent_delete;
+                    }
+
+                    if self.tab == ViewTab::Duplicates {
+                        ui.add_space(4.0);
+                        if Self::ui_button(
+                            ui,
+                            "Find Duplicates",
+                            BtnStyle::Outline,
+                            !self.busy && self.report.is_some(),
+                            30.0,
+                        )
+                        .clicked()
+                        {
+                            self.start_duplicates();
+                        }
+                        if let Some(dup) = &self.dup_report {
+                            if !dup.groups.is_empty()
+                                && Self::ui_button(
+                                    ui,
+                                    "Select Copies (Keep 1st)",
+                                    BtnStyle::Ghost,
+                                    !self.busy,
+                                    30.0,
+                                )
+                                .clicked()
+                            {
+                                self.selected_nodes.clear();
+                                for g in &dup.groups {
+                                    for &id in g.node_ids.iter().skip(1) {
+                                        self.selected_nodes.insert(id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(16.0);
+                        let sel_count = self.selected_nodes.len();
+                        let sel_size = self.selected_bytes();
+                        let del_label = if sel_count > 0 {
+                            format!("Delete Selected ({sel_count} · {})", format_bytes(sel_size))
+                        } else {
+                            "Delete Selected (0)".to_string()
+                        };
+                        if Self::ui_button(
+                            ui,
+                            &del_label,
+                            BtnStyle::Primary,
+                            !self.busy && sel_count > 0,
+                            30.0,
+                        )
+                        .clicked()
+                        {
+                            self.start_delete_selected();
+                        }
+
+                        if sel_count > 0
+                            && Self::ui_button(ui, "Clear Selection", BtnStyle::Ghost, !self.busy, 30.0)
+                                .clicked()
+                        {
+                            self.selected_nodes.clear();
+                        }
+                    });
+                });
+
+                Self::draw_hline(&mut ui, Color32::from_rgb(24, 24, 24));
+
+                // Status strip
+                ui.horizontal(|ui| {
+                    ui.add_space(16.0);
+                    ui.set_height(28.0);
+                    let mono = egui::FontId::monospace(11.5);
+                    if self.busy {
+                        if let Some(c) = &self.counters {
+                            let f = c.files.load(Ordering::Relaxed);
+                            let d = c.dirs.load(Ordering::Relaxed);
+                            let b = c.bytes.load(Ordering::Relaxed);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}   {f} files · {d} dirs · {}",
+                                    self.busy_label,
+                                    format_bytes(b)
+                                ))
+                                .font(mono)
+                                .color(Color32::WHITE),
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new(&self.busy_label)
+                                    .font(mono)
+                                    .color(Color32::WHITE),
+                            );
+                        }
+                    } else if let Some(report) = &self.report {
+                        let active_text = if let Some(aid) = self.active_node {
+                            let n = &report.nodes[aid as usize];
+                            format!(
+                                "Selected: {} ({})",
+                                report.node_rel_path(aid),
+                                format_bytes(n.size)
+                            )
+                        } else {
+                            format!("View: {}", report.node_rel_path(self.zoom_node_id))
+                        };
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Files: {}  ·  Total: {}  ·  Scan: {} ms  ·  {}",
+                                report.total_files,
+                                format_bytes(report.total_bytes),
+                                report.duration_ms,
+                                active_text
+                            ))
+                            .font(mono)
+                            .color(Color32::from_rgb(180, 180, 180)),
+                        );
+                        if self.zoom_node_id != 0 {
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                ui.add_space(16.0);
+                                if Self::ui_button(ui, "Zoom Out", BtnStyle::Ghost, true, 24.0)
+                                    .clicked()
+                                {
+                                    let p = report.nodes[self.zoom_node_id as usize].parent;
+                                    self.zoom_node_id = if p == NO_PARENT { 0 } else { p };
+                                }
+                                if Self::ui_button(ui, "Root", BtnStyle::Ghost, true, 24.0).clicked()
+                                {
+                                    self.zoom_node_id = 0;
+                                }
+                            });
+                        }
+                    } else {
+                        ui.label(
+                            egui::RichText::new("Idle — choose a drive or folder to start scanning.")
+                                .font(mono)
+                                .color(Color32::from_rgb(115, 115, 115)),
+                        );
+                    }
+                });
+
+                Self::draw_hline(&mut ui, Color32::from_rgb(24, 24, 24));
+
+                let log_height = if self.show_log { 88.0 } else { 28.0 };
+                let work_h = (ui.available_height() - log_height - 1.0).max(180.0);
+                let work_rect = Rect::from_min_size(
+                    ui.cursor().min,
+                    Vec2::new(ui.available_width(), work_h),
+                );
+                ui.allocate_rect(work_rect, Sense::hover());
+
+                let mut work_ui = ui.new_child(egui::UiBuilder::new().max_rect(work_rect));
+                work_ui.set_clip_rect(work_rect);
+
+                if self.report.is_none() {
+                    work_ui.centered_and_justified(|ui| {
+                        ui.label(
+                            egui::RichText::new("Click a drive button (e.g. C:\\) or drop any folder here to visualize disk space.")
+                                .size(13.0)
+                                .color(Color32::from_rgb(163, 163, 163)),
+                        );
+                    });
+                } else {
+                    match self.tab {
+                        ViewTab::Treemap => {
+                            let left_w = (work_rect.width() * self.split_ratio)
+                                .clamp(200.0, (work_rect.width() - 220.0).max(200.0));
+                            let divider_x = work_rect.left() + left_w;
+                            let left_rect = Rect::from_min_size(
+                                work_rect.min,
+                                Vec2::new(left_w, work_rect.height()),
+                            );
+                            let drag_rect = Rect::from_min_size(
+                                Pos2::new(divider_x - 4.0, work_rect.top()),
+                                Vec2::new(8.0, work_rect.height()),
+                            );
+                            let right_rect = Rect::from_min_max(
+                                Pos2::new(divider_x + 1.0, work_rect.top()),
+                                work_rect.max,
+                            );
+
+                            let drag_resp = work_ui.interact(
+                                drag_rect,
+                                work_ui.id().with("split_divider"),
+                                Sense::drag(),
+                            );
+                            if drag_resp.hovered() || drag_resp.dragged() {
+                                work_ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                            }
+                            if drag_resp.dragged() {
+                                if let Some(pos) = drag_resp.interact_pointer_pos() {
+                                    let ratio = ((pos.x - work_rect.left()) / work_rect.width())
+                                        .clamp(0.18, 0.78);
+                                    self.split_ratio = ratio;
+                                }
+                            }
+                            if drag_resp.drag_stopped() {
+                                save_split_ratio(self.split_ratio);
+                            }
+
+                            let div_color = if drag_resp.hovered() || drag_resp.dragged() {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgb(38, 38, 38)
+                            };
+                            work_ui.painter().line_segment(
+                                [
+                                    Pos2::new(divider_x, work_rect.top()),
+                                    Pos2::new(divider_x, work_rect.bottom()),
+                                ],
+                                Stroke::new(1.0, div_color),
+                            );
+
+                            let mut tree_ui =
+                                work_ui.new_child(egui::UiBuilder::new().max_rect(left_rect));
+                            tree_ui.set_clip_rect(left_rect);
+
+                            {
+                                let report_ref = self.report.as_ref().unwrap();
+                                let mut rows = Vec::new();
+                                collect_visible_tree_rows(
+                                    report_ref,
+                                    &self.expanded_dirs,
+                                    self.zoom_node_id,
+                                    0,
+                                    &mut rows,
+                                );
+                                let zoom_size = report_ref.nodes[self.zoom_node_id as usize].size.max(1);
+                                let selected_nodes = &mut self.selected_nodes;
+                                let expanded_dirs = &mut self.expanded_dirs;
+                                let zoom_node_id = &mut self.zoom_node_id;
+                                let active_node = &mut self.active_node;
+                                let scroll_to_node = &mut self.scroll_to_node;
+
+                                egui::ScrollArea::vertical().id_salt("tree_scroll").show(&mut tree_ui, |ui| {
+                                    for (nid, depth) in rows {
+                                        let node = &report_ref.nodes[nid as usize];
+                                        let is_sel = selected_nodes.contains(&nid);
+                                        let is_active = *active_node == Some(nid);
+                                        let pct = (node.size as f64 / zoom_size as f64) * 100.0;
+
+                                        let row_resp = ui.horizontal(|ui| {
+                                            if is_active {
+                                                let bg = Rect::from_min_size(
+                                                    ui.cursor().min,
+                                                    Vec2::new(left_rect.width(), 22.0),
+                                                );
+                                                ui.painter().rect_filled(
+                                                    bg,
+                                                    Rounding::ZERO,
+                                                    Color32::from_rgb(24, 24, 24),
+                                                );
+                                                ui.painter().line_segment(
+                                                    [bg.left_top(), bg.left_bottom()],
+                                                    Stroke::new(2.0, Color32::WHITE),
+                                                );
+                                            }
+                                            ui.add_space(10.0 + (depth as f32) * 14.0);
+                                            if node.parent != NO_PARENT {
+                                                let mut checked = is_sel;
+                                                if ui.checkbox(&mut checked, "").changed() {
+                                                    if checked {
+                                                        selected_nodes.insert(nid);
+                                                    } else {
+                                                        selected_nodes.remove(&nid);
+                                                    }
+                                                    *active_node = Some(nid);
+                                                }
+                                            }
+                                            if node.is_dir {
+                                                let exp = expanded_dirs.contains(&nid);
+                                                let sym = if exp { "[-]" } else { "[+]" };
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            egui::RichText::new(sym)
+                                                                .monospace()
+                                                                .size(11.0)
+                                                                .color(Color32::from_rgb(163, 163, 163)),
+                                                        )
+                                                        .frame(false),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    if exp {
+                                                        expanded_dirs.remove(&nid);
+                                                    } else {
+                                                        expanded_dirs.insert(nid);
+                                                    }
+                                                }
+                                            }
+                                            let name_resp = ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(node.name.as_ref())
+                                                        .size(12.0)
+                                                        .color(if is_active || node.is_dir {
+                                                            Color32::WHITE
+                                                        } else {
+                                                            Color32::from_rgb(212, 212, 212)
+                                                        }),
+                                                )
+                                                .truncate()
+                                                .sense(Sense::click()),
+                                            );
+                                            if name_resp.double_clicked() && node.is_dir {
+                                                *zoom_node_id = nid;
+                                                expanded_dirs.insert(nid);
+                                            } else if name_resp.clicked() {
+                                                *active_node = Some(nid);
+                                            }
+                                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                                ui.add_space(12.0);
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{} ({pct:.1}%)",
+                                                        format_bytes(node.size)
+                                                    ))
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(Color32::from_rgb(163, 163, 163)),
+                                                );
+                                            });
+                                        }).response;
+
+                                        if *scroll_to_node == Some(nid) {
+                                            row_resp.scroll_to_me(Some(Align::Center));
+                                            *scroll_to_node = None;
+                                        }
+                                    }
+                                });
+                            }
+
+                            let mut map_ui =
+                                work_ui.new_child(egui::UiBuilder::new().max_rect(right_rect));
+                            map_ui.set_clip_rect(right_rect);
+                            self.draw_treemap_panel(&mut map_ui, right_rect.shrink(4.0));
+                        }
+                        ViewTab::LargeFiles => {
+                            let report_ref = self.report.as_ref().unwrap();
+                            work_ui.horizontal(|ui| {
+                                ui.add_space(16.0);
+                                ui.label(
+                                    egui::RichText::new("Filter path:")
+                                        .size(12.0)
+                                        .color(Color32::from_rgb(163, 163, 163)),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.search_filter)
+                                        .desired_width(260.0),
+                                );
+                            });
+                            Self::draw_hline(&mut work_ui, Color32::from_rgb(24, 24, 24));
+                            let needle = self.search_filter.to_ascii_lowercase();
+                            egui::ScrollArea::vertical().id_salt("large_scroll").show(&mut work_ui, |ui| {
+                                let mut shown = 0usize;
+                                for &fid in &report_ref.largest_files {
+                                    let node = &report_ref.nodes[fid as usize];
+                                    let rel = report_ref.node_rel_path(fid);
+                                    if !needle.is_empty() && !rel.to_ascii_lowercase().contains(&needle) {
+                                        continue;
+                                    }
+                                    shown += 1;
+                                    if shown > 500 {
+                                        break;
+                                    }
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(16.0);
+                                        let mut checked = self.selected_nodes.contains(&fid);
+                                        if ui.checkbox(&mut checked, "").changed() {
+                                            if checked {
+                                                self.selected_nodes.insert(fid);
+                                            } else {
+                                                self.selected_nodes.remove(&fid);
+                                            }
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(format!("{:>10}", format_bytes(node.size)))
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(Color32::WHITE),
+                                        );
+                                        ui.add_space(12.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(rel)
+                                                    .monospace()
+                                                    .size(12.0)
+                                                    .color(Color32::from_rgb(212, 212, 212)),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                }
+                            });
+                        }
+                        ViewTab::Duplicates => {
+                            if let Some(dup) = &self.dup_report {
+                                if dup.groups.is_empty() {
+                                    work_ui.centered_and_justified(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("No duplicate files matched the current threshold.")
+                                                .size(13.0)
+                                                .color(Color32::from_rgb(163, 163, 163)),
+                                        );
+                                    });
+                                } else {
+                                    let report_ref = self.report.as_ref().unwrap();
+                                    egui::ScrollArea::vertical().id_salt("dup_scroll").show(&mut work_ui, |ui| {
+                                        for g in dup.groups.iter().take(300) {
+                                            ui.add_space(8.0);
+                                            ui.horizontal(|ui| {
+                                                ui.add_space(16.0);
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{} copies x {} = {} wasted   [sha256:{}]",
+                                                        g.node_ids.len(),
+                                                        format_bytes(g.size),
+                                                        format_bytes(g.wasted_bytes),
+                                                        g.hash_hex
+                                                    ))
+                                                    .monospace()
+                                                    .size(12.0)
+                                                    .color(Color32::WHITE),
+                                                );
+                                            });
+                                            for &nid in &g.node_ids {
+                                                let rel = report_ref.node_rel_path(nid);
+                                                ui.horizontal(|ui| {
+                                                    ui.add_space(32.0);
+                                                    let mut checked = self.selected_nodes.contains(&nid);
+                                                    if ui.checkbox(&mut checked, "").changed() {
+                                                        if checked {
+                                                            self.selected_nodes.insert(nid);
+                                                        } else {
+                                                            self.selected_nodes.remove(&nid);
+                                                        }
+                                                    }
+                                                    ui.label(
+                                                        egui::RichText::new(rel)
+                                                            .monospace()
+                                                            .size(11.5)
+                                                            .color(Color32::from_rgb(180, 180, 180)),
+                                                    );
+                                                });
+                                            }
+                                        }
+                                    });
+                                }
+                            } else {
+                                work_ui.centered_and_justified(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Click \"Find Duplicates\" above to run 3-stage parallel SHA-256 duplicate detection.")
+                                            .size(13.0)
+                                            .color(Color32::from_rgb(163, 163, 163)),
+                                    );
+                                });
+                            }
+                        }
+                    }
+                }
+
+                Self::draw_hline(&mut ui, Color32::from_rgb(38, 38, 38));
+
+                // Toggleable Summary Log footer
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(16.0);
+                    ui.label(
+                        egui::RichText::new("Summary Log")
+                            .size(11.5)
+                            .color(Color32::from_rgb(163, 163, 163)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(16.0);
+                        let toggle_lbl = if self.show_log { "Hide" } else { "Show" };
+                        if Self::ui_button(ui, toggle_lbl, BtnStyle::Ghost, true, 20.0).clicked() {
+                            self.show_log = !self.show_log;
+                        }
+                    });
+                });
+                if self.show_log {
+                    ui.add_space(2.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("log_scroll")
+                        .stick_to_bottom(true)
+                        .show(&mut ui, |ui| {
+                            for entry in &self.logs {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(16.0);
+                                    ui.label(
+                                        egui::RichText::new(entry)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(212, 212, 212)),
+                                    );
+                                });
+                            }
+                        });
+                }
+            });
+    }
+}
