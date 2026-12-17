@@ -2,9 +2,9 @@
 
 use crate::duplicates::{find_duplicates, DuplicateReport};
 use crate::scanner::{
-    delete_targets, format_bytes, fs_watcher::FsWatcher, is_elevated, is_protected_system_path,
-    list_drives, relaunch_as_admin, scan_path, DeleteResult, DriveInfo, ScanCounters, ScanReport,
-    NO_PARENT,
+    delete_targets, disk_limiter, format_bytes, fs_watcher::FsWatcher, is_elevated,
+    is_protected_system_path, list_drives, relaunch_as_admin, scan_path, DeleteResult, DriveInfo,
+    ScanCounters, ScanReport, NO_PARENT,
 };
 use crate::treemap::{category_color, category_name, compute_treemap_viewport, TreemapTile};
 use eframe::egui::{
@@ -32,6 +32,14 @@ enum BtnStyle {
     Outline,
     ActiveOutline,
     Ghost,
+}
+
+#[derive(Clone, Copy)]
+enum ExportAction {
+    TreemapCsv,
+    TreemapJson,
+    DuplicatesCsv,
+    DuplicatesJson,
 }
 
 enum WorkerMsg {
@@ -88,6 +96,7 @@ pub struct QuotaApp {
     has_serif: bool,
     startup_trimmed: bool,
     elevated: bool,
+    disk_limit_mbps: u32,
     fs_watcher: Option<FsWatcher>,
 }
 
@@ -282,17 +291,258 @@ fn save_split_ratio(ratio: f32) {
     let _ = std::fs::write(path, format!("{:.4}", ratio.clamp(0.18, 0.78)));
 }
 
+fn disk_limit_config_path() -> PathBuf {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        return PathBuf::from(local).join("Quota").join("disk_limit.cfg");
+    }
+    std::env::temp_dir().join("quota_disk_limit.cfg")
+}
+
+fn load_disk_limit() -> u32 {
+    let path = disk_limit_config_path();
+    if let Ok(text) = std::fs::read_to_string(path) {
+        if let Ok(v) = text.trim().parse::<u32>() {
+            return v.clamp(20, 1020);
+        }
+    }
+    1020
+}
+
+fn save_disk_limit(mbps: u32) {
+    let path = disk_limit_config_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, format!("{}", mbps.clamp(20, 1020)));
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        let mut out = String::with_capacity(s.len() + 4);
+        out.push('"');
+        for ch in s.chars() {
+            if ch == '"' {
+                out.push('"');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+        out
+    } else {
+        s.to_owned()
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(s.len() + 4);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn write_treemap_csv(
+    path: &Path,
+    report: &ScanReport,
+    zoom_id: u32,
+    ids: &[u32],
+) -> Result<usize, String> {
+    use std::io::{BufWriter, Write};
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut w = BufWriter::new(file);
+    writeln!(w, "path,name,type,extension,size_bytes,size_human,percent_of_view,files,dirs")
+        .map_err(|e| e.to_string())?;
+    let zoom_total = report
+        .nodes
+        .get(zoom_id as usize)
+        .map(|n| n.size.max(1))
+        .unwrap_or(1) as f64;
+    for &nid in ids {
+        let n = &report.nodes[nid as usize];
+        let rel = report.node_rel_path(nid);
+        let pct = (n.size as f64 / zoom_total) * 100.0;
+        let kind = if n.is_dir { "dir" } else { "file" };
+        writeln!(
+            w,
+            "{},{},{},{},{},{},{:.2},{},{}",
+            csv_escape(&rel),
+            csv_escape(&n.name),
+            kind,
+            csv_escape(n.ext()),
+            n.size,
+            csv_escape(&format_bytes(n.size)),
+            pct,
+            n.file_count,
+            n.dir_count
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    w.flush().map_err(|e| e.to_string())?;
+    Ok(ids.len())
+}
+
+fn write_treemap_json(
+    path: &Path,
+    report: &ScanReport,
+    zoom_id: u32,
+    ids: &[u32],
+) -> Result<usize, String> {
+    use std::io::{BufWriter, Write};
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut w = BufWriter::new(file);
+    let zoom_node = report.nodes.get(zoom_id as usize);
+    let zoom_total = zoom_node.map(|n| n.size).unwrap_or(0);
+    let zoom_denom = zoom_total.max(1) as f64;
+    let view_path = report.node_rel_path(zoom_id);
+
+    writeln!(
+        w,
+        "{{\n  \"root\": \"{}\",\n  \"view_path\": \"{}\",\n  \"view_total_bytes\": {},\n  \"exported_count\": {},\n  \"items\": [",
+        json_escape(&report.root.display().to_string()),
+        json_escape(&view_path),
+        zoom_total,
+        ids.len()
+    )
+    .map_err(|e| e.to_string())?;
+
+    for (idx, &nid) in ids.iter().enumerate() {
+        let n = &report.nodes[nid as usize];
+        let rel = report.node_rel_path(nid);
+        let pct = (n.size as f64 / zoom_denom) * 100.0;
+        let kind = if n.is_dir { "dir" } else { "file" };
+        let comma = if idx + 1 < ids.len() { "," } else { "" };
+        writeln!(
+            w,
+            "    {{\"path\":\"{}\",\"name\":\"{}\",\"type\":\"{}\",\"ext\":\"{}\",\"size_bytes\":{},\"size_human\":\"{}\",\"percent\":{:.2},\"files\":{},\"dirs\":{}}}{}",
+            json_escape(&rel),
+            json_escape(&n.name),
+            kind,
+            json_escape(n.ext()),
+            n.size,
+            json_escape(&format_bytes(n.size)),
+            pct,
+            n.file_count,
+            n.dir_count,
+            comma
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    writeln!(w, "  ]\n}}").map_err(|e| e.to_string())?;
+    w.flush().map_err(|e| e.to_string())?;
+    Ok(ids.len())
+}
+
+fn write_duplicates_csv(
+    path: &Path,
+    report: &ScanReport,
+    dup: &DuplicateReport,
+) -> Result<usize, String> {
+    use std::io::{BufWriter, Write};
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut w = BufWriter::new(file);
+    writeln!(
+        w,
+        "group_id,sha256_prefix,copies,size_bytes,size_human,wasted_bytes,wasted_human,role,path"
+    )
+    .map_err(|e| e.to_string())?;
+    let mut rows = 0usize;
+    for (gidx, g) in dup.groups.iter().enumerate() {
+        let sz_h = format_bytes(g.size);
+        let wasted_h = format_bytes(g.wasted_bytes);
+        for (idx, &nid) in g.node_ids.iter().enumerate() {
+            let role = if idx == 0 { "Original" } else { "Duplicate" };
+            let rel = report.node_rel_path(nid);
+            writeln!(
+                w,
+                "{},{},{},{},{},{},{},{},{}",
+                gidx + 1,
+                csv_escape(&g.hash_hex),
+                g.node_ids.len(),
+                g.size,
+                csv_escape(&sz_h),
+                g.wasted_bytes,
+                csv_escape(&wasted_h),
+                role,
+                csv_escape(&rel)
+            )
+            .map_err(|e| e.to_string())?;
+            rows += 1;
+        }
+    }
+    w.flush().map_err(|e| e.to_string())?;
+    Ok(rows)
+}
+
+fn write_duplicates_json(
+    path: &Path,
+    report: &ScanReport,
+    dup: &DuplicateReport,
+) -> Result<usize, String> {
+    use std::io::{BufWriter, Write};
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut w = BufWriter::new(file);
+    writeln!(
+        w,
+        "{{\n  \"root\": \"{}\",\n  \"total_wasted_bytes\": {},\n  \"group_count\": {},\n  \"groups\": [",
+        json_escape(&report.root.display().to_string()),
+        dup.total_wasted_bytes,
+        dup.groups.len()
+    )
+    .map_err(|e| e.to_string())?;
+
+    for (gidx, g) in dup.groups.iter().enumerate() {
+        let comma_g = if gidx + 1 < dup.groups.len() { "," } else { "" };
+        write!(
+            w,
+            "    {{\"group_id\":{},\"sha256\":\"{}\",\"size_bytes\":{},\"wasted_bytes\":{},\"paths\":[",
+            gidx + 1,
+            json_escape(&g.hash_hex),
+            g.size,
+            g.wasted_bytes
+        )
+        .map_err(|e| e.to_string())?;
+        for (pidx, &nid) in g.node_ids.iter().enumerate() {
+            let comma_p = if pidx + 1 < g.node_ids.len() { "," } else { "" };
+            let rel = report.node_rel_path(nid);
+            write!(w, "\"{}\"{}", json_escape(&rel), comma_p).map_err(|e| e.to_string())?;
+        }
+        writeln!(w, "]}}{}", comma_g).map_err(|e| e.to_string())?;
+    }
+    writeln!(w, "  ]\n}}").map_err(|e| e.to_string())?;
+    w.flush().map_err(|e| e.to_string())?;
+    Ok(dup.groups.len())
+}
+
 impl QuotaApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_scan: Option<PathBuf>) -> Self {
         let has_serif = Self::configure_fonts(&cc.egui_ctx);
         Self::configure_theme(&cc.egui_ctx);
         let drives = list_drives();
         let elevated = is_elevated();
+        let disk_limit_mbps = load_disk_limit();
+        disk_limiter().set_limit_mbps(disk_limit_mbps);
         let default_target = initial_scan
             .as_ref()
             .map(|p| p.display().to_string())
             .or_else(|| drives.first().map(|d| d.root.clone()))
             .unwrap_or_default();
+        let init_log = if elevated {
+            "Administrator mode active ($MFT enabled) — choose a drive or folder to scan."
+                .to_string()
+        } else {
+            "Select a drive above or Browse Folder to scan disk space.".to_string()
+        };
 
         let mut app = Self {
             drives,
@@ -316,7 +566,7 @@ impl QuotaApp {
             busy_label: String::new(),
             counters: None,
             rx: None,
-            logs: vec!["Select a drive above or Browse Folder to scan disk space.".to_string()],
+            logs: vec![init_log],
             cached_tiles: Vec::new(),
             cached_zoom_id: u32::MAX,
             cached_bounds: Rect::NOTHING,
@@ -336,6 +586,7 @@ impl QuotaApp {
             has_serif,
             startup_trimmed: false,
             elevated,
+            disk_limit_mbps,
             fs_watcher: None,
         };
         if let Some(dir) = initial_scan {
@@ -344,6 +595,131 @@ impl QuotaApp {
             }
         }
         app
+    }
+
+    fn collect_export_treemap_ids(&mut self) -> Vec<u32> {
+        self.refresh_search_cache();
+        let Some(report) = &self.report else {
+            return Vec::new();
+        };
+        let nodes = &report.nodes;
+        if self.zoom_node_id as usize >= nodes.len() {
+            return Vec::new();
+        }
+        let active_ext = self.ext_filter.as_deref();
+        let search_active = !self.search_cache_query.is_empty();
+        let mut out = Vec::new();
+        let mut stack = vec![self.zoom_node_id];
+        while let Some(nid) = stack.pop() {
+            let n = &nodes[nid as usize];
+            if nid != 0 && n.parent == NO_PARENT {
+                continue;
+            }
+            let ext_ok = active_ext
+                .map(|ext| node_matches_ext(report, nid, ext))
+                .unwrap_or(true);
+            let search_ok = if search_active {
+                nid == self.zoom_node_id
+                    || node_matches_search(
+                        report,
+                        nid,
+                        self.zoom_node_id,
+                        &self.search_match_ids,
+                        &self.search_ancestor_ids,
+                    )
+            } else {
+                true
+            };
+            if ext_ok && search_ok {
+                out.push(nid);
+            }
+            if n.is_dir {
+                for &cid in n.children.iter().rev() {
+                    stack.push(cid);
+                }
+            }
+        }
+        out.sort_unstable_by(|&a, &b| nodes[b as usize].size.cmp(&nodes[a as usize].size));
+        out
+    }
+
+    fn handle_export(&mut self, action: ExportAction) {
+        match action {
+            ExportAction::TreemapCsv => {
+                let ids = self.collect_export_treemap_ids();
+                let Some(report) = &self.report else {
+                    return;
+                };
+                if let Some(save_path) = rfd::FileDialog::new()
+                    .set_file_name("quota_treemap.csv")
+                    .add_filter("CSV", &["csv"])
+                    .save_file()
+                {
+                    match write_treemap_csv(&save_path, report, self.zoom_node_id, &ids) {
+                        Ok(n) => self.push_log(format!(
+                            "Exported {n} treemap entries to {}",
+                            save_path.display()
+                        )),
+                        Err(e) => self.push_log(format!("Export error: {e}")),
+                    }
+                }
+            }
+            ExportAction::TreemapJson => {
+                let ids = self.collect_export_treemap_ids();
+                let Some(report) = &self.report else {
+                    return;
+                };
+                if let Some(save_path) = rfd::FileDialog::new()
+                    .set_file_name("quota_treemap.json")
+                    .add_filter("JSON", &["json"])
+                    .save_file()
+                {
+                    match write_treemap_json(&save_path, report, self.zoom_node_id, &ids) {
+                        Ok(n) => self.push_log(format!(
+                            "Exported {n} treemap entries to {}",
+                            save_path.display()
+                        )),
+                        Err(e) => self.push_log(format!("Export error: {e}")),
+                    }
+                }
+            }
+            ExportAction::DuplicatesCsv => {
+                let (Some(report), Some(dup)) = (&self.report, &self.dup_report) else {
+                    return;
+                };
+                if let Some(save_path) = rfd::FileDialog::new()
+                    .set_file_name("quota_duplicates.csv")
+                    .add_filter("CSV", &["csv"])
+                    .save_file()
+                {
+                    match write_duplicates_csv(&save_path, report, dup) {
+                        Ok(n) => self.push_log(format!(
+                            "Exported {n} duplicate file rows to {}",
+                            save_path.display()
+                        )),
+                        Err(e) => self.push_log(format!("Export error: {e}")),
+                    }
+                }
+            }
+            ExportAction::DuplicatesJson => {
+                let (Some(report), Some(dup)) = (&self.report, &self.dup_report) else {
+                    return;
+                };
+                if let Some(save_path) = rfd::FileDialog::new()
+                    .set_file_name("quota_duplicates.json")
+                    .add_filter("JSON", &["json"])
+                    .save_file()
+                {
+                    match write_duplicates_json(&save_path, report, dup) {
+                        Ok(n) => self.push_log(format!(
+                            "Exported {n} duplicate groups to {}",
+                            save_path.display()
+                        )),
+                        Err(e) => self.push_log(format!("Export error: {e}")),
+                    }
+                }
+            }
+        }
     }
 
     fn refresh_search_cache(&mut self) {
@@ -995,6 +1371,83 @@ impl QuotaApp {
         );
     }
 
+    fn ui_disk_slider(
+        ui: &mut egui::Ui,
+        value: &mut u32,
+        min_v: u32,
+        max_v: u32,
+        width: f32,
+        height: f32,
+    ) -> egui::Response {
+        let (rect, resp) =
+            ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
+        if resp.clicked() || resp.dragged() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let t = ((pos.x - rect.left()) / rect.width().max(1.0_f32))
+                    .clamp(0.0_f32, 1.0_f32);
+                let raw = min_v as f32 + t * ((max_v - min_v) as f32);
+                let snapped = (((raw / 10.0_f32).round() as u32) * 10).clamp(min_v, max_v);
+                *value = if snapped >= 1010 { max_v } else { snapped };
+            }
+        }
+        if ui.is_rect_visible(rect) {
+            let active = resp.hovered() || resp.dragged();
+            let border = if active {
+                Color32::WHITE
+            } else {
+                Color32::from_rgb(38, 38, 38)
+            };
+            ui.painter().rect(
+                rect,
+                Rounding::ZERO,
+                Color32::BLACK,
+                Stroke::new(1.0_f32, border),
+            );
+            let frac =
+                ((*value - min_v) as f32 / (max_v - min_v).max(1) as f32).clamp(0.0_f32, 1.0_f32);
+            let fill_w = (rect.width() - 2.0_f32).max(0.0_f32) * frac;
+            if fill_w > 0.5_f32 {
+                let fill_rect = Rect::from_min_size(
+                    Pos2::new(rect.left() + 1.0_f32, rect.top() + 1.0_f32),
+                    Vec2::new(fill_w, (rect.height() - 2.0_f32).max(0.0_f32)),
+                );
+                ui.painter().rect_filled(
+                    fill_rect,
+                    Rounding::ZERO,
+                    Color32::from_rgb(42, 42, 42),
+                );
+                if *value < max_v {
+                    let mark_x = fill_rect.right();
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(mark_x, fill_rect.top()),
+                            Pos2::new(mark_x, fill_rect.bottom()),
+                        ],
+                        Stroke::new(1.5_f32, Color32::WHITE),
+                    );
+                }
+            }
+            let label = if *value >= max_v {
+                "Disk: Max".to_string()
+            } else {
+                format!("Disk: {} MB/s", *value)
+            };
+            let font_id = egui::FontId::monospace(11.5_f32);
+            let fg = if active {
+                Color32::WHITE
+            } else {
+                Color32::from_rgb(220, 220, 220)
+            };
+            let g = ui.fonts(|f| f.layout_no_wrap(label, font_id, fg));
+            let pos = Pos2::new(
+                rect.center().x - g.size().x * 0.5_f32,
+                rect.center().y - g.size().y * 0.5_f32,
+            );
+            ui.painter().galley(pos, g, fg);
+        }
+        resp
+    }
+
     fn fit_text_with_ellipsis(
         ui: &egui::Ui,
         text: &str,
@@ -1529,6 +1982,7 @@ impl eframe::App for QuotaApp {
                 Self::draw_hline(&mut ui, Color32::from_rgb(38, 38, 38));
 
                 // Toolbar
+                let mut export_action: Option<ExportAction> = None;
                 ui.horizontal(|ui| {
                     ui.add_space(16.0);
                     ui.set_height(44.0);
@@ -1571,6 +2025,76 @@ impl eframe::App for QuotaApp {
                     {
                         self.permanent_delete = !self.permanent_delete;
                     }
+
+                    ui.add_space(4.0);
+                    let prev_limit = self.disk_limit_mbps;
+                    let slider_resp = Self::ui_disk_slider(
+                        ui,
+                        &mut self.disk_limit_mbps,
+                        20,
+                        1020,
+                        136.0_f32,
+                        30.0_f32,
+                    );
+                    if self.disk_limit_mbps != prev_limit {
+                        disk_limiter().set_limit_mbps(self.disk_limit_mbps);
+                    }
+                    if slider_resp.drag_stopped() || slider_resp.clicked() {
+                        save_disk_limit(self.disk_limit_mbps);
+                    }
+                    slider_resp.on_hover_text(
+                        "Drag left/right to limit disk read speed (20–1000 MB/s or Max)",
+                    );
+
+                    ui.add_space(4.0);
+                    let exp_resp = Self::ui_button(
+                        ui,
+                        "Export",
+                        BtnStyle::Outline,
+                        !self.busy && self.report.is_some(),
+                        30.0,
+                    );
+                    let export_popup_id = ui.make_persistent_id("export_popup");
+                    if exp_resp.clicked() {
+                        ui.memory_mut(|m| m.toggle_popup(export_popup_id));
+                    }
+                    let has_dups = self
+                        .dup_report
+                        .as_ref()
+                        .is_some_and(|d| !d.groups.is_empty());
+                    egui::popup_below_widget(
+                        ui,
+                        export_popup_id,
+                        &exp_resp,
+                        egui::PopupCloseBehavior::CloseOnClickOutside,
+                        |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0_f32, 4.0_f32);
+                            ui.set_min_width(168.0_f32);
+                            if ui.button("Treemap as CSV").clicked() {
+                                export_action = Some(ExportAction::TreemapCsv);
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                            if ui.button("Treemap as JSON").clicked() {
+                                export_action = Some(ExportAction::TreemapJson);
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                            ui.separator();
+                            if ui
+                                .add_enabled(has_dups, egui::Button::new("Duplicates as CSV"))
+                                .clicked()
+                            {
+                                export_action = Some(ExportAction::DuplicatesCsv);
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                            if ui
+                                .add_enabled(has_dups, egui::Button::new("Duplicates as JSON"))
+                                .clicked()
+                            {
+                                export_action = Some(ExportAction::DuplicatesJson);
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                        },
+                    );
 
                     if self.tab == ViewTab::Duplicates {
                         ui.add_space(4.0);
@@ -1635,6 +2159,9 @@ impl eframe::App for QuotaApp {
                         }
                     });
                 });
+                if let Some(act) = export_action {
+                    self.handle_export(act);
+                }
 
                 Self::draw_hline(&mut ui, Color32::from_rgb(24, 24, 24));
 

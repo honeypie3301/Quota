@@ -364,6 +364,7 @@ mod win_fast {
     pub fn read_dir_fast_wide(
         dir_wide_slash: &mut Vec<u16>,
     ) -> Result<(Vec<RawFile>, Vec<(Box<str>, Vec<u16>)>, u64), ()> {
+        super::disk_limiter().throttle(32 * 1024);
         let base_len = dir_wide_slash.len();
         dir_wide_slash.push(b'*' as u16);
         dir_wide_slash.push(0);
@@ -929,6 +930,7 @@ mod ntfs_mft {
                     return None;
                 }
                 let valid_len = to_read.min(rem);
+                super::disk_limiter().throttle(valid_len as u64);
                 buf.truncate(valid_len);
 
                 let mut combined = if carry.is_empty() {
@@ -2228,4 +2230,59 @@ pub fn relaunch_as_admin(scan_target: Option<&str>) -> Result<(), String> {
 #[cfg(not(windows))]
 pub fn relaunch_as_admin(_scan_target: Option<&str>) -> Result<(), String> {
     Err("Administrator relaunch is only supported on Windows.".to_string())
+}
+
+pub struct DiskLimiter {
+    bytes_per_sec: AtomicU64,
+    next_slot_ns: std::sync::Mutex<u64>,
+    epoch: Instant,
+}
+
+impl DiskLimiter {
+    fn new() -> Self {
+        Self {
+            bytes_per_sec: AtomicU64::new(0),
+            next_slot_ns: std::sync::Mutex::new(0),
+            epoch: Instant::now(),
+        }
+    }
+
+    pub fn set_limit_mbps(&self, mbps: u32) {
+        if mbps == 0 || mbps > 1000 {
+            self.bytes_per_sec.store(0, Ordering::Relaxed);
+        } else {
+            self.bytes_per_sec
+                .store((mbps as u64).saturating_mul(1024 * 1024), Ordering::Relaxed);
+        }
+        if let Ok(mut next) = self.next_slot_ns.lock() {
+            *next = self.epoch.elapsed().as_nanos() as u64;
+        }
+    }
+
+    pub fn throttle(&self, bytes: u64) {
+        let rate = self.bytes_per_sec.load(Ordering::Relaxed);
+        if rate == 0 || bytes == 0 {
+            return;
+        }
+        let now_ns = self.epoch.elapsed().as_nanos() as u64;
+        let cost_ns = ((bytes as u128 * 1_000_000_000u128) / (rate as u128)).max(1) as u64;
+        let scheduled = {
+            let Ok(mut next) = self.next_slot_ns.lock() else {
+                return;
+            };
+            let earliest = now_ns.saturating_sub(150_000_000);
+            let s = (*next).max(earliest);
+            *next = s.saturating_add(cost_ns);
+            s
+        };
+        if scheduled > now_ns {
+            let wait_ns = (scheduled - now_ns).min(2_000_000_000);
+            std::thread::sleep(std::time::Duration::from_nanos(wait_ns));
+        }
+    }
+}
+
+pub fn disk_limiter() -> &'static DiskLimiter {
+    static LIMITER: std::sync::OnceLock<DiskLimiter> = std::sync::OnceLock::new();
+    LIMITER.get_or_init(DiskLimiter::new)
 }

@@ -30,6 +30,22 @@ type DeleteMode = 'recycle' | 'permanent';
 
 const SPLIT_STORAGE_KEY = 'quota_split_ratio';
 const LOG_STORAGE_KEY = 'quota_show_log';
+const DISK_LIMIT_STORAGE_KEY = 'quota_disk_limit';
+
+function readSavedDiskLimit(): number {
+  try {
+    const raw = localStorage.getItem(DISK_LIMIT_STORAGE_KEY);
+    if (raw) {
+      const parsed = Number.parseInt(raw, 10);
+      if (Number.isFinite(parsed)) {
+        return Math.min(1020, Math.max(20, parsed));
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 1020;
+}
 
 function readSavedShowLog(): boolean {
   try {
@@ -53,6 +69,14 @@ function readSavedSplitRatio(): number {
     // ignore storage errors
   }
   return 0.36;
+}
+
+function csvEscape(val: string | number): string {
+  const s = String(val);
+  if (/[",\n\r]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
 }
 
 function triggerDownload(blob: Blob, filename: string) {
@@ -176,6 +200,8 @@ export default function App() {
     panY: 0,
   });
   const [isPanning, setIsPanning] = useState(false);
+  const [diskLimitMbps, setDiskLimitMbps] = useState<number>(readSavedDiskLimit);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [showLog, setShowLog] = useState<boolean>(readSavedShowLog);
   const [logs, setLogs] = useState<string[]>(['Initializing preview volume...']);
 
@@ -185,6 +211,7 @@ export default function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const treeRowRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const scanAbortRef = useRef<AbortController | null>(null);
+  const diskLimitBpsRef = useRef<number>(0);
   const panStateRef = useRef<{
     active: boolean;
     pointerId: number;
@@ -302,8 +329,21 @@ export default function App() {
   }, [showLog]);
 
   useEffect(() => {
-    if (!contextMenu) return;
-    const close = () => setContextMenu(null);
+    diskLimitBpsRef.current =
+      diskLimitMbps >= 1010 ? 0 : diskLimitMbps * 1024 * 1024;
+    try {
+      localStorage.setItem(DISK_LIMIT_STORAGE_KEY, String(diskLimitMbps));
+    } catch {
+      // ignore storage errors
+    }
+  }, [diskLimitMbps]);
+
+  useEffect(() => {
+    if (!contextMenu && !exportMenuOpen) return;
+    const close = () => {
+      setContextMenu(null);
+      setExportMenuOpen(false);
+    };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') close();
     };
@@ -313,7 +353,7 @@ export default function App() {
       window.removeEventListener('click', close);
       window.removeEventListener('keydown', onKey);
     };
-  }, [contextMenu]);
+  }, [contextMenu, exportMenuOpen]);
 
   useEffect(() => {
     if (scrollTargetId === null) return;
@@ -599,7 +639,13 @@ export default function App() {
         const handle = await picker({ mode: 'readwrite' });
         setIsBusy(true);
         const { rootName, files } = await readDirectoryHandle(handle, controller.signal);
-        const res = await buildScanReport(rootName, files, handle, controller.signal);
+        const res = await buildScanReport(
+          rootName,
+          files,
+          handle,
+          controller.signal,
+          () => diskLimitBpsRef.current
+        );
         setIsBusy(false);
         scanAbortRef.current = null;
         applyNewReport(res, 'Scanned writable directory');
@@ -622,7 +668,13 @@ export default function App() {
       setIsBusy(true);
       try {
         const { rootName, files: virtualFiles } = await readFileList(files);
-        const res = await buildScanReport(rootName, virtualFiles, undefined, controller.signal);
+        const res = await buildScanReport(
+          rootName,
+          virtualFiles,
+          undefined,
+          controller.signal,
+          () => diskLimitBpsRef.current
+        );
         setIsBusy(false);
         scanAbortRef.current = null;
         applyNewReport(res, 'Scanned directory');
@@ -654,7 +706,13 @@ export default function App() {
           scanAbortRef.current = null;
           return;
         }
-        const res = await buildScanReport(rootName, files, undefined, controller.signal);
+        const res = await buildScanReport(
+          rootName,
+          files,
+          undefined,
+          controller.signal,
+          () => diskLimitBpsRef.current
+        );
         setIsBusy(false);
         scanAbortRef.current = null;
         applyNewReport(res, 'Scanned dropped folder');
@@ -781,6 +839,149 @@ export default function App() {
       'Downloaded build_quota.bat — regenerates all Rust sources, installs dependencies, and builds quota.exe into Downloads',
     ]);
   }, []);
+
+  const handleExport = useCallback(
+    (kind: 'treemap-csv' | 'treemap-json' | 'dups-csv' | 'dups-json') => {
+      if (!report) return;
+      setExportMenuOpen(false);
+      const nodes = report.nodes;
+      const zoomNode = nodes[zoomNodeId] ?? nodes[0];
+      const zoomTotal = Math.max(1, zoomNode?.size ?? 1);
+
+      if (kind === 'treemap-csv' || kind === 'treemap-json') {
+        const searchActive = searchResult.query !== '';
+        const ids: number[] = [];
+        const stack = [zoomNodeId];
+        while (stack.length > 0) {
+          const nid = stack.pop()!;
+          const n = nodes[nid];
+          if (!n) continue;
+          const extOk = extFilter !== null ? nodeMatchesExt(nodes, nid, extFilter) : true;
+          const searchOk = searchActive
+            ? nid === zoomNodeId ||
+              nodeMatchesSearch(nodes, nid, zoomNodeId, searchResult.matchIds, searchResult.ancestorIds)
+            : true;
+          if (extOk && searchOk) ids.push(nid);
+          if (n.isDir) {
+            for (let i = n.children.length - 1; i >= 0; i--) {
+              stack.push(n.children[i]);
+            }
+          }
+        }
+        ids.sort((a, b) => nodes[b].size - nodes[a].size);
+
+        if (kind === 'treemap-csv') {
+          const lines = ['path,name,type,extension,size_bytes,size_human,percent_of_view,files,dirs'];
+          for (const nid of ids) {
+            const n = nodes[nid];
+            const rel = getNodeRelPath(nodes, nid) || report.rootName;
+            const pct = ((n.size / zoomTotal) * 100).toFixed(2);
+            lines.push(
+              [
+                csvEscape(rel),
+                csvEscape(n.name),
+                n.isDir ? 'dir' : 'file',
+                csvEscape(n.ext),
+                n.size,
+                csvEscape(formatBytes(n.size)),
+                pct,
+                n.fileCount,
+                n.dirCount,
+              ].join(',')
+            );
+          }
+          triggerDownload(
+            new Blob([`${lines.join('\n')}\n`], { type: 'text/csv;charset=utf-8' }),
+            'quota_treemap.csv'
+          );
+          setLogs((prev) => [...prev.slice(-80), `Exported ${ids.length} treemap entries to quota_treemap.csv`]);
+        } else {
+          const payload = {
+            root: report.rootName,
+            view_path: getNodeRelPath(nodes, zoomNodeId) || report.rootName,
+            view_total_bytes: zoomNode?.size ?? 0,
+            exported_count: ids.length,
+            items: ids.map((nid) => {
+              const n = nodes[nid];
+              return {
+                path: getNodeRelPath(nodes, nid) || report.rootName,
+                name: n.name,
+                type: n.isDir ? 'dir' : 'file',
+                ext: n.ext,
+                size_bytes: n.size,
+                size_human: formatBytes(n.size),
+                percent: Number(((n.size / zoomTotal) * 100).toFixed(2)),
+                files: n.fileCount,
+                dirs: n.dirCount,
+              };
+            }),
+          };
+          triggerDownload(
+            new Blob([`${JSON.stringify(payload, null, 2)}\n`], { type: 'application/json;charset=utf-8' }),
+            'quota_treemap.json'
+          );
+          setLogs((prev) => [...prev.slice(-80), `Exported ${ids.length} treemap entries to quota_treemap.json`]);
+        }
+        return;
+      }
+
+      if (report.duplicates.length === 0) return;
+      if (kind === 'dups-csv') {
+        const lines = [
+          'group_id,sha256_prefix,copies,size_bytes,size_human,wasted_bytes,wasted_human,role,path',
+        ];
+        let rowCount = 0;
+        report.duplicates.forEach((g, gidx) => {
+          const szH = formatBytes(g.size);
+          const wastedH = formatBytes(g.wastedBytes);
+          g.nodeIds.forEach((nid, pidx) => {
+            const rel = getNodeRelPath(nodes, nid) || nodes[nid]?.name || '';
+            lines.push(
+              [
+                gidx + 1,
+                csvEscape(g.hashHex),
+                g.nodeIds.length,
+                g.size,
+                csvEscape(szH),
+                g.wastedBytes,
+                csvEscape(wastedH),
+                pidx === 0 ? 'Original' : 'Duplicate',
+                csvEscape(rel),
+              ].join(',')
+            );
+            rowCount += 1;
+          });
+        });
+        triggerDownload(
+          new Blob([`${lines.join('\n')}\n`], { type: 'text/csv;charset=utf-8' }),
+          'quota_duplicates.csv'
+        );
+        setLogs((prev) => [...prev.slice(-80), `Exported ${rowCount} duplicate rows to quota_duplicates.csv`]);
+      } else {
+        const payload = {
+          root: report.rootName,
+          total_wasted_bytes: report.totalWastedBytes,
+          group_count: report.duplicates.length,
+          groups: report.duplicates.map((g, gidx) => ({
+            group_id: gidx + 1,
+            sha256: g.hashHex,
+            size_bytes: g.size,
+            wasted_bytes: g.wastedBytes,
+            paths: g.nodeIds.map((nid) => getNodeRelPath(nodes, nid) || nodes[nid]?.name || ''),
+          })),
+        };
+        triggerDownload(
+          new Blob([`${JSON.stringify(payload, null, 2)}\n`], { type: 'application/json;charset=utf-8' }),
+          'quota_duplicates.json'
+        );
+        setLogs((prev) => [
+          ...prev.slice(-80),
+          `Exported ${report.duplicates.length} duplicate groups to quota_duplicates.json`,
+        ]);
+      }
+    },
+    [extFilter, report, searchResult, zoomNodeId]
+  );
 
   const visibleTreeRows = useMemo(() => {
     if (!report || tab !== 'treemap') return [];
@@ -978,6 +1179,83 @@ export default function App() {
             >
               Delete: {deleteMode === 'recycle' ? 'Recycle Bin' : 'Permanent'}
             </button>
+
+            <label
+              title="Limit disk read speed during local folder duplicate hashing (20-1000 MB/s or Max)"
+              className="relative inline-flex items-center justify-center min-h-[34px] w-[132px] border border-neutral-800 hover:border-white bg-black px-2 cursor-ew-resize select-none shrink-0 transition-colors duration-150"
+            >
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-y-0 left-0 bg-neutral-800/80"
+                style={{ width: `${((diskLimitMbps - 20) / 1000) * 100}%` }}
+              />
+              <span className="relative z-10 pointer-events-none font-code text-[11px] text-neutral-200 tabular-nums whitespace-nowrap">
+                {diskLimitMbps >= 1010 ? 'Disk: Max' : `Disk: ${diskLimitMbps} MB/s`}
+              </span>
+              <input
+                type="range"
+                min={20}
+                max={1020}
+                step={10}
+                value={diskLimitMbps}
+                onChange={(e) => {
+                  const val = Number.parseInt(e.target.value, 10);
+                  setDiskLimitMbps(val >= 1010 ? 1020 : val);
+                }}
+                aria-label="Disk read speed limit"
+                className="absolute inset-0 w-full h-full opacity-0 cursor-ew-resize"
+              />
+            </label>
+
+            <div className="relative shrink-0" onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                disabled={!report || isBusy}
+                onClick={() => setExportMenuOpen((prev) => !prev)}
+                aria-expanded={exportMenuOpen}
+                className="min-h-[34px] px-2.5 sm:px-3 text-xs border border-neutral-800 text-neutral-300 hover:border-white hover:text-white disabled:text-neutral-600 disabled:border-neutral-900 transition-colors duration-150 cursor-pointer disabled:cursor-default whitespace-nowrap"
+              >
+                Export
+              </button>
+              {exportMenuOpen && report && (
+                <div
+                  role="menu"
+                  className="absolute right-0 sm:left-0 sm:right-auto top-full mt-1 z-50 w-44 bg-black border border-neutral-700 py-1 text-xs font-code"
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleExport('treemap-csv')}
+                    className="w-full text-left px-3 py-1.5 text-neutral-200 hover:bg-neutral-900 hover:text-white cursor-pointer"
+                  >
+                    Treemap as CSV
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleExport('treemap-json')}
+                    className="w-full text-left px-3 py-1.5 text-neutral-200 hover:bg-neutral-900 hover:text-white cursor-pointer"
+                  >
+                    Treemap as JSON
+                  </button>
+                  <div className="my-1 border-t border-neutral-800" />
+                  <button
+                    type="button"
+                    disabled={report.duplicates.length === 0}
+                    onClick={() => handleExport('dups-csv')}
+                    className="w-full text-left px-3 py-1.5 text-neutral-200 hover:bg-neutral-900 hover:text-white disabled:text-neutral-600 disabled:hover:bg-transparent cursor-pointer disabled:cursor-default"
+                  >
+                    Duplicates as CSV
+                  </button>
+                  <button
+                    type="button"
+                    disabled={report.duplicates.length === 0}
+                    onClick={() => handleExport('dups-json')}
+                    className="w-full text-left px-3 py-1.5 text-neutral-200 hover:bg-neutral-900 hover:text-white disabled:text-neutral-600 disabled:hover:bg-transparent cursor-pointer disabled:cursor-default"
+                  >
+                    Duplicates as JSON
+                  </button>
+                </div>
+              )}
+            </div>
 
             {tab === 'duplicates' && report && report.duplicates.length > 0 && (
               <button

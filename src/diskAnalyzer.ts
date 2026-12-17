@@ -145,7 +145,8 @@ export async function buildScanReport(
   rootName: string,
   entries: VirtualFileEntry[],
   dirHandle?: FileSystemDirectoryHandle,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  getDiskLimitBps?: () => number
 ): Promise<ScanReport> {
   const started = performance.now();
 
@@ -252,6 +253,21 @@ export async function buildScanReport(
     bySize.set(sz, arr);
   }
 
+  let nextSlotMs = performance.now();
+  const throttleBytes = async (bytes: number) => {
+    const limitBps = getDiskLimitBps ? getDiskLimitBps() : 0;
+    if (limitBps <= 0 || bytes <= 0) return;
+    const now = performance.now();
+    const costMs = (bytes / limitBps) * 1000;
+    const earliest = now - 150;
+    const scheduled = Math.max(nextSlotMs, earliest);
+    nextSlotMs = scheduled + costMs;
+    const waitMs = Math.min(2000, scheduled - now);
+    if (waitMs > 1) {
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+  };
+
   const byHash = new Map<string, { size: number; hashHex: string; ids: number[] }>();
   for (const [sz, ids] of bySize.entries()) {
     if (signal?.aborted) {
@@ -267,6 +283,10 @@ export async function buildScanReport(
       if (!hex) {
         const f = fileRefs.get(fid);
         if (f && f.size <= 32 * 1024 * 1024) {
+          await throttleBytes(f.size);
+          if (signal?.aborted) {
+            throw new DOMException('Scan cancelled', 'AbortError');
+          }
           hex = await computeFileHash(f);
         } else {
           hex = `sz-${sz.toString(16)}`;

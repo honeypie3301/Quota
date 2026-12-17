@@ -1,6 +1,6 @@
 // Constant reminder: ALWAYS regenerate and sync build_quota.bat and rust/build_quota.bat whenever any file in rust/ changes.
 
-use crate::scanner::ScanReport;
+use crate::scanner::{disk_limiter, ScanReport};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -26,6 +26,7 @@ pub struct DuplicateReport {
 }
 
 fn partial_hash(path: &Path, size: u64) -> Option<[u8; 32]> {
+    disk_limiter().throttle(16 * 1024);
     let mut file = File::open(path).ok()?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 4096];
@@ -50,11 +51,13 @@ fn full_hash(path: &Path) -> Option<[u8; 32]> {
     let mut file = File::open(path).ok()?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65536];
+    let limiter = disk_limiter();
     loop {
         let n = file.read(&mut buf).ok()?;
         if n == 0 {
             break;
         }
+        limiter.throttle(n as u64);
         hasher.update(&buf[..n]);
     }
     Some(hasher.finalize().into())
