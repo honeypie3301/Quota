@@ -594,8 +594,9 @@ export async function readDroppedItems(
 export async function deletePathsFromDirectoryHandle(
   rootHandle: FileSystemDirectoryHandle,
   relPaths: string[]
-): Promise<{ deleted: number; errors: string[] }> {
+): Promise<{ deleted: number; deletedRelPaths: string[]; errors: string[] }> {
   let deleted = 0;
+  const deletedRelPaths: string[] = [];
   const errors: string[] = [];
   for (const rel of relPaths) {
     const parts = rel.split(/[\\/]+/).filter(Boolean);
@@ -607,11 +608,12 @@ export async function deletePathsFromDirectoryHandle(
       }
       await cur.removeEntry(parts[parts.length - 1], { recursive: true });
       deleted++;
+      deletedRelPaths.push(rel);
     } catch (err) {
       errors.push(`${rel}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  return { deleted, errors };
+  return { deleted, deletedRelPaths, errors };
 }
 
 const MB = 1024 * 1024;

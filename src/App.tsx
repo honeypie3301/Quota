@@ -114,6 +114,40 @@ function nodeMatchesExt(nodes: FsNode[], nodeId: number, extLower: string): bool
   return false;
 }
 
+function clampCamPan(
+  panX: number,
+  panY: number,
+  width: number,
+  height: number,
+  zoom: number
+): { panX: number; panY: number } {
+  if (zoom <= 1) return { panX: 0, panY: 0 };
+  const minX = -(width * (zoom - 1));
+  const minY = -(height * (zoom - 1));
+  return {
+    panX: Math.min(0, Math.max(minX, panX)),
+    panY: Math.min(0, Math.max(minY, panY)),
+  };
+}
+
+function nodeMatchesSearch(
+  nodes: FsNode[],
+  nodeId: number,
+  zoomId: number,
+  matchIds: Set<number>,
+  ancestorIds: Set<number>
+): boolean {
+  if (matchIds.has(nodeId) || ancestorIds.has(nodeId)) return true;
+  let cur: number | null = nodes[nodeId]?.parent ?? null;
+  let guard = 0;
+  while (cur !== null && cur !== zoomId && guard < 128) {
+    guard += 1;
+    if (matchIds.has(cur)) return true;
+    cur = nodes[cur]?.parent ?? null;
+  }
+  return false;
+}
+
 export default function App() {
   const [view, setView] = useState<ViewMode>('landing');
   const [report, setReport] = useState<ScanReport | null>(null);
@@ -136,6 +170,12 @@ export default function App() {
   const [isDragging, setIsDragging] = useState(false);
   const [isBusy, setIsBusy] = useState(false);
   const [hoveredTile, setHoveredTile] = useState<TreemapTile | null>(null);
+  const [cam, setCam] = useState<{ zoom: number; panX: number; panY: number }>({
+    zoom: 1,
+    panX: 0,
+    panY: 0,
+  });
+  const [isPanning, setIsPanning] = useState(false);
   const [showLog, setShowLog] = useState<boolean>(readSavedShowLog);
   const [logs, setLogs] = useState<string[]>(['Initializing preview volume...']);
 
@@ -145,6 +185,23 @@ export default function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const treeRowRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const scanAbortRef = useRef<AbortController | null>(null);
+  const panStateRef = useRef<{
+    active: boolean;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    originPanX: number;
+    originPanY: number;
+    moved: boolean;
+  }>({
+    active: false,
+    pointerId: -1,
+    startX: 0,
+    startY: 0,
+    originPanX: 0,
+    originPanY: 0,
+    moved: false,
+  });
   const [canvasSize, setCanvasSize] = useState({ width: 640, height: 420 });
 
   const applyNewReport = useCallback(
@@ -152,6 +209,7 @@ export default function App() {
       setReport(next);
       setIsPreview(preview);
       setZoomNodeId(0);
+      setCam({ zoom: 1, panX: 0, panY: 0 });
       setActiveNodeId(null);
       setScrollTargetId(null);
       setExpandedDirs(new Set([0]));
@@ -266,10 +324,87 @@ export default function App() {
     }
   }, [scrollTargetId, expandedDirs, zoomNodeId, tab]);
 
+  useEffect(() => {
+    setCam({ zoom: 1, panX: 0, panY: 0 });
+  }, [zoomNodeId]);
+
+  const searchResult = useMemo(() => {
+    const query = searchFilter.trim().toLowerCase();
+    const matchIds = new Set<number>();
+    const ancestorIds = new Set<number>();
+    const rows: Array<{ id: number; depth: number }> = [];
+    if (!query || !report || !report.nodes[zoomNodeId]) {
+      return { query: '', matchIds, ancestorIds, rows };
+    }
+    const nodes = report.nodes;
+    const hasSep = query.includes('/') || query.includes('\\');
+    const normQuery = hasSep ? query.replace(/\\/g, '/') : query;
+
+    const stack = [zoomNodeId];
+    while (stack.length > 0) {
+      const nid = stack.pop()!;
+      const node = nodes[nid];
+      if (!node) continue;
+      if (nid !== zoomNodeId) {
+        const hay = hasSep
+          ? getNodeRelPath(nodes, nid).replace(/\\/g, '/').toLowerCase()
+          : node.name.toLowerCase();
+        if (hay.includes(normQuery)) {
+          matchIds.add(nid);
+          let p = node.parent;
+          let guard = 0;
+          while (p !== null && guard < 128) {
+            guard += 1;
+            if (ancestorIds.has(p)) break;
+            ancestorIds.add(p);
+            if (p === zoomNodeId) break;
+            p = nodes[p]?.parent ?? null;
+          }
+        }
+      }
+      if (node.isDir) {
+        for (let i = node.children.length - 1; i >= 0; i--) {
+          stack.push(node.children[i]);
+        }
+      }
+    }
+
+    if (matchIds.size > 0) {
+      const rowStack: Array<{ id: number; depth: number }> = [{ id: zoomNodeId, depth: 0 }];
+      while (rowStack.length > 0) {
+        const cur = rowStack.pop()!;
+        rows.push(cur);
+        if (rows.length >= 400) break;
+        const n = nodes[cur.id];
+        if (n?.isDir && (cur.id === zoomNodeId || ancestorIds.has(cur.id))) {
+          for (let i = n.children.length - 1; i >= 0; i--) {
+            const cid = n.children[i];
+            if (matchIds.has(cid) || ancestorIds.has(cid)) {
+              rowStack.push({ id: cid, depth: cur.depth + 1 });
+            }
+          }
+        }
+      }
+    }
+
+    return { query, matchIds, ancestorIds, rows };
+  }, [report, searchFilter, zoomNodeId]);
+
   const tiles = useMemo(() => {
     if (!report || view !== 'app' || tab !== 'treemap') return [];
-    return computeTreemap(report.nodes, zoomNodeId, canvasSize.width, canvasSize.height);
-  }, [report, view, tab, zoomNodeId, canvasSize]);
+    const clamped = clampCamPan(cam.panX, cam.panY, canvasSize.width, canvasSize.height, cam.zoom);
+    const maxDepth = cam.zoom > 4 ? 8 : cam.zoom > 1.5 ? 7 : 5;
+    return computeTreemap(
+      report.nodes,
+      zoomNodeId,
+      canvasSize.width,
+      canvasSize.height,
+      clamped.panX,
+      clamped.panY,
+      cam.zoom,
+      maxDepth
+    );
+  }, [report, view, tab, zoomNodeId, canvasSize, cam]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -285,12 +420,25 @@ export default function App() {
     ctx.fillRect(0, 0, canvasSize.width, canvasSize.height);
     ctx.font = '11px ui-monospace, Consolas, monospace';
 
+    const searchActive = searchResult.query !== '';
+    const hasFilter = extFilter !== null || searchActive;
+
     for (const tile of tiles) {
       const isSelected = selectedIds.has(tile.nodeId);
       const isActive = activeNodeId === tile.nodeId;
       const isHovered = hoveredTile?.nodeId === tile.nodeId;
       const extMatch =
         extFilter !== null ? nodeMatchesExt(report.nodes, tile.nodeId, extFilter) : true;
+      const searchMatch = searchActive
+        ? nodeMatchesSearch(
+            report.nodes,
+            tile.nodeId,
+            zoomNodeId,
+            searchResult.matchIds,
+            searchResult.ancestorIds
+          )
+        : true;
+      const isMatch = extMatch && searchMatch;
 
       const pad = tile.w > 6 && tile.h > 6 ? 1 : 0;
       const bx = tile.x + pad;
@@ -300,11 +448,11 @@ export default function App() {
       if (bw < 1 || bh < 1) continue;
 
       ctx.save();
-      ctx.globalAlpha = extMatch ? 1 : 0.24;
+      ctx.globalAlpha = isMatch ? 1 : 0.24;
       ctx.fillStyle = tile.color;
       ctx.fillRect(bx, by, bw, bh);
 
-      if (bw > 6 && bh > 6 && extMatch) {
+      if (bw > 6 && bh > 6 && isMatch) {
         const grad = ctx.createLinearGradient(bx, by, bx, by + bh);
         grad.addColorStop(0, 'rgba(255,255,255,0.11)');
         grad.addColorStop(0.5, 'rgba(255,255,255,0.02)');
@@ -317,7 +465,7 @@ export default function App() {
         ctx.strokeRect(bx + 0.5, by + 0.5, Math.max(0, bw - 1), Math.max(0, bh - 1));
       }
 
-      if (isSelected || isActive || isHovered || (extFilter !== null && extMatch)) {
+      if (isSelected || isActive || isHovered || (hasFilter && isMatch)) {
         ctx.strokeStyle = '#ffffff';
         ctx.lineWidth = isSelected || isActive ? 2 : 1.5;
         ctx.strokeRect(
@@ -359,7 +507,7 @@ export default function App() {
       }
       ctx.restore();
     }
-  }, [tiles, report, view, tab, canvasSize, selectedIds, activeNodeId, hoveredTile, extFilter]);
+  }, [tiles, report, view, tab, canvasSize, selectedIds, activeNodeId, hoveredTile, extFilter, searchResult, zoomNodeId]);
 
   const findTileAt = useCallback(
     (clientX: number, clientY: number): TreemapTile | null => {
@@ -398,6 +546,40 @@ export default function App() {
     },
     [report, zoomNodeId]
   );
+
+  useEffect(() => {
+    if (view !== 'app' || tab !== 'treemap' || !report) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const onWheel = (e: WheelEvent) => {
+      if (Math.abs(e.deltaY) < 0.5) return;
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const lx = e.clientX - rect.left;
+      const ly = e.clientY - rect.top;
+      const w = Math.max(1, rect.width);
+      const h = Math.max(1, rect.height);
+      const factor = Math.min(1.35, Math.max(0.75, 1 - e.deltaY * 0.0018));
+
+      setCam((prev) => {
+        const nextZoom = Math.min(40, Math.max(1, prev.zoom * factor));
+        if (nextZoom <= 1.02) {
+          return prev.zoom === 1 && prev.panX === 0 && prev.panY === 0
+            ? prev
+            : { zoom: 1, panX: 0, panY: 0 };
+        }
+        const ratio = nextZoom / prev.zoom;
+        const rawPanX = lx - (lx - prev.panX) * ratio;
+        const rawPanY = ly - (ly - prev.panY) * ratio;
+        const clamped = clampCamPan(rawPanX, rawPanY, w, h, nextZoom);
+        return { zoom: nextZoom, panX: clamped.panX, panY: clamped.panY };
+      });
+    };
+
+    canvas.addEventListener('wheel', onWheel, { passive: false });
+    return () => canvas.removeEventListener('wheel', onWheel);
+  }, [report, tab, view]);
 
   const handleCancelScan = useCallback(() => {
     scanAbortRef.current?.abort();
@@ -535,15 +717,30 @@ export default function App() {
 
       if (report.dirHandle) {
         setIsBusy(true);
-        const relPaths = ids.map((id) => getNodeRelPath(report.nodes, id)).filter(Boolean);
-        const { deleted, errors } = await deletePathsFromDirectoryHandle(report.dirHandle, relPaths);
-        const { rootName, files } = await readDirectoryHandle(report.dirHandle);
-        const rescanned = await buildScanReport(rootName, files, report.dirHandle);
+        const pathToId = new Map<string, number>();
+        for (const id of ids) {
+          const rel = getNodeRelPath(report.nodes, id);
+          if (rel) pathToId.set(rel, id);
+        }
+        const relPaths = Array.from(pathToId.keys());
+        const { deleted, deletedRelPaths, errors } = await deletePathsFromDirectoryHandle(
+          report.dirHandle,
+          relPaths
+        );
+        const deletedIds = new Set<number>();
+        for (const rel of deletedRelPaths) {
+          const id = pathToId.get(rel);
+          if (id !== undefined) deletedIds.add(id);
+        }
+        const updated = deletedIds.size > 0 ? pruneNodesFromReport(report, deletedIds) : report;
         setIsBusy(false);
-        setReport(rescanned);
+        setReport(updated);
         setSelectedIds(new Set());
         setActiveNodeId(null);
-        setZoomNodeId(0);
+        if (!updated.nodes[zoomNodeId]) {
+          setZoomNodeId(0);
+        }
+        setHoveredTile(null);
         setLogs((prev) => [
           ...prev.slice(-80),
           `Deleted ${deleted} item${deleted === 1 ? '' : 's'} from disk (${formatBytes(freedBytes)} freed)`,
@@ -587,6 +784,7 @@ export default function App() {
 
   const visibleTreeRows = useMemo(() => {
     if (!report || tab !== 'treemap') return [];
+    if (searchResult.query) return searchResult.rows;
     const rows: Array<{ id: number; depth: number }> = [];
     const visit = (id: number, depth: number) => {
       if (rows.length > 400) return;
@@ -603,7 +801,7 @@ export default function App() {
       visit(zoomNodeId, 0);
     }
     return rows;
-  }, [expandedDirs, report, tab, zoomNodeId]);
+  }, [expandedDirs, report, searchResult, tab, zoomNodeId]);
 
   const filteredLargeFiles = useMemo(() => {
     if (!report || tab !== 'large') return [];
@@ -813,14 +1011,14 @@ export default function App() {
           </div>
         </div>
 
-        <div className="px-3 sm:px-5 py-2 border-b border-neutral-900 flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between gap-x-4 gap-y-1 text-[11px] sm:text-xs text-neutral-400 font-code tabular-nums shrink-0">
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
-            <span>Files: {report ? report.totalFiles : 0}</span>
-            <span>Folders: {report ? report.totalDirs : 0}</span>
-            <span>Total: {report ? formatBytes(report.totalBytes) : '0 B'}</span>
-            <span>Wasted: {report ? formatBytes(report.totalWastedBytes) : '0 B'}</span>
+        <div className="px-3 sm:px-5 py-2 border-b border-neutral-900 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-x-4 gap-y-1 text-[11px] sm:text-xs text-neutral-400 font-code tabular-nums shrink-0">
+          <div className="flex flex-wrap lg:flex-nowrap items-center gap-x-3 gap-y-1 min-w-0 lg:flex-1">
+            <span className="shrink-0">Files: {report ? report.totalFiles : 0}</span>
+            <span className="shrink-0">Folders: {report ? report.totalDirs : 0}</span>
+            <span className="shrink-0">Total: {report ? formatBytes(report.totalBytes) : '0 B'}</span>
+            <span className="shrink-0">Wasted: {report ? formatBytes(report.totalWastedBytes) : '0 B'}</span>
             {activeNode && report && (
-              <span className="text-white truncate max-w-full sm:max-w-[40vw]">
+              <span className="text-white truncate min-w-0 max-w-full lg:max-w-[32vw]">
                 Selected: {getNodeRelPath(report.nodes, activeNode.id) || activeNode.name} (
                 {formatBytes(activeNode.size)})
               </span>
@@ -843,6 +1041,15 @@ export default function App() {
                 className="text-white hover:underline cursor-pointer"
               >
                 Clear {extFilter ? `.${extFilter}` : '(no ext)'}
+              </button>
+            )}
+            {cam.zoom > 1.01 && (
+              <button
+                type="button"
+                onClick={() => setCam({ zoom: 1, panX: 0, panY: 0 })}
+                className="text-white hover:underline cursor-pointer"
+              >
+                Reset {cam.zoom.toFixed(1)}x
               </button>
             )}
             {zoomNodeId !== 0 && report && (
@@ -893,112 +1100,150 @@ export default function App() {
               }`}
             >
               <div
-                className="w-full md:w-[var(--tree-pane-w)] h-56 sm:h-64 md:h-full overflow-y-auto divide-y divide-neutral-900/60 shrink-0"
+                className="w-full md:w-[var(--tree-pane-w)] h-56 sm:h-64 md:h-full overflow-y-auto flex flex-col shrink-0"
                 style={{ '--tree-pane-w': `${splitRatio * 100}%` } as React.CSSProperties}
               >
-                {visibleTreeRows.map(({ id, depth }) => {
-                  const node = report.nodes[id];
-                  if (!node) return null;
-                  const pct = ((node.size / zoomSize) * 100).toFixed(1);
-                  const isExpanded = expandedDirs.has(id);
-                  const isSelected = selectedIds.has(id);
-                  const isActive = activeNodeId === id;
-                  return (
-                    <div
-                      key={id}
-                      ref={(el) => {
-                        if (el) treeRowRefs.current.set(id, el);
-                        else treeRowRefs.current.delete(id);
-                      }}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        setActiveNodeId(id);
-                        setContextMenu({ x: e.clientX, y: e.clientY, nodeId: id });
-                      }}
-                      className={`flex items-center justify-between gap-2 px-3 sm:px-4 py-1.5 transition-colors duration-100 ${
-                        isActive
-                          ? 'bg-neutral-900 border-l-2 border-l-white'
-                          : 'hover:bg-neutral-950'
-                      }`}
+                <div className="sticky top-0 z-10 bg-black px-3 py-1.5 border-b border-neutral-900 flex items-center gap-2 shrink-0">
+                  <input
+                    type="text"
+                    value={searchFilter}
+                    onChange={(e) => setSearchFilter(e.target.value)}
+                    placeholder="Search tree & map..."
+                    aria-label="Search tree and treemap"
+                    className="flex-1 min-w-0 h-7 px-2 bg-black border border-neutral-800 focus:border-white font-code text-xs text-white placeholder:text-neutral-600 focus:outline-none"
+                  />
+                  {searchFilter && (
+                    <button
+                      type="button"
+                      onClick={() => setSearchFilter('')}
+                      aria-label="Clear search"
+                      className="h-7 px-2 text-xs text-neutral-400 hover:text-white cursor-pointer"
                     >
-                      <div
-                        className="flex items-center gap-2 min-w-0"
-                        style={{ paddingLeft: `${Math.min(depth * 12, 72)}px` }}
-                      >
-                        {node.parent !== null ? (
-                          <span className="relative inline-flex items-center justify-center h-3.5 w-3.5 shrink-0">
-                            <input
-                              type="checkbox"
-                              checked={isSelected}
-                              onChange={() => {
-                                toggleSelectId(id);
-                                setActiveNodeId(id);
-                              }}
-                              aria-label={`Select ${node.name}`}
-                              className="peer appearance-none h-3.5 w-3.5 border border-neutral-600 bg-black checked:border-white hover:border-neutral-300 cursor-pointer"
-                            />
-                            <svg
-                              viewBox="0 0 12 12"
-                              fill="none"
-                              aria-hidden="true"
-                              className="pointer-events-none absolute h-2.5 w-2.5 text-white opacity-0 peer-checked:opacity-100"
-                            >
-                              <path
-                                d="M2 6.2L4.7 8.9L10 3.2"
-                                stroke="currentColor"
-                                strokeWidth="1.6"
-                                strokeLinecap="square"
-                              />
-                            </svg>
-                          </span>
-                        ) : (
-                          <span className="w-3.5 shrink-0" />
-                        )}
+                      ×
+                    </button>
+                  )}
+                </div>
 
-                        {node.isDir ? (
-                          <button
-                            type="button"
-                            onClick={() => toggleExpandDir(id)}
-                            className="font-code text-[11px] text-neutral-400 hover:text-white cursor-pointer shrink-0"
-                          >
-                            {isExpanded ? '[-]' : '[+]'}
-                          </button>
-                        ) : (
-                          <span className="w-4 shrink-0" />
-                        )}
-
-                        <button
-                          type="button"
-                          onDoubleClick={() => {
-                            if (node.isDir) {
-                              setZoomNodeId(id);
-                              setExpandedDirs((prev) => new Set(prev).add(id));
-                              setActiveNodeId(id);
-                            }
+                <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-neutral-900/60">
+                  {searchResult.query && visibleTreeRows.length === 0 ? (
+                    <div className="px-4 py-6 text-xs text-neutral-500 font-code">
+                      No matching files or folders.
+                    </div>
+                  ) : (
+                    visibleTreeRows.map(({ id, depth }) => {
+                      const node = report.nodes[id];
+                      if (!node) return null;
+                      const pct = ((node.size / zoomSize) * 100).toFixed(1);
+                      const isExpanded = searchResult.query
+                        ? id === zoomNodeId || searchResult.ancestorIds.has(id)
+                        : expandedDirs.has(id);
+                      const isSelected = selectedIds.has(id);
+                      const isActive = activeNodeId === id;
+                      const isHit = Boolean(searchResult.query && searchResult.matchIds.has(id));
+                      return (
+                        <div
+                          key={id}
+                          ref={(el) => {
+                            if (el) treeRowRefs.current.set(id, el);
+                            else treeRowRefs.current.delete(id);
                           }}
-                          onClick={() => {
+                          onContextMenu={(e) => {
+                            e.preventDefault();
                             setActiveNodeId(id);
-                            if (node.parent !== null) toggleSelectId(id);
+                            setContextMenu({ x: e.clientX, y: e.clientY, nodeId: id });
                           }}
-                          title={
-                            node.isDir
-                              ? `${node.name} — double-click to zoom in`
-                              : node.name
-                          }
-                          className={`text-left text-xs truncate cursor-pointer ${
-                            isActive || node.isDir ? 'text-white font-medium' : 'text-neutral-300'
+                          className={`flex items-center justify-between gap-2 px-3 sm:px-4 py-1.5 transition-colors duration-100 ${
+                            isActive
+                              ? 'bg-neutral-900 border-l-2 border-l-white'
+                              : 'hover:bg-neutral-950'
                           }`}
                         >
-                          {node.name}
-                        </button>
-                      </div>
+                          <div
+                            className="flex items-center gap-2 min-w-0"
+                            style={{ paddingLeft: `${Math.min(depth * 12, 72)}px` }}
+                          >
+                            {node.parent !== null ? (
+                              <span className="relative inline-flex items-center justify-center h-3.5 w-3.5 shrink-0">
+                                <input
+                                  type="checkbox"
+                                  checked={isSelected}
+                                  onChange={() => {
+                                    toggleSelectId(id);
+                                    setActiveNodeId(id);
+                                  }}
+                                  aria-label={`Select ${node.name}`}
+                                  className="peer appearance-none h-3.5 w-3.5 border border-neutral-600 bg-black checked:border-white hover:border-neutral-300 cursor-pointer"
+                                />
+                                <svg
+                                  viewBox="0 0 12 12"
+                                  fill="none"
+                                  aria-hidden="true"
+                                  className="pointer-events-none absolute h-2.5 w-2.5 text-white opacity-0 peer-checked:opacity-100"
+                                >
+                                  <path
+                                    d="M2 6.2L4.7 8.9L10 3.2"
+                                    stroke="currentColor"
+                                    strokeWidth="1.6"
+                                    strokeLinecap="square"
+                                  />
+                                </svg>
+                              </span>
+                            ) : (
+                              <span className="w-3.5 shrink-0" />
+                            )}
 
-                      <span className="font-code text-[11px] text-neutral-400 tabular-nums whitespace-nowrap shrink-0">
-                        {formatBytes(node.size)} ({pct}%)
-                      </span>
-                    </div>
-                  );
-                })}
+                            {node.isDir ? (
+                              <button
+                                type="button"
+                                onClick={() => toggleExpandDir(id)}
+                                className="font-code text-[11px] text-neutral-400 hover:text-white cursor-pointer shrink-0"
+                              >
+                                {isExpanded ? '[-]' : '[+]'}
+                              </button>
+                            ) : (
+                              <span className="w-4 shrink-0" />
+                            )}
+
+                            <button
+                              type="button"
+                              onDoubleClick={() => {
+                                if (node.isDir) {
+                                  setZoomNodeId(id);
+                                  setExpandedDirs((prev) => new Set(prev).add(id));
+                                  setActiveNodeId(id);
+                                }
+                              }}
+                              onClick={() => {
+                                setActiveNodeId(id);
+                                if (node.parent !== null) toggleSelectId(id);
+                              }}
+                              title={
+                                node.isDir
+                                  ? `${node.name} — double-click to zoom in`
+                                  : node.name
+                              }
+                              className={`text-left text-xs truncate cursor-pointer ${
+                                isHit || isActive
+                                  ? 'text-white font-medium'
+                                  : searchResult.query
+                                    ? 'text-neutral-500'
+                                    : node.isDir
+                                      ? 'text-white font-medium'
+                                      : 'text-neutral-300'
+                              }`}
+                            >
+                              {node.name}
+                            </button>
+                          </div>
+
+                          <span className="font-code text-[11px] text-neutral-400 tabular-nums whitespace-nowrap shrink-0">
+                            {formatBytes(node.size)} ({pct}%)
+                          </span>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
               </div>
 
               <div
@@ -1024,13 +1269,72 @@ export default function App() {
                 <div ref={canvasWrapRef} className="relative flex-none md:flex-1 h-[320px] sm:h-[380px] md:h-auto min-h-[280px] md:min-h-0 p-1.5">
                   <canvas
                     ref={canvasRef}
-                    className="w-full h-full block cursor-pointer"
-                    onMouseMove={(e) => {
+                    className={`w-full h-full block touch-none ${
+                      cam.zoom > 1 ? (isPanning ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-pointer'
+                    }`}
+                    onPointerDown={(e) => {
+                      if (e.button !== 0 || cam.zoom <= 1) {
+                        panStateRef.current.active = false;
+                        panStateRef.current.moved = false;
+                        return;
+                      }
+                      panStateRef.current = {
+                        active: true,
+                        pointerId: e.pointerId,
+                        startX: e.clientX,
+                        startY: e.clientY,
+                        originPanX: cam.panX,
+                        originPanY: cam.panY,
+                        moved: false,
+                      };
+                      setIsPanning(true);
+                      e.currentTarget.setPointerCapture(e.pointerId);
+                    }}
+                    onPointerMove={(e) => {
+                      if (panStateRef.current.active && e.pointerId === panStateRef.current.pointerId) {
+                        const dx = e.clientX - panStateRef.current.startX;
+                        const dy = e.clientY - panStateRef.current.startY;
+                        if (Math.abs(dx) > 4 || Math.abs(dy) > 4) {
+                          panStateRef.current.moved = true;
+                        }
+                        const clamped = clampCamPan(
+                          panStateRef.current.originPanX + dx,
+                          panStateRef.current.originPanY + dy,
+                          canvasSize.width,
+                          canvasSize.height,
+                          cam.zoom
+                        );
+                        setCam((prev) => ({
+                          ...prev,
+                          panX: clamped.panX,
+                          panY: clamped.panY,
+                        }));
+                        return;
+                      }
                       const tile = findTileAt(e.clientX, e.clientY);
                       setHoveredTile((prev) => (prev?.nodeId === tile?.nodeId ? prev : tile));
                     }}
-                    onMouseLeave={() => setHoveredTile(null)}
+                    onPointerUp={(e) => {
+                      if (panStateRef.current.active && e.pointerId === panStateRef.current.pointerId) {
+                        panStateRef.current.active = false;
+                        setIsPanning(false);
+                        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                          e.currentTarget.releasePointerCapture(e.pointerId);
+                        }
+                      }
+                    }}
+                    onPointerCancel={() => {
+                      panStateRef.current.active = false;
+                      setIsPanning(false);
+                    }}
+                    onMouseLeave={() => {
+                      if (!panStateRef.current.active) setHoveredTile(null);
+                    }}
                     onClick={(e) => {
+                      if (panStateRef.current.moved) {
+                        panStateRef.current.moved = false;
+                        return;
+                      }
                       const tile = findTileAt(e.clientX, e.clientY);
                       if (!tile) return;
                       const node = report.nodes[tile.nodeId];
@@ -1063,17 +1367,17 @@ export default function App() {
                   />
                 </div>
 
-                <div className="px-3 py-1.5 border-t border-neutral-900 flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between gap-1.5 sm:gap-2 text-[11px] font-code text-neutral-400 shrink-0">
-                  <span className="truncate text-neutral-200 max-w-full sm:max-w-[60%]">
+                <div className="px-3 py-1.5 border-t border-neutral-900 flex flex-col xl:flex-row xl:items-center xl:justify-between gap-1 xl:gap-3 text-[11px] font-code text-neutral-400 shrink-0">
+                  <span className="block truncate whitespace-nowrap text-neutral-200 min-w-0 xl:flex-1 h-4 leading-4">
                     {hoveredNode && hoveredTile
                       ? `${getNodeRelPath(report.nodes, hoveredNode.id) || hoveredNode.name} · ${formatBytes(hoveredNode.size)} · ${
                           hoveredNode.isDir ? 'Folder' : categoryLabel(hoveredNode.ext)
                         }`
-                      : 'Click tile to select · Right-click for menu · Double-click folder to zoom'}
+                      : 'Click tile to select · Scroll to zoom · Drag to pan · Double-click folder'}
                   </span>
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <div className="flex flex-wrap xl:flex-nowrap items-center gap-x-2.5 gap-y-0.5 shrink-0">
                     {CATEGORY_LEGEND.map((c) => (
-                      <span key={c.label} className="inline-flex items-center gap-1.5">
+                      <span key={c.label} className="inline-flex items-center gap-1.5 whitespace-nowrap">
                         <span
                           aria-hidden="true"
                           className="inline-block w-2 h-2 shrink-0"

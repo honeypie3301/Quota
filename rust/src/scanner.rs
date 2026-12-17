@@ -174,6 +174,20 @@ pub fn is_protected_system_path(path: &Path) -> Option<&'static str> {
     None
 }
 
+#[inline]
+fn u16_to_boxed_str(slice: &[u16]) -> Box<str> {
+    if slice.iter().all(|&c| c < 0x80) {
+        let mut bytes = Vec::with_capacity(slice.len());
+        for &c in slice {
+            bytes.push(c as u8);
+        }
+        // SAFETY: every byte < 0x80 is valid UTF-8, and len == capacity avoids shrink_to_fit realloc.
+        unsafe { String::from_utf8_unchecked(bytes) }.into_boxed_str()
+    } else {
+        String::from_utf16_lossy(slice).into_boxed_str()
+    }
+}
+
 struct RawFile {
     name: Box<str>,
     size: u64,
@@ -188,7 +202,7 @@ struct RawDirTree {
 
 #[cfg(windows)]
 mod win_fast {
-    use super::RawFile;
+    use super::{u16_to_boxed_str, RawFile};
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
 
@@ -233,6 +247,12 @@ mod win_fast {
         ) -> isize;
         fn FindNextFileW(h_find_file: isize, lp_find_file_data: *mut Win32FindDataW) -> i32;
         fn FindClose(h_find_file: isize) -> i32;
+        fn GetFullPathNameW(
+            lp_file_name: *const u16,
+            n_buffer_length: u32,
+            lp_buffer: *mut u16,
+            lp_file_part: *mut *mut u16,
+        ) -> u32;
         fn GetLogicalDrives() -> u32;
         fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
         fn GetDiskFreeSpaceExW(
@@ -248,6 +268,59 @@ mod win_fast {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect()
+    }
+
+    pub fn root_to_extended_wide(path: &Path) -> Vec<u16> {
+        let mut src: Vec<u16> = path.as_os_str().encode_wide().collect();
+        src.push(0);
+        let mut buf = vec![0u16; 1024];
+        let len = unsafe {
+            GetFullPathNameW(
+                src.as_ptr(),
+                buf.len() as u32,
+                buf.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        } as usize;
+        let full: &[u16] = if len > 0 && len < buf.len() {
+            &buf[..len]
+        } else {
+            &src[..src.len().saturating_sub(1)]
+        };
+
+        let mut out = Vec::with_capacity(full.len() + 12);
+        let has_ext = full.len() >= 4
+            && full[0] == b'\\' as u16
+            && full[1] == b'\\' as u16
+            && full[2] == b'?' as u16
+            && full[3] == b'\\' as u16;
+        if has_ext {
+            out.extend_from_slice(full);
+        } else if full.len() >= 2 && full[0] == b'\\' as u16 && full[1] == b'\\' as u16 {
+            out.extend_from_slice(&[
+                b'\\' as u16,
+                b'\\' as u16,
+                b'?' as u16,
+                b'\\' as u16,
+                b'U' as u16,
+                b'N' as u16,
+                b'C' as u16,
+                b'\\' as u16,
+            ]);
+            out.extend_from_slice(&full[2..]);
+        } else {
+            out.extend_from_slice(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]);
+            out.extend_from_slice(full);
+        }
+        for u in &mut out {
+            if *u == b'/' as u16 {
+                *u = b'\\' as u16;
+            }
+        }
+        if out.last().copied() != Some(b'\\' as u16) {
+            out.push(b'\\' as u16);
+        }
+        out
     }
 
     pub fn list_drives() -> Vec<super::DriveInfo> {
@@ -288,22 +361,17 @@ mod win_fast {
             || (slice.len() == 2 && slice[0] == 46 && slice[1] == 46)
     }
 
-    pub fn read_dir_fast(path: &Path) -> Result<(Vec<RawFile>, Vec<Box<str>>, u64), ()> {
-        let raw_os = path.as_os_str();
-        let mut wide: Vec<u16> = Vec::with_capacity(raw_os.len() + 8);
-        wide.extend(raw_os.encode_wide());
-        if let Some(&last) = wide.last() {
-            if last != (b'\\' as u16) && last != (b'/' as u16) {
-                wide.push(b'\\' as u16);
-            }
-        }
-        wide.push(b'*' as u16);
-        wide.push(0);
+    pub fn read_dir_fast_wide(
+        dir_wide_slash: &mut Vec<u16>,
+    ) -> Result<(Vec<RawFile>, Vec<(Box<str>, Vec<u16>)>, u64), ()> {
+        let base_len = dir_wide_slash.len();
+        dir_wide_slash.push(b'*' as u16);
+        dir_wide_slash.push(0);
 
         let mut data = std::mem::MaybeUninit::<Win32FindDataW>::uninit();
         let handle = unsafe {
             FindFirstFileExW(
-                wide.as_ptr(),
+                dir_wide_slash.as_ptr(),
                 FIND_EX_INFO_BASIC,
                 data.as_mut_ptr(),
                 FIND_EX_SEARCH_NAME_MATCH,
@@ -311,6 +379,8 @@ mod win_fast {
                 FIND_FIRST_EX_LARGE_FETCH,
             )
         };
+        dir_wide_slash.truncate(base_len);
+
         if handle == INVALID_HANDLE_VALUE {
             return Err(());
         }
@@ -330,9 +400,13 @@ mod win_fast {
                 if (fd.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
                     skipped += 1;
                 } else {
-                    let name = String::from_utf16_lossy(name_u16).into_boxed_str();
+                    let name = u16_to_boxed_str(name_u16);
                     if (fd.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                        dirs.push(name);
+                        let mut child_wide = Vec::with_capacity(base_len + len + 1);
+                        child_wide.extend_from_slice(dir_wide_slash);
+                        child_wide.extend_from_slice(name_u16);
+                        child_wide.push(b'\\' as u16);
+                        dirs.push((name, child_wide));
                     } else {
                         let size = ((fd.file_size_high as u64) << 32) | (fd.file_size_low as u64);
                         files.push(RawFile { name, size });
@@ -546,20 +620,20 @@ mod ntfs_mft {
         has_data: bool,
     }
 
-    fn parse_mft_record(mut raw: Vec<u8>, record_num: u64, sector_size: usize) -> Option<ParsedRecord> {
-        if !apply_usa_fixup(&mut raw, sector_size) {
+    fn parse_mft_record(raw: &mut [u8], record_num: u64, sector_size: usize) -> Option<ParsedRecord> {
+        if !apply_usa_fixup(raw, sector_size) {
             return None;
         }
-        let flags = u16_le(&raw, 22);
+        let flags = u16_le(raw, 22);
         if (flags & 0x0001) == 0 {
             return None;
         }
         let is_dir_flag = (flags & 0x0002) != 0;
-        let first_attr = u16_le(&raw, 20) as usize;
+        let first_attr = u16_le(raw, 20) as usize;
         if first_attr < 42 || first_attr >= raw.len() {
             return None;
         }
-        let base_raw = u64_le(&raw, 32);
+        let base_raw = u64_le(raw, 32);
         let base_record = base_raw & 0x0000_FFFF_FFFF_FFFF;
 
         let mut offset = first_attr;
@@ -570,13 +644,14 @@ mod ntfs_mft {
         let mut is_dir = is_dir_flag;
         let mut data_size = 0u64;
         let mut has_data = false;
+        let mut utf16_stack = [0u16; 260];
 
         while offset + 8 <= raw.len() {
-            let attr_type = u32_le(&raw, offset);
+            let attr_type = u32_le(raw, offset);
             if attr_type == 0xFFFF_FFFF {
                 break;
             }
-            let attr_len = u32_le(&raw, offset + 4) as usize;
+            let attr_len = u32_le(raw, offset + 4) as usize;
             if attr_len < 16 || offset + attr_len > raw.len() {
                 break;
             }
@@ -585,8 +660,8 @@ mod ntfs_mft {
             let name_len = raw[offset + 9];
 
             if attr_type == 0x30 && form == 0 && offset + 24 <= raw.len() {
-                let val_len = u32_le(&raw, offset + 16) as usize;
-                let val_off = u16_le(&raw, offset + 20) as usize;
+                let val_len = u32_le(raw, offset + 16) as usize;
+                let val_off = u16_le(raw, offset + 20) as usize;
                 let abs_off = offset + val_off;
                 if val_len >= 66 && abs_off + val_len <= offset + attr_len {
                     let fn_data = &raw[abs_off..abs_off + val_len];
@@ -600,34 +675,33 @@ mod ntfs_mft {
                     if (fn_attrs & 0x1000_0000) != 0 {
                         is_dir = true;
                     }
-                    // Prefer Win32+DOS (3) or Win32 (1) or POSIX (0) over 8.3 DOS (2)
                     let rank = match ns {
                         3 => 4,
                         1 => 3,
                         0 => 2,
                         _ => 1,
                     };
-                    if rank > best_ns && 66 + fn_chars * 2 <= val_len {
-                        let utf16: Vec<u16> = fn_data[66..66 + fn_chars * 2]
-                            .chunks_exact(2)
-                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                            .collect();
-                        best_name = String::from_utf16_lossy(&utf16).into_boxed_str();
+                    if rank > best_ns && fn_chars <= 255 && 66 + fn_chars * 2 <= val_len {
+                        let slice = &fn_data[66..66 + fn_chars * 2];
+                        for (i, c) in slice.chunks_exact(2).enumerate() {
+                            utf16_stack[i] = u16::from_le_bytes([c[0], c[1]]);
+                        }
+                        best_name = super::u16_to_boxed_str(&utf16_stack[..fn_chars]);
                         best_parent = parent_ref;
                         best_ns = rank;
                     }
                 }
             } else if attr_type == 0x80 && name_len == 0 {
                 if form == 0 && offset + 22 <= raw.len() {
-                    let vlen = u32_le(&raw, offset + 16) as u64;
+                    let vlen = u32_le(raw, offset + 16) as u64;
                     if !has_data || vlen > data_size {
                         data_size = vlen;
                         has_data = true;
                     }
                 } else if form == 1 && offset + 56 <= raw.len() {
-                    let lowest_vcn = u64_le(&raw, offset + 16);
+                    let lowest_vcn = u64_le(raw, offset + 16);
                     if lowest_vcn == 0 {
-                        let fsize = u64_le(&raw, offset + 48);
+                        let fsize = u64_le(raw, offset + 48);
                         if !has_data || fsize > data_size {
                             data_size = fsize;
                             has_data = true;
@@ -857,7 +931,7 @@ mod ntfs_mft {
                 let valid_len = to_read.min(rem);
                 buf.truncate(valid_len);
 
-                let combined = if carry.is_empty() {
+                let mut combined = if carry.is_empty() {
                     buf
                 } else {
                     let mut c = Vec::with_capacity(carry.len() + buf.len());
@@ -874,12 +948,10 @@ mod ntfs_mft {
                 }
 
                 let start_rec_idx = rec_index;
-                let parsed: Vec<Option<ParsedRecord>> = (0..full_recs)
-                    .into_par_iter()
-                    .map(|i| {
-                        let slice = combined[i * rec_size..(i + 1) * rec_size].to_vec();
-                        parse_mft_record(slice, start_rec_idx + i as u64, sector_size)
-                    })
+                let parsed: Vec<Option<ParsedRecord>> = combined[..tail_start]
+                    .par_chunks_exact_mut(rec_size)
+                    .enumerate()
+                    .map(|(i, rec)| parse_mft_record(rec, start_rec_idx + i as u64, sector_size))
                     .collect();
 
                 rec_index += full_recs as u64;
@@ -1054,6 +1126,7 @@ mod ntfs_mft {
 mod win_fast {
     use super::RawFile;
     use std::fs;
+    use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
     pub fn list_drives() -> Vec<super::DriveInfo> {
@@ -1064,7 +1137,15 @@ mod win_fast {
         }]
     }
 
-    pub fn read_dir_fast(path: &Path) -> Result<(Vec<RawFile>, Vec<Box<str>>, u64), ()> {
+    pub fn root_to_extended_wide(path: &Path) -> Vec<u16> {
+        path.to_string_lossy().encode_utf16().collect()
+    }
+
+    pub fn read_dir_fast_wide(
+        dir_wide_slash: &mut Vec<u16>,
+    ) -> Result<(Vec<RawFile>, Vec<(Box<str>, Vec<u16>)>, u64), ()> {
+        let s = String::from_utf16_lossy(dir_wide_slash);
+        let path = Path::new(&s);
         let Ok(rd) = fs::read_dir(path) else {
             return Err(());
         };
@@ -1086,7 +1167,10 @@ mod win_fast {
             }
             let name = entry.file_name().to_string_lossy().into_owned().into_boxed_str();
             if meta.is_dir() {
-                dirs.push(name);
+                let mut child_wide: Vec<u16> = entry.path().to_string_lossy().encode_utf16().collect();
+                child_wide.push(b'/' as u16);
+                let _ = OsStrExt::as_bytes;
+                dirs.push((name, child_wide));
             } else {
                 files.push(RawFile { name, size: meta.len() });
             }
@@ -1099,7 +1183,11 @@ pub fn list_drives() -> Vec<DriveInfo> {
     win_fast::list_drives()
 }
 
-fn scan_dir_recursive(path: &Path, name: Box<str>, counters: &ScanCounters) -> RawDirTree {
+fn scan_dir_recursive_wide(
+    mut dir_wide_slash: Vec<u16>,
+    name: Box<str>,
+    counters: &ScanCounters,
+) -> RawDirTree {
     if counters.is_cancelled() {
         return RawDirTree {
             name,
@@ -1109,7 +1197,7 @@ fn scan_dir_recursive(path: &Path, name: Box<str>, counters: &ScanCounters) -> R
         };
     }
 
-    let Ok((files, dir_names, skipped)) = win_fast::read_dir_fast(path) else {
+    let Ok((files, dir_entries, skipped)) = win_fast::read_dir_fast_wide(&mut dir_wide_slash) else {
         return RawDirTree {
             name,
             files: Vec::new(),
@@ -1117,6 +1205,7 @@ fn scan_dir_recursive(path: &Path, name: Box<str>, counters: &ScanCounters) -> R
             skipped: 1,
         };
     };
+    drop(dir_wide_slash);
 
     let dir_bytes: u64 = files.iter().map(|f| f.size).sum();
     counters.dirs.fetch_add(1, Ordering::Relaxed);
@@ -1125,37 +1214,15 @@ fn scan_dir_recursive(path: &Path, name: Box<str>, counters: &ScanCounters) -> R
         counters.bytes.fetch_add(dir_bytes, Ordering::Relaxed);
     }
 
-    let subdirs: Vec<RawDirTree> = if dir_names.len() > 1 {
-        dir_names
+    let subdirs: Vec<RawDirTree> = if dir_entries.len() > 1 {
+        dir_entries
             .into_par_iter()
-            .map(|sub_name| {
-                if counters.is_cancelled() {
-                    return RawDirTree {
-                        name: sub_name,
-                        files: Vec::new(),
-                        subdirs: Vec::new(),
-                        skipped: 0,
-                    };
-                }
-                let sub_path = path.join(sub_name.as_ref());
-                scan_dir_recursive(&sub_path, sub_name, counters)
-            })
+            .map(|(sub_name, sub_wide)| scan_dir_recursive_wide(sub_wide, sub_name, counters))
             .collect()
     } else {
-        dir_names
+        dir_entries
             .into_iter()
-            .map(|sub_name| {
-                if counters.is_cancelled() {
-                    return RawDirTree {
-                        name: sub_name,
-                        files: Vec::new(),
-                        subdirs: Vec::new(),
-                        skipped: 0,
-                    };
-                }
-                let sub_path = path.join(sub_name.as_ref());
-                scan_dir_recursive(&sub_path, sub_name, counters)
-            })
+            .map(|(sub_name, sub_wide)| scan_dir_recursive_wide(sub_wide, sub_name, counters))
             .collect()
     };
 
@@ -1227,18 +1294,84 @@ fn flatten_tree(
 }
 
 pub fn compute_extension_stats(nodes: &[FsNode], file_ids: &[u32]) -> Vec<ExtensionStat> {
-    let mut map: HashMap<String, (u32, u64)> = HashMap::with_capacity(128);
-    for &fid in file_ids {
-        let Some(node) = nodes.get(fid as usize) else {
-            continue;
-        };
-        let ext = node.ext().to_ascii_lowercase();
-        let entry = map.entry(ext).or_insert((0, 0));
-        entry.0 = entry.0.saturating_add(1);
-        entry.1 += node.size;
-    }
+    let merged: HashMap<String, (u32, u64)> = if file_ids.len() >= 8192 {
+        file_ids
+            .par_chunks(16_384)
+            .map(|chunk| {
+                let mut local: HashMap<String, (u32, u64)> = HashMap::with_capacity(128);
+                let mut lower_buf = [0u8; 32];
+                for &fid in chunk {
+                    let Some(node) = nodes.get(fid as usize) else {
+                        continue;
+                    };
+                    if node.parent == NO_PARENT {
+                        continue;
+                    }
+                    let raw_ext = node.ext();
+                    if raw_ext.len() <= 32 && raw_ext.is_ascii() {
+                        for (i, &b) in raw_ext.as_bytes().iter().enumerate() {
+                            lower_buf[i] = b.to_ascii_lowercase();
+                        }
+                        let key = unsafe { std::str::from_utf8_unchecked(&lower_buf[..raw_ext.len()]) };
+                        if let Some(entry) = local.get_mut(key) {
+                            entry.0 = entry.0.saturating_add(1);
+                            entry.1 += node.size;
+                        } else {
+                            local.insert(key.to_owned(), (1, node.size));
+                        }
+                    } else {
+                        let key = raw_ext.to_ascii_lowercase();
+                        let entry = local.entry(key).or_insert((0, 0));
+                        entry.0 = entry.0.saturating_add(1);
+                        entry.1 += node.size;
+                    }
+                }
+                local
+            })
+            .reduce(
+                || HashMap::with_capacity(128),
+                |mut a, b| {
+                    for (k, (cnt, sz)) in b {
+                        let e = a.entry(k).or_insert((0, 0));
+                        e.0 = e.0.saturating_add(cnt);
+                        e.1 += sz;
+                    }
+                    a
+                },
+            )
+    } else {
+        let mut local: HashMap<String, (u32, u64)> = HashMap::with_capacity(128);
+        let mut lower_buf = [0u8; 32];
+        for &fid in file_ids {
+            let Some(node) = nodes.get(fid as usize) else {
+                continue;
+            };
+            if node.parent == NO_PARENT {
+                continue;
+            }
+            let raw_ext = node.ext();
+            if raw_ext.len() <= 32 && raw_ext.is_ascii() {
+                for (i, &b) in raw_ext.as_bytes().iter().enumerate() {
+                    lower_buf[i] = b.to_ascii_lowercase();
+                }
+                let key = unsafe { std::str::from_utf8_unchecked(&lower_buf[..raw_ext.len()]) };
+                if let Some(entry) = local.get_mut(key) {
+                    entry.0 = entry.0.saturating_add(1);
+                    entry.1 += node.size;
+                } else {
+                    local.insert(key.to_owned(), (1, node.size));
+                }
+            } else {
+                let key = raw_ext.to_ascii_lowercase();
+                let entry = local.entry(key).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(1);
+                entry.1 += node.size;
+            }
+        }
+        local
+    };
 
-    let mut stats: Vec<ExtensionStat> = map
+    let mut stats: Vec<ExtensionStat> = merged
         .into_iter()
         .map(|(ext, (file_count, total_bytes))| {
             let category = category_name(&ext);
@@ -1273,14 +1406,14 @@ pub fn scan_path(root: &Path, counters: &ScanCounters) -> ScanReport {
             counters.dirs.store(0, Ordering::Relaxed);
             counters.bytes.store(0, Ordering::Relaxed);
 
-            // Higher thread count saturates NVMe / NTFS metadata queue depth
             let threads = std::thread::available_parallelism()
                 .map(|n| (n.get() * 2).clamp(8, 32))
-                .unwrap_or(12);
+                .unwrap_or(16);
 
+            let wide_root = win_fast::root_to_extended_wide(root);
             let raw = match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
-                Ok(pool) => pool.install(|| scan_dir_recursive(root, root_name, counters)),
-                Err(_) => scan_dir_recursive(root, root_name, counters),
+                Ok(pool) => pool.install(|| scan_dir_recursive_wide(wide_root, root_name, counters)),
+                Err(_) => scan_dir_recursive_wide(wide_root, root_name, counters),
             };
 
             let estimated_nodes = (counters.files.load(Ordering::Relaxed)
@@ -1314,7 +1447,14 @@ pub fn scan_path(root: &Path, counters: &ScanCounters) -> ScanReport {
         };
     }
 
-    file_ids.par_sort_unstable_by(|&a, &b| nodes[b as usize].size.cmp(&nodes[a as usize].size));
+    // Sort compact (size, id) pairs so Rayon avoids random cache misses into nodes
+    let mut pairs: Vec<(u64, u32)> = file_ids
+        .par_iter()
+        .map(|&id| (nodes[id as usize].size, id))
+        .collect();
+    pairs.par_sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    file_ids = pairs.into_iter().map(|(_, id)| id).collect();
+
     let extensions = compute_extension_stats(&nodes, &file_ids);
     nodes.shrink_to_fit();
     file_ids.shrink_to_fit();
@@ -1338,15 +1478,562 @@ pub fn scan_path(root: &Path, counters: &ScanCounters) -> ScanReport {
     }
 }
 
+fn rel_components_from_root(root: &Path, full: &Path) -> Option<Vec<String>> {
+    if let Ok(rel) = full.strip_prefix(root) {
+        let comps: Vec<String> = rel
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        return Some(comps);
+    }
+    let root_s = root
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_string();
+    let full_s = full.to_string_lossy().replace('/', "\\");
+    if full_s.len() <= root_s.len() {
+        return None;
+    }
+    let (prefix, rest) = full_s.split_at(root_s.len());
+    if !prefix.eq_ignore_ascii_case(&root_s) || !rest.starts_with('\\') {
+        return None;
+    }
+    let comps: Vec<String> = rest[1..]
+        .split('\\')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+    Some(comps)
+}
+
+impl ScanReport {
+    fn find_child(&self, dir_id: u32, name: &str) -> Option<u32> {
+        let dir = self.nodes.get(dir_id as usize)?;
+        for &cid in dir.children.iter() {
+            if let Some(child) = self.nodes.get(cid as usize) {
+                if child.name.eq_ignore_ascii_case(name) {
+                    return Some(cid);
+                }
+            }
+        }
+        None
+    }
+
+    fn sort_dir_children(&mut self, dir_id: u32) {
+        let mut kids = std::mem::take(&mut self.nodes[dir_id as usize].children).into_vec();
+        kids.sort_unstable_by(|&a, &b| self.nodes[b as usize].size.cmp(&self.nodes[a as usize].size));
+        self.nodes[dir_id as usize].children = kids.into_boxed_slice();
+    }
+
+    fn propagate_delta_up(&mut self, start_dir: u32, size_delta: i64, file_delta: i64, dir_delta: i64) {
+        let mut cur = start_dir;
+        loop {
+            let Some(node) = self.nodes.get_mut(cur as usize) else {
+                break;
+            };
+            if size_delta >= 0 {
+                node.size = node.size.saturating_add(size_delta as u64);
+            } else {
+                node.size = node.size.saturating_sub(size_delta.unsigned_abs());
+            }
+            if file_delta >= 0 {
+                node.file_count = node.file_count.saturating_add(file_delta as u32);
+            } else {
+                node.file_count = node.file_count.saturating_sub(file_delta.unsigned_abs() as u32);
+            }
+            if dir_delta >= 0 {
+                node.dir_count = node.dir_count.saturating_add(dir_delta as u32);
+            } else {
+                node.dir_count = node.dir_count.saturating_sub(dir_delta.unsigned_abs() as u32);
+            }
+            let parent = node.parent;
+            self.sort_dir_children(cur);
+            if parent == NO_PARENT {
+                break;
+            }
+            cur = parent;
+        }
+        if let Some(root_node) = self.nodes.first() {
+            self.total_bytes = root_node.size;
+            self.total_files = root_node.file_count as u64;
+            self.total_dirs = root_node.dir_count as u64;
+        }
+    }
+
+    fn tombstone_subtree(&mut self, root_id: u32) {
+        let mut stack = vec![root_id];
+        while let Some(id) = stack.pop() {
+            if let Some(node) = self.nodes.get_mut(id as usize) {
+                for &cid in node.children.iter() {
+                    stack.push(cid);
+                }
+                node.parent = NO_PARENT;
+                node.size = 0;
+                node.file_count = 0;
+                node.dir_count = 0;
+                node.children = Box::default();
+            }
+        }
+    }
+
+    fn remove_node_id(&mut self, target_id: u32) -> bool {
+        let Some(node) = self.nodes.get(target_id as usize) else {
+            return false;
+        };
+        let parent = node.parent;
+        if parent == NO_PARENT {
+            return false;
+        }
+        let rm_size = node.size as i64;
+        let rm_files = node.file_count as i64;
+        let rm_dirs = node.dir_count as i64 + if node.is_dir { 1 } else { 0 };
+
+        let mut kids = std::mem::take(&mut self.nodes[parent as usize].children).into_vec();
+        let before = kids.len();
+        kids.retain(|&c| c != target_id);
+        self.nodes[parent as usize].children = kids.into_boxed_slice();
+        if before == self.nodes[parent as usize].children.len() {
+            return false;
+        }
+
+        self.tombstone_subtree(target_id);
+        self.propagate_delta_up(parent, -rm_size, -rm_files, -rm_dirs);
+        true
+    }
+
+    pub fn remove_paths(&mut self, paths: &[PathBuf]) -> bool {
+        if self.nodes.is_empty() || paths.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for full in paths {
+            let Some(comps) = rel_components_from_root(&self.root, full) else {
+                continue;
+            };
+            if comps.is_empty() {
+                continue;
+            }
+            let mut cur = 0u32;
+            let mut found = true;
+            for name in comps {
+                if let Some(next) = self.find_child(cur, &name) {
+                    cur = next;
+                } else {
+                    found = false;
+                    break;
+                }
+            }
+            if found && self.remove_node_id(cur) {
+                changed = true;
+            }
+        }
+        if changed {
+            let nodes_ref = &self.nodes;
+            self.largest_files
+                .retain(|&fid| nodes_ref.get(fid as usize).is_some_and(|n| n.parent != NO_PARENT));
+            self.extensions = compute_extension_stats(&self.nodes, &self.largest_files);
+        }
+        changed
+    }
+
+    pub fn apply_fs_changes(&mut self, paths: &[PathBuf]) -> bool {
+        if self.nodes.is_empty() || paths.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let mut top_dirty = false;
+
+        for full in paths {
+            let Some(comps) = rel_components_from_root(&self.root, full) else {
+                continue;
+            };
+            if comps.is_empty() {
+                continue;
+            }
+            let meta_res = std::fs::symlink_metadata(full);
+
+            let mut cur = 0u32;
+            let mut missing_parent = false;
+            for dir_name in &comps[..comps.len() - 1] {
+                if let Some(next) = self.find_child(cur, dir_name) {
+                    cur = next;
+                } else if meta_res.is_ok() {
+                    let new_dir_id = self.nodes.len() as u32;
+                    self.nodes.push(FsNode {
+                        parent: cur,
+                        is_dir: true,
+                        name: dir_name.clone().into_boxed_str(),
+                        size: 0,
+                        file_count: 0,
+                        dir_count: 0,
+                        children: Box::default(),
+                    });
+                    let mut kids = std::mem::take(&mut self.nodes[cur as usize].children).into_vec();
+                    kids.push(new_dir_id);
+                    self.nodes[cur as usize].children = kids.into_boxed_slice();
+                    self.propagate_delta_up(cur, 0, 0, 1);
+                    cur = new_dir_id;
+                    changed = true;
+                } else {
+                    missing_parent = true;
+                    break;
+                }
+            }
+            if missing_parent {
+                continue;
+            }
+
+            let leaf_name = &comps[comps.len() - 1];
+            let existing = self.find_child(cur, leaf_name);
+
+            match meta_res {
+                Err(_) => {
+                    if let Some(nid) = existing {
+                        if self.remove_node_id(nid) {
+                            changed = true;
+                            top_dirty = true;
+                        }
+                    }
+                }
+                Ok(meta) if !meta.file_type().is_symlink() => {
+                    if meta.is_dir() {
+                        if existing.is_none() {
+                            let new_dir_id = self.nodes.len() as u32;
+                            self.nodes.push(FsNode {
+                                parent: cur,
+                                is_dir: true,
+                                name: leaf_name.clone().into_boxed_str(),
+                                size: 0,
+                                file_count: 0,
+                                dir_count: 0,
+                                children: Box::default(),
+                            });
+                            let mut kids =
+                                std::mem::take(&mut self.nodes[cur as usize].children).into_vec();
+                            kids.push(new_dir_id);
+                            self.nodes[cur as usize].children = kids.into_boxed_slice();
+                            self.propagate_delta_up(cur, 0, 0, 1);
+                            changed = true;
+                        }
+                    } else {
+                        let new_size = meta.len();
+                        if let Some(fid) = existing {
+                            if !self.nodes[fid as usize].is_dir {
+                                let old_size = self.nodes[fid as usize].size;
+                                if new_size != old_size {
+                                    self.nodes[fid as usize].size = new_size;
+                                    let delta = new_size as i64 - old_size as i64;
+                                    self.propagate_delta_up(cur, delta, 0, 0);
+                                    changed = true;
+                                    if new_size >= 262_144 || old_size >= 262_144 {
+                                        top_dirty = true;
+                                    }
+                                }
+                            }
+                        } else {
+                            let new_id = self.nodes.len() as u32;
+                            self.nodes.push(FsNode {
+                                parent: cur,
+                                is_dir: false,
+                                name: leaf_name.clone().into_boxed_str(),
+                                size: new_size,
+                                file_count: 1,
+                                dir_count: 0,
+                                children: Box::default(),
+                            });
+                            let mut kids =
+                                std::mem::take(&mut self.nodes[cur as usize].children).into_vec();
+                            kids.push(new_id);
+                            self.nodes[cur as usize].children = kids.into_boxed_slice();
+                            self.largest_files.push(new_id);
+                            self.propagate_delta_up(cur, new_size as i64, 1, 0);
+                            changed = true;
+                            if new_size >= 262_144 || self.largest_files.len() < 1000 {
+                                top_dirty = true;
+                            }
+                        }
+                    }
+                }
+                Ok(_) => {}
+            }
+        }
+
+        if top_dirty {
+            let nodes_ref = &self.nodes;
+            self.largest_files
+                .retain(|&fid| nodes_ref.get(fid as usize).is_some_and(|n| n.parent != NO_PARENT));
+            self.largest_files
+                .sort_unstable_by(|&a, &b| nodes_ref[b as usize].size.cmp(&nodes_ref[a as usize].size));
+            self.extensions = compute_extension_stats(&self.nodes, &self.largest_files);
+        }
+        changed
+    }
+}
+
+#[cfg(windows)]
+pub mod fs_watcher {
+    use super::win_fast::to_wide;
+    use eframe::egui;
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc::{self, Receiver};
+    use std::thread::{self, JoinHandle};
+
+    const FILE_LIST_DIRECTORY: u32 = 0x0001;
+    const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const FILE_NOTIFY_CHANGE_FILE_NAME: u32 = 0x0001;
+    const FILE_NOTIFY_CHANGE_DIR_NAME: u32 = 0x0002;
+    const FILE_NOTIFY_CHANGE_SIZE: u32 = 0x0008;
+    const WAIT_OBJECT_0: u32 = 0;
+    const ERROR_IO_PENDING: u32 = 997;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: isize,
+    }
+
+    extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const std::ffi::c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: isize,
+        ) -> isize;
+        fn CreateEventW(
+            lp_event_attributes: *const std::ffi::c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> isize;
+        fn SetEvent(h_event: isize) -> i32;
+        fn ResetEvent(h_event: isize) -> i32;
+        fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+        fn WaitForMultipleObjects(
+            n_count: u32,
+            lp_handles: *const isize,
+            b_wait_all: i32,
+            dw_milliseconds: u32,
+        ) -> u32;
+        fn ReadDirectoryChangesW(
+            h_directory: isize,
+            lp_buffer: *mut u8,
+            n_buffer_length: u32,
+            b_watch_subtree: i32,
+            dw_notify_filter: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut Overlapped,
+            lp_completion_routine: *const std::ffi::c_void,
+        ) -> i32;
+        fn GetOverlappedResult(
+            h_file: isize,
+            lp_overlapped: *mut Overlapped,
+            lp_number_of_bytes_transferred: *mut u32,
+            b_wait: i32,
+        ) -> i32;
+        fn CancelIo(h_file: isize) -> i32;
+        fn GetLastError() -> u32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    pub struct FsWatcher {
+        stop_event: isize,
+        handle: Option<JoinHandle<()>>,
+        pub rx: Receiver<Vec<PathBuf>>,
+    }
+
+    impl FsWatcher {
+        pub fn start(root: PathBuf, ctx: egui::Context) -> Option<Self> {
+            let wide = to_wide(&root.to_string_lossy());
+            let dir_handle = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    FILE_LIST_DIRECTORY,
+                    FILE_SHARE_ALL,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                    0,
+                )
+            };
+            if dir_handle == -1 || dir_handle == 0 {
+                return None;
+            }
+            let stop_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if stop_event == 0 {
+                unsafe { CloseHandle(dir_handle) };
+                return None;
+            }
+            let io_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if io_event == 0 {
+                unsafe {
+                    CloseHandle(stop_event);
+                    CloseHandle(dir_handle);
+                }
+                return None;
+            }
+
+            let (tx, rx) = mpsc::channel();
+            let handle = thread::spawn(move || {
+                let mut buf = vec![0u8; 64 * 1024];
+                let mask = FILE_NOTIFY_CHANGE_FILE_NAME
+                    | FILE_NOTIFY_CHANGE_DIR_NAME
+                    | FILE_NOTIFY_CHANGE_SIZE;
+
+                loop {
+                    unsafe { ResetEvent(io_event) };
+                    let mut ov = Overlapped {
+                        internal: 0,
+                        internal_high: 0,
+                        offset: 0,
+                        offset_high: 0,
+                        h_event: io_event,
+                    };
+                    let mut dummy = 0u32;
+                    let ok = unsafe {
+                        ReadDirectoryChangesW(
+                            dir_handle,
+                            buf.as_mut_ptr(),
+                            buf.len() as u32,
+                            1,
+                            mask,
+                            &mut dummy,
+                            &mut ov,
+                            std::ptr::null(),
+                        )
+                    };
+                    if ok == 0 && unsafe { GetLastError() } != ERROR_IO_PENDING {
+                        break;
+                    }
+
+                    let handles = [stop_event, io_event];
+                    let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, u32::MAX) };
+                    if wait == WAIT_OBJECT_0 {
+                        unsafe { CancelIo(dir_handle) };
+                        break;
+                    }
+                    if wait != WAIT_OBJECT_0 + 1 {
+                        break;
+                    }
+
+                    let mut transferred = 0u32;
+                    if unsafe { GetOverlappedResult(dir_handle, &mut ov, &mut transferred, 0) } == 0 {
+                        break;
+                    }
+                    if transferred == 0 {
+                        continue;
+                    }
+
+                    let mut batch: HashSet<PathBuf> = HashSet::new();
+                    Self::parse_notify_buf(&root, &buf[..transferred as usize], &mut batch);
+
+                    // Coalesce rapid bursts over 200ms without spinning CPU
+                    if unsafe { WaitForSingleObject(stop_event, 200) } == WAIT_OBJECT_0 {
+                        break;
+                    }
+
+                    if !batch.is_empty() {
+                        let list: Vec<PathBuf> = batch.into_iter().take(512).collect();
+                        if tx.send(list).is_err() {
+                            break;
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+
+                unsafe {
+                    CloseHandle(io_event);
+                    CloseHandle(dir_handle);
+                }
+            });
+
+            Some(Self {
+                stop_event,
+                handle: Some(handle),
+                rx,
+            })
+        }
+
+        fn parse_notify_buf(root: &Path, buf: &[u8], out: &mut HashSet<PathBuf>) {
+            let mut off = 0usize;
+            while off + 12 <= buf.len() {
+                let next_off = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
+                let name_bytes = u32::from_le_bytes([buf[off + 8], buf[off + 9], buf[off + 10], buf[off + 11]]) as usize;
+                let name_start = off + 12;
+                let name_end = (name_start + name_bytes).min(buf.len());
+                if name_end > name_start {
+                    let utf16: Vec<u16> = buf[name_start..name_end]
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                    let rel = String::from_utf16_lossy(&utf16);
+                    out.insert(root.join(rel));
+                }
+                if next_off == 0 || off + next_off > buf.len() {
+                    break;
+                }
+                off += next_off;
+            }
+        }
+    }
+
+    impl Drop for FsWatcher {
+        fn drop(&mut self) {
+            unsafe {
+                SetEvent(self.stop_event);
+            }
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+            unsafe {
+                CloseHandle(self.stop_event);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub mod fs_watcher {
+    use eframe::egui;
+    use std::path::PathBuf;
+    use std::sync::mpsc::{self, Receiver};
+
+    pub struct FsWatcher {
+        pub rx: Receiver<Vec<PathBuf>>,
+    }
+
+    impl FsWatcher {
+        pub fn start(_root: PathBuf, _ctx: egui::Context) -> Option<Self> {
+            let (_tx, rx) = mpsc::channel();
+            Some(Self { rx })
+        }
+    }
+}
+
 pub struct DeleteResult {
     pub deleted_count: usize,
     pub freed_bytes: u64,
+    pub deleted_paths: Vec<PathBuf>,
     pub errors: Vec<String>,
 }
 
 pub fn delete_targets(items: &[(PathBuf, u64, bool)], permanent: bool) -> DeleteResult {
     let mut deleted_count = 0usize;
     let mut freed_bytes = 0u64;
+    let mut deleted_paths = Vec::new();
     let mut errors = Vec::new();
 
     if !permanent {
@@ -1355,6 +2042,7 @@ pub fn delete_targets(items: &[(PathBuf, u64, bool)], permanent: bool) -> Delete
                 Ok(()) => {
                     deleted_count += 1;
                     freed_bytes += *size;
+                    deleted_paths.push(path.clone());
                 }
                 Err(e) => errors.push(format!("{}: {e}", path.display())),
             }
@@ -1370,6 +2058,7 @@ pub fn delete_targets(items: &[(PathBuf, u64, bool)], permanent: bool) -> Delete
                 Ok(()) => {
                     deleted_count += 1;
                     freed_bytes += *size;
+                    deleted_paths.push(path.clone());
                 }
                 Err(e) => errors.push(format!("{}: {e}", path.display())),
             }
@@ -1379,6 +2068,7 @@ pub fn delete_targets(items: &[(PathBuf, u64, bool)], permanent: bool) -> Delete
     DeleteResult {
         deleted_count,
         freed_bytes,
+        deleted_paths,
         errors,
     }
 }
@@ -1400,4 +2090,142 @@ pub fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{:.2} TB", b / TB)
     }
+}
+
+#[cfg(windows)]
+pub fn is_elevated() -> bool {
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ELEVATION_CLASS: u32 = 20;
+
+    #[repr(C)]
+    struct TokenElevation {
+        token_is_elevated: u32,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut std::ffi::c_void,
+            desired_access: u32,
+            token_handle: *mut *mut std::ffi::c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut std::ffi::c_void,
+            token_information_class: u32,
+            token_information: *mut std::ffi::c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+    }
+
+    unsafe {
+        let mut token: *mut std::ffi::c_void = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
+            return false;
+        }
+        let mut elevation = TokenElevation {
+            token_is_elevated: 0,
+        };
+        let mut ret_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_ELEVATION_CLASS,
+            &mut elevation as *mut TokenElevation as *mut std::ffi::c_void,
+            std::mem::size_of::<TokenElevation>() as u32,
+            &mut ret_len,
+        );
+        CloseHandle(token);
+        ok != 0 && elevation.token_is_elevated != 0
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_elevated() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn quote_win_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 4);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..backslashes * 2 + 1 {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push('"');
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..backslashes * 2 {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(windows)]
+pub fn relaunch_as_admin(scan_target: Option<&str>) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let op_w: Vec<u16> = "runas\0".encode_utf16().collect();
+    let exe_w: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let params_str = match scan_target {
+        Some(t) if !t.trim().is_empty() => format!("--gui-scan {}", quote_win_arg(t.trim())),
+        _ => String::new(),
+    };
+    let params_w: Vec<u16> = params_str.encode_utf16().chain(Some(0)).collect();
+    let params_ptr = if params_str.is_empty() {
+        std::ptr::null()
+    } else {
+        params_w.as_ptr()
+    };
+
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op_w.as_ptr(),
+            exe_w.as_ptr(),
+            params_ptr,
+            std::ptr::null(),
+            1,
+        )
+    };
+    if res > 32 {
+        Ok(())
+    } else if res == 5 || res == 1223 {
+        Err("Administrator relaunch was cancelled.".to_string())
+    } else {
+        Err(format!("Administrator relaunch failed (code {res})."))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn relaunch_as_admin(_scan_target: Option<&str>) -> Result<(), String> {
+    Err("Administrator relaunch is only supported on Windows.".to_string())
 }

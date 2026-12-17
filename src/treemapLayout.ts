@@ -314,17 +314,25 @@ export function computeTreemap(
   nodes: FsNode[],
   rootId: number,
   width: number,
-  height: number
+  height: number,
+  panX = 0,
+  panY = 0,
+  zoom = 1,
+  maxDepth = 5
 ): TreemapTile[] {
   const out: TreemapTile[] = [];
   const root = nodes[rootId];
-  if (!root || root.size <= 0 || width < 4 || height < 4) return out;
+  const vw = width * zoom;
+  const vh = height * zoom;
+  if (!root || root.size <= 0 || vw < 4 || vh < 4) return out;
 
   const visit = (nodeId: number, x: number, y: number, w: number, h: number, depth: number) => {
+    if (out.length >= 4500) return;
+    if (x + w < 0 || x > width || y + h < 0 || y > height) return;
     const node = nodes[nodeId];
     if (!node || w < 3 || h < 3 || node.size <= 0) return;
 
-    if (!node.isDir || node.children.length === 0 || depth >= 5 || w < 14 || h < 14) {
+    if (!node.isDir || node.children.length === 0 || depth >= maxDepth || w < 14 || h < 14) {
       out.push({
         nodeId,
         x,
@@ -348,12 +356,13 @@ export function computeTreemap(
 
     const placed = squarify(items, x, y, w, h);
     for (const p of placed) {
+      if (p.x + p.w < 0 || p.x > width || p.y + p.h < 0 || p.y > height) continue;
       const child = nodes[p.id];
       const pad = child.isDir && p.w > 14 && p.h > 14 ? 1 : 0;
       visit(p.id, p.x + pad, p.y + pad, p.w - pad * 2, p.h - pad * 2, depth + 1);
     }
   };
 
-  visit(rootId, 0, 0, width, height, 0);
+  visit(rootId, panX, panY, vw, vh, 0);
   return out;
 }

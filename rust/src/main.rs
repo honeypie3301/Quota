@@ -27,6 +27,8 @@ struct Cli {
     duplicates: bool,
     #[arg(long, default_value_t = 1, help = "Minimum file size in MB for duplicate search")]
     min_mb: u64,
+    #[arg(long, hide = true)]
+    gui_scan: Option<PathBuf>,
 }
 
 #[cfg(windows)]
@@ -111,9 +113,10 @@ fn main() {
         ..Default::default()
     };
 
+    let initial_scan = cli.gui_scan;
     let _ = eframe::run_native(
         "Quota",
         options,
-        Box::new(|cc| Ok(Box::new(gui::QuotaApp::new(cc)))),
+        Box::new(|cc| Ok(Box::new(gui::QuotaApp::new(cc, initial_scan)))),
     );
 }

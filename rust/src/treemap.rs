@@ -224,9 +224,23 @@ pub fn category_name(ext: &str) -> &'static str {
     "Other"
 }
 
+#[allow(dead_code)]
 pub fn compute_treemap(report: &ScanReport, root_id: u32, bounds: Rect) -> Vec<TreemapTile> {
+    compute_treemap_viewport(report, root_id, bounds, bounds, 5)
+}
+
+pub fn compute_treemap_viewport(
+    report: &ScanReport,
+    root_id: u32,
+    virtual_bounds: Rect,
+    viewport_clip: Rect,
+    max_depth: usize,
+) -> Vec<TreemapTile> {
     let mut out = Vec::with_capacity(512);
-    if bounds.width() < 4.0 || bounds.height() < 4.0 {
+    if virtual_bounds.width() < 4.0
+        || virtual_bounds.height() < 4.0
+        || !virtual_bounds.intersects(viewport_clip)
+    {
         return out;
     }
     let Some(root_node) = report.nodes.get(root_id as usize) else {
@@ -235,7 +249,15 @@ pub fn compute_treemap(report: &ScanReport, root_id: u32, bounds: Rect) -> Vec<T
     if root_node.size == 0 {
         return out;
     }
-    layout_node(&report.nodes, root_id, bounds, 0, &mut out);
+    layout_node(
+        &report.nodes,
+        root_id,
+        virtual_bounds,
+        viewport_clip,
+        0,
+        max_depth,
+        &mut out,
+    );
     out.shrink_to_fit();
     out
 }
@@ -244,17 +266,26 @@ fn layout_node(
     nodes: &[FsNode],
     node_id: u32,
     rect: Rect,
+    viewport_clip: Rect,
     depth: usize,
+    max_depth: usize,
     out: &mut Vec<TreemapTile>,
 ) {
+    if out.len() >= 4000
+        || !rect.intersects(viewport_clip)
+        || rect.width() < 3.0
+        || rect.height() < 3.0
+    {
+        return;
+    }
     let node = &nodes[node_id as usize];
-    if rect.width() < 3.0 || rect.height() < 3.0 || node.size == 0 {
+    if node.size == 0 {
         return;
     }
 
     if !node.is_dir
         || node.children.is_empty()
-        || depth >= 5
+        || depth >= max_depth
         || rect.width() < 12.0
         || rect.height() < 12.0
     {
@@ -287,6 +318,9 @@ fn layout_node(
     squarify(&items, rect, &mut placed);
 
     for (cid, child_rect) in placed {
+        if !child_rect.intersects(viewport_clip) {
+            continue;
+        }
         let inset = if nodes[cid as usize].is_dir
             && child_rect.width() > 14.0
             && child_rect.height() > 14.0
@@ -295,7 +329,7 @@ fn layout_node(
         } else {
             child_rect
         };
-        layout_node(nodes, cid, inset, depth + 1, out);
+        layout_node(nodes, cid, inset, viewport_clip, depth + 1, max_depth, out);
     }
 }
 
