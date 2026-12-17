@@ -116,6 +116,7 @@ if not defined HAS_VC (
 )
 
 echo [4/4] Building Quota release binary (quota.exe)...
+set "CARGO_INCREMENTAL=0"
 pushd "%BUILD_DIR%"
 cargo build --release
 if errorlevel 1 (
@@ -137,11 +138,15 @@ if not exist "%RELEASE_EXE%" (
 )
 
 set "OUT_DIR=%USERPROFILE%\Downloads"
+for /f "tokens=2,*" %%A in ('reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders" /v "{374DE290-123F-4565-9164-39C4925E467B}" 2^>nul') do (
+    call set "OUT_DIR=%%B"
+)
 if not exist "%OUT_DIR%" mkdir "%OUT_DIR%" >nul 2>&1
 set "OUT_EXE=%OUT_DIR%\quota.exe"
 copy /Y "%RELEASE_EXE%" "%OUT_EXE%" >nul
 if errorlevel 1 (
-    echo [WARN] Could not copy to "%OUT_EXE%". Binary remains at "%RELEASE_EXE%".
+    echo [ERROR] Could not copy "%RELEASE_EXE%" to "%OUT_EXE%". Close any running quota.exe and try again.
+    goto :fail
 ) else (
     echo.
     echo ============================================================
