@@ -1892,10 +1892,11 @@ fn rel_components_from_root(root: &Path, full: &Path) -> Option<Vec<String>> {
         .trim_end_matches('\\')
         .to_string();
     let full_s = full.to_string_lossy().replace('/', "\\");
-    if full_s.len() <= root_s.len() {
-        return None;
+    let full_s = full_s.trim_end_matches('\\');
+    if full_s.eq_ignore_ascii_case(&root_s) {
+        return Some(Vec::new());
     }
-    let (prefix, rest) = full_s.split_at(root_s.len());
+    let (prefix, rest) = (full_s.get(..root_s.len())?, full_s.get(root_s.len()..)?);
     if !prefix.eq_ignore_ascii_case(&root_s) || !rest.starts_with('\\') {
         return None;
     }
@@ -1908,6 +1909,20 @@ fn rel_components_from_root(root: &Path, full: &Path) -> Option<Vec<String>> {
 }
 
 impl ScanReport {
+    pub(crate) fn excluded_folder_id(&self, path: &Path) -> Option<u32> {
+        if rel_components_from_root(path, &self.root).is_some() {
+            return self.nodes.first().map(|_| 0);
+        }
+        let mut id = 0;
+        for component in rel_components_from_root(&self.root, path)? {
+            id = self.find_child(id, &component)?;
+        }
+        self.nodes
+            .get(id as usize)
+            .filter(|node| node.is_dir)
+            .map(|_| id)
+    }
+
     fn find_child(&self, dir_id: u32, name: &str) -> Option<u32> {
         let dir = self.nodes.get(dir_id as usize)?;
         for &cid in dir.children.iter() {
@@ -2792,14 +2807,20 @@ pub struct TreemapTile {
     pub color: Color32,
 }
 
-pub const CATEGORY_LEGEND: [(&str, Color32); 7] = [
-    ("Video", Color32::from_rgb(184, 61, 61)),
+pub const PROTECTED_COLOR: Color32 = Color32::from_rgb(190, 44, 49);
+const VIDEO_COLOR: Color32 = Color32::from_rgb(169, 65, 141);
+const OTHER_COLOR: Color32 = Color32::from_rgb(88, 90, 99);
+
+pub const CATEGORY_LEGEND: [(&str, Color32); 9] = [
+    ("Protected system", PROTECTED_COLOR),
+    ("Video", VIDEO_COLOR),
     ("Archive / ISO", Color32::from_rgb(184, 123, 36)),
     ("Binary / App", Color32::from_rgb(47, 104, 189)),
     ("Code / Build", Color32::from_rgb(27, 140, 98)),
     ("Image", Color32::from_rgb(110, 73, 184)),
     ("Audio", Color32::from_rgb(22, 135, 156)),
     ("Data / Doc", Color32::from_rgb(75, 91, 112)),
+    ("Other", OTHER_COLOR),
 ];
 
 pub fn category_color(ext: &str) -> Color32 {
@@ -2812,7 +2833,7 @@ pub fn category_color(ext: &str) -> Color32 {
         || ext.eq_ignore_ascii_case("flv")
         || ext.eq_ignore_ascii_case("m4v")
     {
-        return Color32::from_rgb(184, 61, 61);
+        return VIDEO_COLOR;
     }
     if ext.eq_ignore_ascii_case("zip")
         || ext.eq_ignore_ascii_case("7z")
@@ -2906,7 +2927,7 @@ pub fn category_color(ext: &str) -> Color32 {
     {
         return Color32::from_rgb(75, 91, 112);
     }
-    Color32::from_rgb(88, 90, 99)
+    OTHER_COLOR
 }
 
 pub fn category_name(ext: &str) -> &'static str {
@@ -3367,7 +3388,8 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 #[derive(Clone, Debug)]
@@ -3386,40 +3408,88 @@ pub struct DuplicateReport {
     pub duration_ms: u64,
 }
 
-fn partial_hash(path: &Path, size: u64) -> Option<[u8; 32]> {
+#[derive(Default)]
+pub struct DuplicateProgress {
+    pub cancelled: AtomicBool,
+    pub bytes_sampled: AtomicU64,
+    pub total_sample_bytes: AtomicU64,
+    pub bytes_hashed: AtomicU64,
+    pub total_bytes: AtomicU64,
+}
+
+const SAMPLE_BYTES: usize = 4096;
+const HASH_BUFFER_BYTES: usize = 256 * 1024;
+
+fn partial_hash(path: &Path, size: u64, progress: &DuplicateProgress) -> Option<[u8; 32]> {
+    if progress.cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
     disk_limiter().throttle(16 * 1024);
     let mut file = File::open(path).ok()?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 4096];
-
-    let n1 = file.read(&mut buf).ok()?;
-    hasher.update(&buf[..n1]);
-
-    if size > 4096 {
-        let tail_start = size.saturating_sub(4096);
-        if file.seek(SeekFrom::Start(tail_start)).is_ok() {
-            if let Ok(n2) = file.read(&mut buf) {
-                hasher.update(&buf[..n2]);
-            }
-        }
+    if file.metadata().ok()?.len() != size {
+        return None;
     }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; SAMPLE_BYTES];
+    let sample = size.min(SAMPLE_BYTES as u64);
+    file.read_exact(&mut buf[..sample as usize]).ok()?;
+    hasher.update(&buf[..sample as usize]);
+    progress.bytes_sampled.fetch_add(sample, Ordering::Relaxed);
 
+    // A middle sample rejects same-sized files with matching headers and footers.
+    if size >= 3 * sample {
+        file.seek(SeekFrom::Start((size - sample) / 2)).ok()?;
+        file.read_exact(&mut buf).ok()?;
+        hasher.update(buf);
+        progress.bytes_sampled.fetch_add(sample, Ordering::Relaxed);
+    }
+    if size > sample {
+        file.seek(SeekFrom::Start(size - sample)).ok()?;
+        file.read_exact(&mut buf).ok()?;
+        hasher.update(buf);
+        progress.bytes_sampled.fetch_add(sample, Ordering::Relaxed);
+    }
     hasher.update(size.to_le_bytes());
     Some(hasher.finalize().into())
 }
 
-fn full_hash(path: &Path) -> Option<[u8; 32]> {
+fn full_hash(
+    path: &Path,
+    size: u64,
+    buf: &mut [u8],
+    progress: &DuplicateProgress,
+) -> Option<[u8; 32]> {
+    let cancelled = &progress.cancelled;
+    if cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
     let mut file = File::open(path).ok()?;
+    let before = file.metadata().ok()?;
+    if before.len() != size {
+        return None;
+    }
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 65536];
     let limiter = disk_limiter();
-    loop {
-        let n = file.read(&mut buf).ok()?;
-        if n == 0 {
-            break;
+    let mut remaining = size;
+    while remaining > 0 {
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
         }
-        limiter.throttle(n as u64);
-        hasher.update(&buf[..n]);
+        let len = remaining.min(buf.len() as u64) as usize;
+        limiter.throttle(len as u64);
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
+        file.read_exact(&mut buf[..len]).ok()?;
+        hasher.update(&buf[..len]);
+        remaining -= len as u64;
+        progress
+            .bytes_hashed
+            .fetch_add(len as u64, Ordering::Relaxed);
+    }
+    let after = file.metadata().ok()?;
+    if after.len() != size || after.modified().ok() != before.modified().ok() {
+        return None;
     }
     Some(hasher.finalize().into())
 }
@@ -3435,54 +3505,133 @@ fn to_hex(bytes: &[u8]) -> String {
 }
 
 pub fn find_duplicates(report: &ScanReport, min_bytes: u64) -> DuplicateReport {
-    let started = Instant::now();
+    find_duplicates_cancellable(report, min_bytes, &[], &DuplicateProgress::default())
+        .expect("CLI duplicate checks cannot be cancelled")
+}
 
-    let mut by_size: HashMap<u64, Vec<u32>> = HashMap::new();
+pub fn find_duplicates_cancellable(
+    report: &ScanReport,
+    min_bytes: u64,
+    excluded_folders: &[PathBuf],
+    progress: &DuplicateProgress,
+) -> Option<DuplicateReport> {
+    let started = Instant::now();
+    let cancelled = &progress.cancelled;
+    let mut stack: Vec<_> = excluded_folders
+        .iter()
+        .filter_map(|path| report.excluded_folder_id(path))
+        .collect();
+    let mut excluded = if stack.is_empty() {
+        Vec::new()
+    } else {
+        vec![false; report.nodes.len()]
+    };
+    while let Some(id) = stack.pop() {
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
+        if !std::mem::replace(&mut excluded[id as usize], true) {
+            stack.extend_from_slice(&report.nodes[id as usize].children);
+        }
+    }
+    let mut first_by_size = HashMap::new();
+    let mut size_candidates = Vec::new();
     for &fid in &report.largest_files {
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
         let node = &report.nodes[fid as usize];
-        if node.size < min_bytes || node.size == 0 {
+        if node.parent == crate::scanner::NO_PARENT
+            || node.size < min_bytes
+            || node.size == 0
+            || excluded.get(fid as usize).copied().unwrap_or(false)
+        {
             continue;
         }
-        by_size.entry(node.size).or_default().push(fid);
+        match first_by_size.entry(node.size) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(Some(fid));
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                if let Some(first) = entry.get_mut().take() {
+                    size_candidates.push((first, node.size));
+                }
+                size_candidates.push((fid, node.size));
+            }
+        }
     }
+    drop(first_by_size);
+    size_candidates.sort_unstable_by_key(|&(fid, _)| fid);
 
-    let size_candidates: Vec<(u32, u64)> = by_size
-        .into_iter()
-        .filter(|(_, ids)| ids.len() >= 2)
-        .flat_map(|(sz, ids)| ids.into_iter().map(move |id| (id, sz)))
-        .collect();
+    let total_sample_bytes = size_candidates.iter().fold(0u64, |total, &(_, size)| {
+        let sample = size.min(SAMPLE_BYTES as u64);
+        let reads = 1 + u64::from(size > sample) + u64::from(size >= 3 * sample);
+        total.saturating_add(sample * reads)
+    });
+    progress
+        .total_sample_bytes
+        .store(total_sample_bytes, Ordering::Relaxed);
 
     let partial_hashed: Vec<(u32, u64, [u8; 32])> = crate::scanner::run_in_cpu_pool(false, || {
         size_candidates
             .par_iter()
-            .filter_map(|&(fid, sz)| {
-                let p = report.node_path(fid);
-                partial_hash(&p, sz).map(|h| (fid, sz, h))
+            .with_min_len(8)
+            .map(|&(fid, sz)| {
+                if cancelled.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let path = report.node_path(fid);
+                Some(partial_hash(&path, sz, progress).map(|hash| (fid, sz, hash)))
             })
+            .while_some()
+            .flatten_iter()
             .collect()
     });
 
+    if cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
     let mut by_partial: HashMap<(u64, [u8; 32]), Vec<u32>> = HashMap::new();
     for (fid, sz, ph) in partial_hashed {
         by_partial.entry((sz, ph)).or_default().push(fid);
     }
 
-    let full_candidates: Vec<(u32, u64)> = by_partial
+    let mut full_candidates: Vec<(u32, u64)> = by_partial
         .into_iter()
         .filter(|(_, ids)| ids.len() >= 2)
         .flat_map(|((sz, _), ids)| ids.into_iter().map(move |id| (id, sz)))
         .collect();
 
+    // Arena IDs keep siblings close together rather than jumping across folders
+    // in hash-table order. Every surviving candidate still gets a full SHA-256.
+    full_candidates.sort_unstable_by_key(|&(fid, _)| fid);
     let hashed_candidates = full_candidates.len();
+    progress.total_bytes.store(
+        full_candidates
+            .iter()
+            .fold(0u64, |total, &(_, size)| total.saturating_add(size)),
+        Ordering::Relaxed,
+    );
     let full_hashed: Vec<(u32, u64, [u8; 32])> = crate::scanner::run_in_cpu_pool(false, || {
         full_candidates
             .par_iter()
-            .filter_map(|&(fid, sz)| {
-                let p = report.node_path(fid);
-                full_hash(&p).map(|h| (fid, sz, h))
-            })
+            .map_init(
+                || vec![0; HASH_BUFFER_BYTES],
+                |buf, &(fid, sz)| {
+                    if cancelled.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    let path = report.node_path(fid);
+                    Some(full_hash(&path, sz, buf, progress).map(|hash| (fid, sz, hash)))
+                },
+            )
+            .while_some()
+            .flatten_iter()
             .collect()
     });
+    if cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
 
     let mut by_full: HashMap<(u64, [u8; 32]), Vec<u32>> = HashMap::new();
     for (fid, sz, fh) in full_hashed {
@@ -3507,18 +3656,21 @@ pub fn find_duplicates(report: &ScanReport, min_bytes: u64) -> DuplicateReport {
     groups.sort_unstable_by(|a, b| b.wasted_bytes.cmp(&a.wasted_bytes));
     let total_wasted_bytes: u64 = groups.iter().map(|g| g.wasted_bytes).sum();
 
-    DuplicateReport {
+    if cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some(DuplicateReport {
         groups,
         total_wasted_bytes,
         hashed_candidates,
         duration_ms: started.elapsed().as_millis() as u64,
-    }
+    })
 }
 ###__QUOTA_FILE_END:src/duplicates.rs
 ###__QUOTA_FILE_BEGIN:src/gui.rs
 // Constant reminder: ALWAYS regenerate and sync build_quota.bat and rust/build_quota.bat whenever any file in rust/ changes.
 
-use crate::duplicates::{find_duplicates, DuplicateReport};
+use crate::duplicates::{find_duplicates_cancellable, DuplicateProgress, DuplicateReport};
 use crate::scanner::{
     delete_targets, disk_limiter, effective_tree_row_cap, format_bytes,
     fs_watcher::FsWatcher, is_elevated, is_protected_system_path, list_drives, ram_limit_mb,
@@ -3527,12 +3679,13 @@ use crate::scanner::{
 };
 use crate::treemap::{
     category_color, category_name, compute_treemap_viewport_f64, TreemapTile, CATEGORY_LEGEND,
+    PROTECTED_COLOR,
 };
 use eframe::egui::{
     self, Align, Color32, CursorIcon, FontData, FontDefinitions, FontFamily, Pos2, Rect, Rounding,
     Sense, Stroke, Vec2,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
@@ -3565,7 +3718,7 @@ enum ExportAction {
 
 enum WorkerMsg {
     Scanned(ScanReport),
-    Duplicates(DuplicateReport),
+    Duplicates(Option<DuplicateReport>),
     Deleted(DeleteResult),
 }
 
@@ -3578,7 +3731,7 @@ struct PendingDelete {
 pub struct QuotaApp {
     drives: Vec<DriveInfo>,
     target_path: String,
-    report: Option<ScanReport>,
+    report: Option<Arc<ScanReport>>,
     dup_report: Option<DuplicateReport>,
     tab: ViewTab,
     zoom_node_id: u32,
@@ -3596,9 +3749,14 @@ pub struct QuotaApp {
     busy: bool,
     busy_label: String,
     counters: Option<Arc<ScanCounters>>,
+    duplicate_progress: Option<Arc<DuplicateProgress>>,
+    duplicate_exclusions: Vec<PathBuf>,
+    duplicates_after_scan: bool,
     rx: Option<Receiver<WorkerMsg>>,
     logs: Vec<String>,
     cached_tiles: Vec<TreemapTile>,
+    protected_tiles: HashMap<u32, Option<&'static str>>,
+    protected_tiles_gen: u64,
     cached_zoom_id: u32,
     cached_bounds: Rect,
     cached_cam_zoom: f64,
@@ -3837,6 +3995,19 @@ impl Default for ResourceSettings {
             live_scan: true,
         }
     }
+}
+
+fn duplicate_exclusions_path() -> PathBuf {
+    resources_config_path().with_extension("duplicate-folders")
+}
+
+fn load_duplicate_exclusions() -> Vec<PathBuf> {
+    std::fs::read_to_string(duplicate_exclusions_path())
+        .unwrap_or_default()
+        .lines()
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .collect()
 }
 
 fn legacy_disk_limit_config_path() -> PathBuf {
@@ -4116,6 +4287,18 @@ impl QuotaApp {
         let default_target = initial_scan
             .as_ref()
             .map(|p| p.display().to_string())
+            .or_else(|| {
+                let system = std::env::var("SystemDrive").ok()?;
+                drives
+                    .iter()
+                    .find(|drive| {
+                        drive
+                            .root
+                            .trim_end_matches('\\')
+                            .eq_ignore_ascii_case(&system)
+                    })
+                    .map(|drive| drive.root.clone())
+            })
             .or_else(|| drives.first().map(|d| d.root.clone()))
             .unwrap_or_default();
         let init_log = if elevated {
@@ -4146,9 +4329,14 @@ impl QuotaApp {
             busy: false,
             busy_label: String::new(),
             counters: None,
+            duplicate_progress: None,
+            duplicate_exclusions: load_duplicate_exclusions(),
+            duplicates_after_scan: false,
             rx: None,
             logs: vec![init_log],
             cached_tiles: Vec::new(),
+            protected_tiles: HashMap::new(),
+            protected_tiles_gen: 0,
             cached_zoom_id: u32::MAX,
             cached_bounds: Rect::NOTHING,
             cached_cam_zoom: 1.0,
@@ -4585,23 +4773,108 @@ impl QuotaApp {
     }
 
     fn start_duplicates(&mut self) {
-        let Some(report) = self.report.clone() else {
-            return;
-        };
         if self.busy {
             return;
         }
+        let Some(report) = self.report.clone() else {
+            let target = PathBuf::from(&self.target_path);
+            if target.is_dir() {
+                self.start_scan(target);
+                self.duplicates_after_scan = true;
+            } else {
+                self.push_log("No default drive is available for duplicate checking.".to_string());
+            }
+            return;
+        };
         self.busy = true;
-        self.busy_label = "Hashing duplicate candidates...".to_string();
+        self.busy_label = "Checking for duplicates...".to_string();
         self.push_log(format!("Searching duplicates (>= {} MB)...", self.min_dup_mb));
         let min_bytes = self.min_dup_mb.saturating_mul(1024 * 1024);
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
+        let progress = Arc::new(DuplicateProgress::default());
+        self.duplicate_progress = Some(Arc::clone(&progress));
+        let exclusions = self.duplicate_exclusions.clone();
 
         thread::spawn(move || {
-            let dup = find_duplicates(&report, min_bytes);
-            let _ = tx.send(WorkerMsg::Duplicates(dup));
+            let result = find_duplicates_cancellable(&report, min_bytes, &exclusions, &progress);
+            // Release the shared report before the UI resumes applying live changes.
+            drop(report);
+            let _ = tx.send(WorkerMsg::Duplicates(result));
         });
+    }
+
+    fn draw_duplicate_exclusions(&mut self, ui: &mut egui::Ui) {
+        let label = if self.duplicate_exclusions.is_empty() {
+            "Exclude Folders".to_string()
+        } else {
+            format!("Excluded ({})", self.duplicate_exclusions.len())
+        };
+        let button = Self::ui_button(ui, &label, BtnStyle::Outline, !self.busy, 30.0)
+            .on_hover_text("Skip these folders and their contents in future duplicate checks");
+        let id = ui.make_persistent_id("duplicate_exclusions");
+        if button.clicked() {
+            ui.memory_mut(|memory| memory.toggle_popup(id));
+        }
+        let mut changed = false;
+        egui::popup_below_widget(
+            ui,
+            id,
+            &button,
+            egui::PopupCloseBehavior::CloseOnClickOutside,
+            |ui| {
+                ui.set_width(310.0);
+                if ui.button("Add Folder…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                        if !self.duplicate_exclusions.contains(&path) {
+                            self.duplicate_exclusions.push(path);
+                            changed = true;
+                        }
+                    }
+                }
+                let mut remove = None;
+                egui::ScrollArea::vertical()
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        for (index, path) in self.duplicate_exclusions.iter().enumerate() {
+                            ui.push_id(index, |ui| {
+                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("Remove").clicked() {
+                                        remove = Some(index);
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(path.display().to_string())
+                                                    .truncate(),
+                                            );
+                                        },
+                                    );
+                                })
+                            });
+                        }
+                    });
+                if let Some(index) = remove {
+                    self.duplicate_exclusions.remove(index);
+                    changed = true;
+                }
+            },
+        );
+        if changed {
+            let path = duplicate_exclusions_path();
+            let body = self
+                .duplicate_exclusions
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let result = std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))
+                .and_then(|_| std::fs::write(path, body));
+            if let Err(err) = result {
+                self.push_log(format!("Could not save duplicate exclusions: {err}"));
+            }
+        }
     }
 
     fn prepare_delete_selected(&mut self) {
@@ -4663,6 +4936,9 @@ impl QuotaApp {
 
         match finished {
             Some(WorkerMsg::Scanned(report)) => {
+                let check_duplicates = std::mem::take(&mut self.duplicates_after_scan)
+                    && !report.cancelled
+                    && !report.nodes.is_empty();
                 if report.cancelled {
                     self.push_log("Scan cancelled by user.".to_string());
                 } else {
@@ -4679,11 +4955,11 @@ impl QuotaApp {
                         && report.root.to_string_lossy().len() <= 3
                     {
                         self.push_log(
-                            "Tip: Click \"Admin ($MFT)\" above to relaunch as Administrator for faster NTFS $MFT drive scans."
+                            "Tip: Click \"Admin (MFT)\" above to relaunch as Administrator for faster NTFS $MFT drive scans."
                                 .to_string(),
                         );
                     }
-                    if let Some(old_report) = self.report.replace(report) {
+                    if let Some(old_report) = self.report.replace(Arc::new(report)) {
                         thread::spawn(move || drop(old_report));
                     }
                     self.zoom_node_id = 0;
@@ -4703,21 +4979,32 @@ impl QuotaApp {
                 self.counters = None;
                 self.update_fs_watcher(ctx);
                 self.rx = None;
-                trim_working_set();
+                if check_duplicates {
+                    self.start_duplicates();
+                } else {
+                    trim_working_set();
+                }
             }
-            Some(WorkerMsg::Duplicates(dup)) => {
-                self.push_log(format!(
-                    "Found {} duplicate groups ({} reclaimable, hashed {} candidates) in {} ms",
-                    dup.groups.len(),
-                    format_bytes(dup.total_wasted_bytes),
-                    dup.hashed_candidates,
-                    dup.duration_ms
-                ));
-                self.dup_report = Some(dup);
+            Some(WorkerMsg::Duplicates(result)) => {
+                let cancelled = self
+                    .duplicate_progress
+                    .take()
+                    .is_some_and(|flag| flag.cancelled.load(Ordering::Relaxed));
+                if let Some(dup) = result.filter(|_| !cancelled) {
+                    self.push_log(format!(
+                        "Found {} duplicate groups ({} reclaimable, hashed {} candidates) in {} ms",
+                        dup.groups.len(),
+                        format_bytes(dup.total_wasted_bytes),
+                        dup.hashed_candidates,
+                        dup.duration_ms
+                    ));
+                    self.dup_report = Some(dup);
+                } else {
+                    self.push_log("Duplicate check cancelled.".to_string());
+                }
                 self.busy = false;
                 self.busy_label.clear();
                 self.rx = None;
-                trim_working_set();
             }
             Some(WorkerMsg::Deleted(res)) => {
                 self.push_log(format!(
@@ -4734,7 +5021,7 @@ impl QuotaApp {
                     self.push_log(format!("Error: {err}"));
                 }
                 if let Some(report) = &mut self.report {
-                    if report.remove_paths(&res.deleted_paths) {
+                    if Arc::make_mut(report).remove_paths(&res.deleted_paths) {
                         self.report_gen = self.report_gen.wrapping_add(1);
                         if self.zoom_node_id != 0
                             && report
@@ -4766,7 +5053,7 @@ impl QuotaApp {
             let mut changed_any = false;
             if let (Some(w), Some(report)) = (&self.fs_watcher, &mut self.report) {
                 while let Ok(batch) = w.rx.try_recv() {
-                    if report.apply_fs_changes(&batch) {
+                    if Arc::make_mut(report).apply_fs_changes(&batch) {
                         changed_any = true;
                     }
                 }
@@ -5168,20 +5455,33 @@ impl QuotaApp {
             return;
         }
 
-        let (avail, footer_rect) = if full_avail.height() > 64.0_f32 {
-            let legend_h = 24.0_f32;
-            let map_rect = Rect::from_min_max(
-                full_avail.min,
-                Pos2::new(
-                    full_avail.right(),
-                    (full_avail.bottom() - legend_h).max(full_avail.top() + 20.0_f32),
-                ),
-            );
-            let leg_rect = Rect::from_min_max(
-                Pos2::new(full_avail.left(), map_rect.bottom()),
-                full_avail.max,
-            );
-            (map_rect, Some(leg_rect))
+        let legend_font = egui::FontId::monospace(10.5);
+        let legend_fg = Color32::from_rgb(163, 163, 163);
+        let mut legend = Vec::with_capacity(CATEGORY_LEGEND.len());
+        let mut x = 8.0;
+        let mut y = 29.0;
+        for (label, color) in CATEGORY_LEGEND {
+            let galley = ui.fonts(|fonts| {
+                fonts.layout_no_wrap(label.to_owned(), legend_font.clone(), legend_fg)
+            });
+            let item_width = 13.0 + galley.size().x;
+            if x > 8.0 && x + item_width + 8.0 > full_avail.width() {
+                x = 8.0;
+                y += 16.0;
+            }
+            legend.push((Vec2::new(x, y), galley, color));
+            x += item_width + 12.0;
+        }
+        let legend_height = y + 11.0;
+        let (avail, footer_rect) = if full_avail.height() > legend_height + 28.0 {
+            let split = full_avail.bottom() - legend_height;
+            (
+                Rect::from_min_max(full_avail.min, Pos2::new(full_avail.right(), split)),
+                Some(Rect::from_min_max(
+                    Pos2::new(full_avail.left(), split),
+                    full_avail.max,
+                )),
+            )
         } else {
             (full_avail, None)
         };
@@ -5308,6 +5608,10 @@ impl QuotaApp {
         let painter = ui.painter().with_clip_rect(avail);
         painter.rect_filled(avail, Rounding::ZERO, Color32::BLACK);
 
+        if self.protected_tiles_gen != self.report_gen || self.protected_tiles.len() > 16_384 {
+            self.protected_tiles.clear();
+            self.protected_tiles_gen = self.report_gen;
+        }
         let pointer_pos = ui.input(|i| i.pointer.hover_pos());
         let mut hovered_node_id: Option<u32> = None;
 
@@ -5350,7 +5654,16 @@ impl QuotaApp {
                     tile.rect
                 };
 
-                let fill_color = if is_match {
+                let protected = self
+                    .protected_tiles
+                    .entry(tile.node_id)
+                    .or_insert_with(|| {
+                        is_protected_system_path(&report_ref.node_path(tile.node_id))
+                    })
+                    .is_some();
+                let fill_color = if protected {
+                    PROTECTED_COLOR
+                } else if is_match {
                     tile.color
                 } else {
                     Color32::from_rgb(tile.color.r() / 4, tile.color.g() / 4, tile.color.b() / 4)
@@ -5456,7 +5769,9 @@ impl QuotaApp {
             let report_ref = self.report.as_ref().unwrap();
             let node = &report_ref.nodes[nid as usize];
             let rel = report_ref.node_rel_path(nid);
-            let cat = if node.is_dir {
+            let cat = if let Some(reason) = self.protected_tiles.get(&nid).copied().flatten() {
+                reason
+            } else if node.is_dir {
                 "Folder"
             } else {
                 category_name(node.ext())
@@ -5574,28 +5889,6 @@ impl QuotaApp {
                 Stroke::new(1.0_f32, Color32::from_rgb(24, 24, 24)),
             );
 
-            let leg_font = egui::FontId::monospace(10.5_f32);
-            let leg_fg = Color32::from_rgb(163, 163, 163);
-            let mut item_layouts: Vec<(Arc<egui::Galley>, Color32, f32)> =
-                Vec::with_capacity(CATEGORY_LEGEND.len());
-            let mut total_leg_w = 0.0_f32;
-            for (idx, &(lbl, col)) in CATEGORY_LEGEND.iter().enumerate() {
-                let g = ui.fonts(|f| f.layout_no_wrap(lbl.to_owned(), leg_font.clone(), leg_fg));
-                let item_w = 8.0_f32 + 5.0_f32 + g.size().x;
-                total_leg_w += item_w;
-                if idx + 1 < CATEGORY_LEGEND.len() {
-                    total_leg_w += 10.0_f32;
-                }
-                item_layouts.push((g, col, item_w));
-            }
-
-            let show_legend = f_rect.width() >= total_leg_w + 140.0_f32;
-            let hint_max_w = if show_legend {
-                (f_rect.width() - total_leg_w - 28.0_f32).max(0.0_f32)
-            } else {
-                (f_rect.width() - 16.0_f32).max(0.0_f32)
-            };
-
             let hint_text = hover_summary
                 .as_deref()
                 .unwrap_or("Click tile to select · Scroll to zoom · Drag to pan · Double-click folder");
@@ -5604,31 +5897,19 @@ impl QuotaApp {
             } else {
                 Color32::from_rgb(150, 150, 150)
             };
-            if let Some(fitted) = Self::fit_text_with_ellipsis(ui, hint_text, &leg_font, hint_max_w)
+            if let Some(fitted) =
+                Self::fit_text_with_ellipsis(ui, hint_text, &legend_font, f_rect.width() - 16.0)
             {
-                let g_hint = ui.fonts(|f| f.layout_no_wrap(fitted, leg_font.clone(), hint_fg));
-                let pos = Pos2::new(
-                    f_rect.left() + 8.0_f32,
-                    f_rect.center().y - g_hint.size().y * 0.5_f32 + 0.5_f32,
-                );
-                fp.galley(pos, g_hint, hint_fg);
+                let galley = ui.fonts(|fonts| fonts.layout_no_wrap(fitted, legend_font, hint_fg));
+                let pos = f_rect.min + Vec2::new(8.0, 11.0 - galley.size().y * 0.5);
+                fp.galley(pos, galley, hint_fg);
             }
-
-            if show_legend {
-                let mut lx = f_rect.right() - 8.0_f32 - total_leg_w;
-                for (g, col, item_w) in item_layouts {
-                    let sq = Rect::from_min_size(
-                        Pos2::new(lx, f_rect.center().y - 4.0_f32),
-                        Vec2::splat(8.0_f32),
-                    );
-                    fp.rect_filled(sq, Rounding::ZERO, col);
-                    let tpos = Pos2::new(
-                        lx + 13.0_f32,
-                        f_rect.center().y - g.size().y * 0.5_f32 + 0.5_f32,
-                    );
-                    fp.galley(tpos, g, leg_fg);
-                    lx += item_w + 10.0_f32;
-                }
+            for (offset, galley, color) in legend {
+                let pos = f_rect.min + offset;
+                let swatch = Rect::from_min_size(pos - Vec2::new(0.0, 4.0), Vec2::splat(8.0));
+                fp.rect_filled(swatch, Rounding::ZERO, color);
+                let text_pos = pos + Vec2::new(13.0, -galley.size().y * 0.5);
+                fp.galley(text_pos, galley, legend_fg);
             }
         }
     }
@@ -5661,6 +5942,9 @@ impl eframe::App for QuotaApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if let Some(c) = &self.counters {
             c.request_cancel();
+        }
+        if let Some(progress) = &self.duplicate_progress {
+            progress.cancelled.store(true, Ordering::Relaxed);
         }
         self.fs_watcher = None;
         std::mem::forget(self.report.take());
@@ -5726,7 +6010,7 @@ impl eframe::App for QuotaApp {
                         if !self.elevated {
                             let admin_resp = Self::ui_button(
                                 ui,
-                                "Admin ($MFT)",
+                                "Admin (MFT)",
                                 BtnStyle::Outline,
                                 !self.busy,
                                 32.0,
@@ -5841,7 +6125,7 @@ impl eframe::App for QuotaApp {
                         } else {
                             BtnStyle::Outline
                         },
-                        !self.busy,
+                        !self.busy || self.duplicate_progress.is_some(),
                         30.0,
                     )
                     .clicked()
@@ -6029,7 +6313,7 @@ impl eframe::App for QuotaApp {
                         ui,
                         "Export",
                         BtnStyle::Outline,
-                        !self.busy && self.report.is_some(),
+                        (!self.busy || self.duplicate_progress.is_some()) && self.report.is_some(),
                         30.0,
                     );
                     let export_popup_id = ui.make_persistent_id("export_popup");
@@ -6080,20 +6364,21 @@ impl eframe::App for QuotaApp {
                             ui,
                             "Find Duplicates",
                             BtnStyle::Outline,
-                            !self.busy && self.report.is_some(),
+                            !self.busy,
                             30.0,
                         )
                         .clicked()
                         {
                             self.start_duplicates();
                         }
+                        self.draw_duplicate_exclusions(ui);
                         if let Some(dup) = &self.dup_report {
                             if !dup.groups.is_empty()
                                 && Self::ui_button(
                                     ui,
                                     "Select Copies (Keep 1st)",
                                     BtnStyle::Ghost,
-                                    !self.busy,
+                                    !self.busy || self.duplicate_progress.is_some(),
                                     30.0,
                                 )
                                 .clicked()
@@ -6129,7 +6414,7 @@ impl eframe::App for QuotaApp {
                         }
 
                         if sel_count > 0
-                            && Self::ui_button(ui, "Clear", BtnStyle::Ghost, !self.busy, 30.0)
+                            && Self::ui_button(ui, "Clear", BtnStyle::Ghost, !self.busy || self.duplicate_progress.is_some(), 30.0)
                                 .clicked()
                         {
                             self.selected_nodes.clear();
@@ -6149,7 +6434,15 @@ impl eframe::App for QuotaApp {
                     |ui| {
                     ui.set_min_height(28.0);
                     ui.add_space(16.0);
-                    let (status, color) = if self.busy {
+                    if let Some(progress) = &self.duplicate_progress {
+                        if Self::ui_button(ui, "Cancel", BtnStyle::Outline, !progress.cancelled.load(Ordering::Relaxed), 22.0)
+                            .on_hover_text("Cancel duplicate check").clicked()
+                        {
+                            progress.cancelled.store(true, Ordering::Relaxed);
+                            self.busy_label = "Cancelling duplicate check...".to_string();
+                        }
+                    }
+                    let (status, color) = if self.busy && self.duplicate_progress.is_none() {
                         let text = if let Some(counters) = &self.counters {
                             if Self::ui_button(ui, "Cancel", BtnStyle::Outline, true, 22.0).clicked() {
                                 counters.request_cancel();
@@ -6206,7 +6499,23 @@ impl eframe::App for QuotaApp {
                         let wasted = self.dup_report.as_ref().map_or_else(String::new, |dup| {
                             format!("  ·  Wasted: {}", format_bytes(dup.total_wasted_bytes))
                         });
-                        (format!("Files: {}  ·  Folders: {}  ·  Total: {}{}  ·  Scan: {} ms  ·  {}",
+                        let prefix = self.duplicate_progress.as_ref().map_or_else(String::new, |progress| {
+                            let hash_total = progress.total_bytes.load(Ordering::Relaxed);
+                            let (stage, done, total) = if hash_total > 0 {
+                                ("Hashing duplicates", progress.bytes_hashed.load(Ordering::Relaxed), hash_total)
+                            } else {
+                                ("Sampling candidates", progress.bytes_sampled.load(Ordering::Relaxed),
+                                    progress.total_sample_bytes.load(Ordering::Relaxed))
+                            };
+                            if total == 0 || progress.cancelled.load(Ordering::Relaxed) {
+                                format!("{}  ·  ", self.busy_label)
+                            } else {
+                                let done = done.min(total);
+                                format!("{stage}: {} / {} ({:.0}%)  ·  ",
+                                    format_bytes(done), format_bytes(total), 100.0 * done as f64 / total as f64)
+                            }
+                        });
+                        (format!("{prefix}Files: {}  ·  Folders: {}  ·  Total: {}{}  ·  Scan: {} ms  ·  {}",
                             report.total_files, report.total_dirs, format_bytes(report.total_bytes),
                             wasted, report.duration_ms, active_text), Color32::from_rgb(180, 180, 180))
                     } else {
@@ -6739,7 +7048,11 @@ impl eframe::App for QuotaApp {
                             } else {
                                 work_ui.centered_and_justified(|ui| {
                                     ui.label(
-                                        egui::RichText::new("Click \"Find Duplicates\" above to run 3-stage parallel SHA-256 duplicate detection.")
+                                        egui::RichText::new(if self.duplicate_progress.is_some() {
+                                                self.busy_label.as_str()
+                                            } else {
+                                                "Click \"Find Duplicates\" above to check this scan."
+                                            })
                                             .size(13.0)
                                             .color(Color32::from_rgb(163, 163, 163)),
                                     );

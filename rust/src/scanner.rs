@@ -1503,10 +1503,11 @@ fn rel_components_from_root(root: &Path, full: &Path) -> Option<Vec<String>> {
         .trim_end_matches('\\')
         .to_string();
     let full_s = full.to_string_lossy().replace('/', "\\");
-    if full_s.len() <= root_s.len() {
-        return None;
+    let full_s = full_s.trim_end_matches('\\');
+    if full_s.eq_ignore_ascii_case(&root_s) {
+        return Some(Vec::new());
     }
-    let (prefix, rest) = full_s.split_at(root_s.len());
+    let (prefix, rest) = (full_s.get(..root_s.len())?, full_s.get(root_s.len()..)?);
     if !prefix.eq_ignore_ascii_case(&root_s) || !rest.starts_with('\\') {
         return None;
     }
@@ -1519,6 +1520,20 @@ fn rel_components_from_root(root: &Path, full: &Path) -> Option<Vec<String>> {
 }
 
 impl ScanReport {
+    pub(crate) fn excluded_folder_id(&self, path: &Path) -> Option<u32> {
+        if rel_components_from_root(path, &self.root).is_some() {
+            return self.nodes.first().map(|_| 0);
+        }
+        let mut id = 0;
+        for component in rel_components_from_root(&self.root, path)? {
+            id = self.find_child(id, &component)?;
+        }
+        self.nodes
+            .get(id as usize)
+            .filter(|node| node.is_dir)
+            .map(|_| id)
+    }
+
     fn find_child(&self, dir_id: u32, name: &str) -> Option<u32> {
         let dir = self.nodes.get(dir_id as usize)?;
         for &cid in dir.children.iter() {

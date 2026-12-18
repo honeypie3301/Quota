@@ -10,14 +10,20 @@ pub struct TreemapTile {
     pub color: Color32,
 }
 
-pub const CATEGORY_LEGEND: [(&str, Color32); 7] = [
-    ("Video", Color32::from_rgb(184, 61, 61)),
+pub const PROTECTED_COLOR: Color32 = Color32::from_rgb(190, 44, 49);
+const VIDEO_COLOR: Color32 = Color32::from_rgb(169, 65, 141);
+const OTHER_COLOR: Color32 = Color32::from_rgb(88, 90, 99);
+
+pub const CATEGORY_LEGEND: [(&str, Color32); 9] = [
+    ("Protected system", PROTECTED_COLOR),
+    ("Video", VIDEO_COLOR),
     ("Archive / ISO", Color32::from_rgb(184, 123, 36)),
     ("Binary / App", Color32::from_rgb(47, 104, 189)),
     ("Code / Build", Color32::from_rgb(27, 140, 98)),
     ("Image", Color32::from_rgb(110, 73, 184)),
     ("Audio", Color32::from_rgb(22, 135, 156)),
     ("Data / Doc", Color32::from_rgb(75, 91, 112)),
+    ("Other", OTHER_COLOR),
 ];
 
 pub fn category_color(ext: &str) -> Color32 {
@@ -30,7 +36,7 @@ pub fn category_color(ext: &str) -> Color32 {
         || ext.eq_ignore_ascii_case("flv")
         || ext.eq_ignore_ascii_case("m4v")
     {
-        return Color32::from_rgb(184, 61, 61);
+        return VIDEO_COLOR;
     }
     if ext.eq_ignore_ascii_case("zip")
         || ext.eq_ignore_ascii_case("7z")
@@ -124,7 +130,7 @@ pub fn category_color(ext: &str) -> Color32 {
     {
         return Color32::from_rgb(75, 91, 112);
     }
-    Color32::from_rgb(88, 90, 99)
+    OTHER_COLOR
 }
 
 pub fn category_name(ext: &str) -> &'static str {
