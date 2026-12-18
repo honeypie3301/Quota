@@ -60,6 +60,7 @@ struct PendingDelete {
 
 pub struct QuotaApp {
     drives: Vec<DriveInfo>,
+    drive_refresh: Option<Receiver<Vec<DriveInfo>>>,
     target_path: String,
     report: Option<Arc<ScanReport>>,
     dup_report: Option<DuplicateReport>,
@@ -111,7 +112,7 @@ pub struct QuotaApp {
     search_ancestor_ids: HashSet<u32>,
     show_log: bool,
     has_serif: bool,
-    startup_trimmed: bool,
+    title_bar_initialized: bool,
     elevated: bool,
     disk_limit_mbps: u32,
     cpu_limit_pct: u32,
@@ -608,7 +609,7 @@ impl QuotaApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_scan: Option<PathBuf>) -> Self {
         let has_serif = Self::configure_fonts(&cc.egui_ctx);
         Self::configure_theme(&cc.egui_ctx);
-        let drives = list_drives();
+        let drives = Vec::new();
         let elevated = is_elevated();
         let res_cfg = load_resource_settings();
         disk_limiter().set_limit_mbps(res_cfg.disk_limit_mbps);
@@ -617,19 +618,7 @@ impl QuotaApp {
         let default_target = initial_scan
             .as_ref()
             .map(|p| p.display().to_string())
-            .or_else(|| {
-                let system = std::env::var("SystemDrive").ok()?;
-                drives
-                    .iter()
-                    .find(|drive| {
-                        drive
-                            .root
-                            .trim_end_matches('\\')
-                            .eq_ignore_ascii_case(&system)
-                    })
-                    .map(|drive| drive.root.clone())
-            })
-            .or_else(|| drives.first().map(|d| d.root.clone()))
+            .or_else(|| std::env::var("SystemDrive").ok().map(|drive| format!("{drive}\\")))
             .unwrap_or_default();
         let init_log = if elevated {
             "Administrator mode active ($MFT enabled) — choose a drive or folder to scan."
@@ -640,6 +629,7 @@ impl QuotaApp {
 
         let mut app = Self {
             drives,
+            drive_refresh: None,
             target_path: default_target,
             report: None,
             dup_report: None,
@@ -691,7 +681,7 @@ impl QuotaApp {
             search_ancestor_ids: HashSet::new(),
             show_log: true,
             has_serif,
-            startup_trimmed: false,
+            title_bar_initialized: false,
             elevated,
             disk_limit_mbps: res_cfg.disk_limit_mbps,
             cpu_limit_pct: res_cfg.cpu_limit_pct,
@@ -699,6 +689,7 @@ impl QuotaApp {
             fs_watcher: None,
             live_scan: res_cfg.live_scan,
         };
+        app.refresh_drives(cc.egui_ctx.clone());
         if let Some(dir) = initial_scan {
             if dir.is_dir() {
                 app.start_scan(dir);
@@ -1067,11 +1058,22 @@ impl QuotaApp {
         }
     }
 
+    fn refresh_drives(&mut self, ctx: egui::Context) {
+        let (tx, rx) = mpsc::channel();
+        self.drive_refresh = Some(rx);
+        thread::spawn(move || {
+            let _ = tx.send(list_drives());
+            ctx.request_repaint();
+        });
+    }
+
     fn start_scan(&mut self, path: PathBuf) {
         if self.busy {
             return;
         }
-        self.fs_watcher = None;
+        if let Some(watcher) = self.fs_watcher.take() {
+            thread::spawn(move || drop(watcher));
+        }
         self.target_path = path.display().to_string();
         self.busy = true;
         self.busy_label = format!("Scanning {}...", self.target_path);
@@ -1281,6 +1283,22 @@ impl QuotaApp {
                         report.scan_engine,
                         report.skipped_entries
                     ));
+                    if let Some(counters) = &self.counters {
+                        let tree_ms = counters.tree_ready_ms.load(Ordering::Relaxed);
+                        self.push_log(format!(
+                            "Scan and tree: {tree_ms} ms | File and extension indexes: {} ms",
+                            report.duration_ms.saturating_sub(tree_ms),
+                        ));
+                    }
+                    if report.scan_engine == "FindFirstFileExW" {
+                        if let Some(counters) = &self.counters {
+                            let walk = counters.directory_walk_ms.load(Ordering::Relaxed);
+                            let tree = counters.tree_ready_ms.load(Ordering::Relaxed);
+                            self.push_log(format!(
+                                "Directory walk: {walk} ms | Arena build: {} ms", tree.saturating_sub(walk)
+                            ));
+                        }
+                    }
                     if report.scan_engine == "FindFirstFileExW"
                         && report.root.to_string_lossy().len() <= 3
                     {
@@ -1311,8 +1329,6 @@ impl QuotaApp {
                 self.rx = None;
                 if check_duplicates {
                     self.start_duplicates();
-                } else {
-                    trim_working_set();
                 }
             }
             Some(WorkerMsg::Duplicates(result)) => {
@@ -1370,7 +1386,7 @@ impl QuotaApp {
                 }
                 self.selected_nodes.clear();
                 self.active_node = None;
-                self.drives = list_drives();
+                self.refresh_drives(ctx.clone());
                 self.busy = false;
                 self.busy_label.clear();
                 self.rx = None;
@@ -2283,12 +2299,18 @@ impl eframe::App for QuotaApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if !self.startup_trimmed {
-            self.startup_trimmed = true;
+        if !self.title_bar_initialized {
+            self.title_bar_initialized = true;
             apply_dark_title_bar();
-            trim_working_set();
         }
 
+        if let Some(drives) = self.drive_refresh.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            if self.target_path.is_empty() {
+                self.target_path = drives.first().map(|drive| drive.root.clone()).unwrap_or_default();
+            }
+            self.drives = drives;
+            self.drive_refresh = None;
+        }
         self.poll_worker(ctx);
         if self.busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));

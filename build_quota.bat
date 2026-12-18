@@ -491,6 +491,8 @@ pub struct ScanCounters {
     pub dirs: AtomicU64,
     pub bytes: AtomicU64,
     pub cancel: AtomicBool,
+    pub(crate) tree_ready_ms: AtomicU64,
+    pub(crate) directory_walk_ms: AtomicU64,
 }
 
 impl ScanCounters {
@@ -500,6 +502,8 @@ impl ScanCounters {
             dirs: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             cancel: AtomicBool::new(false),
+            tree_ready_ms: AtomicU64::new(0),
+            directory_walk_ms: AtomicU64::new(0),
         }
     }
 
@@ -582,16 +586,33 @@ struct RawFile {
     size: u64,
 }
 
+#[derive(Default)]
+struct RawDirectory {
+    files: Vec<RawFile>,
+    dirs: Vec<(Box<str>, Vec<u16>)>,
+    skipped: u64,
+    bytes: u64,
+}
+
+impl RawDirectory {
+    fn push_file(&mut self, name: Box<str>, size: u64) {
+        self.bytes += size;
+        self.files.push(RawFile { name, size });
+    }
+}
+
 struct RawDirTree {
     name: Box<str>,
     files: Vec<RawFile>,
     subdirs: Vec<RawDirTree>,
     skipped: u64,
+    size: u64,
+    sorted_children: Vec<u32>,
 }
 
 #[cfg(windows)]
 mod win_fast {
-    use super::{u16_to_boxed_str, RawFile};
+    use super::{u16_to_boxed_str, RawDirectory};
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
 
@@ -752,7 +773,7 @@ mod win_fast {
 
     pub fn read_dir_fast_wide(
         dir_wide_slash: &mut Vec<u16>,
-    ) -> Result<(Vec<RawFile>, Vec<(Box<str>, Vec<u16>)>, u64), ()> {
+    ) -> Result<RawDirectory, ()> {
         super::disk_limiter().throttle(32 * 1024);
         let base_len = dir_wide_slash.len();
         dir_wide_slash.push(b'*' as u16);
@@ -775,9 +796,9 @@ mod win_fast {
             return Err(());
         }
 
-        let mut files = Vec::new();
-        let mut dirs = Vec::new();
-        let mut skipped = 0u64;
+        let mut entries = RawDirectory::default();
+        let mut first_suffix = [0u16; 260];
+        let mut first_len = 0;
         loop {
             let fd = unsafe { data.assume_init_ref() };
             let mut len = 0usize;
@@ -788,18 +809,24 @@ mod win_fast {
 
             if !is_dot_or_dotdot(name_u16) {
                 if (fd.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                    skipped += 1;
+                    entries.skipped += 1;
                 } else {
                     let name = u16_to_boxed_str(name_u16);
                     if (fd.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                        let mut child_wide = Vec::with_capacity(base_len + len + 1);
-                        child_wide.extend_from_slice(dir_wide_slash);
-                        child_wide.extend_from_slice(name_u16);
-                        child_wide.push(b'\\' as u16);
-                        dirs.push((name, child_wide));
+                        if entries.dirs.is_empty() {
+                            first_suffix[..len].copy_from_slice(name_u16);
+                            first_len = len;
+                            entries.dirs.push((name, Vec::new()));
+                        } else {
+                            let mut child_wide = Vec::with_capacity(base_len + len + 1);
+                            child_wide.extend_from_slice(dir_wide_slash);
+                            child_wide.extend_from_slice(name_u16);
+                            child_wide.push(b'\\' as u16);
+                            entries.dirs.push((name, child_wide));
+                        }
                     } else {
                         let size = ((fd.file_size_high as u64) << 32) | (fd.file_size_low as u64);
-                        files.push(RawFile { name, size });
+                        entries.push_file(name, size);
                     }
                 }
             }
@@ -811,7 +838,14 @@ mod win_fast {
         unsafe {
             FindClose(handle);
         }
-        Ok((files, dirs, skipped))
+        if let Some((_, first)) = entries.dirs.first_mut() {
+            // Most scans have many directories with one child. Reuse the parent
+            // path buffer for that child after the enumeration handle is closed.
+            *first = std::mem::take(dir_wide_slash);
+            first.extend_from_slice(&first_suffix[..first_len]);
+            first.push(b'\\' as u16);
+        }
+        Ok(entries)
     }
 }
 
@@ -1426,7 +1460,7 @@ mod ntfs_mft {
             parent_arena: u32,
             override_name: Option<Box<str>>,
             depth: usize,
-            entries: &HashMap<u64, TempEntry>,
+            entries: &mut HashMap<u64, TempEntry>,
             children_map: &HashMap<u64, Vec<u64>>,
             nodes: &mut Vec<FsNode>,
             file_ids: &mut Vec<u32>,
@@ -1434,9 +1468,9 @@ mod ntfs_mft {
             if depth > 256 {
                 return None;
             }
-            let entry = entries.get(&rec_id)?;
+            let entry = entries.remove(&rec_id)?;
             let id = nodes.len() as u32;
-            let name = override_name.unwrap_or_else(|| entry.name.clone());
+            let name = override_name.unwrap_or(entry.name);
             nodes.push(FsNode {
                 parent: parent_arena,
                 is_dir: entry.is_dir,
@@ -1487,7 +1521,7 @@ mod ntfs_mft {
             NO_PARENT,
             Some(Box::from(root_name)),
             0,
-            &base_entries,
+            &mut base_entries,
             &children_map,
             &mut nodes,
             &mut file_ids,
@@ -1513,7 +1547,6 @@ mod ntfs_mft {
 
 #[cfg(not(windows))]
 mod win_fast {
-    use super::RawFile;
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
@@ -1532,26 +1565,24 @@ mod win_fast {
 
     pub fn read_dir_fast_wide(
         dir_wide_slash: &mut Vec<u16>,
-    ) -> Result<(Vec<RawFile>, Vec<(Box<str>, Vec<u16>)>, u64), ()> {
+    ) -> Result<super::RawDirectory, ()> {
         let s = String::from_utf16_lossy(dir_wide_slash);
         let path = Path::new(&s);
         let Ok(rd) = fs::read_dir(path) else {
             return Err(());
         };
-        let mut files = Vec::new();
-        let mut dirs = Vec::new();
-        let mut skipped = 0u64;
+        let mut entries = super::RawDirectory::default();
         for item in rd {
             let Ok(entry) = item else {
-                skipped += 1;
+                entries.skipped += 1;
                 continue;
             };
             let Ok(meta) = fs::symlink_metadata(entry.path()) else {
-                skipped += 1;
+                entries.skipped += 1;
                 continue;
             };
             if meta.file_type().is_symlink() {
-                skipped += 1;
+                entries.skipped += 1;
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned().into_boxed_str();
@@ -1559,12 +1590,12 @@ mod win_fast {
                 let mut child_wide: Vec<u16> = entry.path().to_string_lossy().encode_utf16().collect();
                 child_wide.push(b'/' as u16);
                 let _ = OsStrExt::as_bytes;
-                dirs.push((name, child_wide));
+                entries.dirs.push((name, child_wide));
             } else {
-                files.push(RawFile { name, size: meta.len() });
+                entries.push_file(name, meta.len());
             }
         }
-        Ok((files, dirs, skipped))
+        Ok(entries)
     }
 }
 
@@ -1583,20 +1614,24 @@ fn scan_dir_recursive_wide(
             files: Vec::new(),
             subdirs: Vec::new(),
             skipped: 0,
+            size: 0,
+            sorted_children: Vec::new(),
         };
     }
 
-    let Ok((files, dir_entries, skipped)) = win_fast::read_dir_fast_wide(&mut dir_wide_slash) else {
+    let Ok(RawDirectory { files, dirs: dir_entries, skipped, bytes: dir_bytes }) =
+        win_fast::read_dir_fast_wide(&mut dir_wide_slash) else {
         return RawDirTree {
             name,
             files: Vec::new(),
             subdirs: Vec::new(),
             skipped: 1,
+            size: 0,
+            sorted_children: Vec::new(),
         };
     };
     drop(dir_wide_slash);
 
-    let dir_bytes: u64 = files.iter().map(|f| f.size).sum();
     counters.dirs.fetch_add(1, Ordering::Relaxed);
     if !files.is_empty() {
         counters.files.fetch_add(files.len() as u64, Ordering::Relaxed);
@@ -1615,11 +1650,32 @@ fn scan_dir_recursive_wide(
             .collect()
     };
 
+    let size = dir_bytes + subdirs.iter().map(|directory| directory.size).sum::<u64>();
+    let count = subdirs.len() + files.len();
+    // The walker already runs on worker threads. Sort wide directories here,
+    // where their child sizes are local, before the serial arena pass.
+    let sorted_children = if count >= 64 && count <= u32::MAX as usize {
+        let mut children: Vec<u32> = (0..count as u32).collect();
+        children.sort_unstable_by_key(|&index| {
+            let index = index as usize;
+            std::cmp::Reverse(if index < subdirs.len() {
+                subdirs[index].size
+            } else {
+                files[index - subdirs.len()].size
+            })
+        });
+        children
+    } else {
+        Vec::new()
+    };
+
     RawDirTree {
         name,
         files,
         subdirs,
         skipped,
+        size,
+        sorted_children,
     }
 }
 
@@ -1642,7 +1698,6 @@ fn flatten_tree(
         children: Box::default(),
     });
 
-    let mut total_size = 0u64;
     let mut total_files = 0u32;
     let mut total_dirs = 0u32;
     let mut child_ids: Vec<u32> = Vec::with_capacity(raw.files.len() + raw.subdirs.len());
@@ -1650,7 +1705,6 @@ fn flatten_tree(
     for sub in raw.subdirs {
         let child_id = flatten_tree(sub, id, nodes, file_ids, skipped_total);
         let child = &nodes[child_id as usize];
-        total_size += child.size;
         total_files = total_files.saturating_add(child.file_count);
         total_dirs = total_dirs.saturating_add(1 + child.dir_count);
         child_ids.push(child_id);
@@ -1658,7 +1712,6 @@ fn flatten_tree(
 
     for f in raw.files {
         let fid = nodes.len() as u32;
-        total_size += f.size;
         total_files = total_files.saturating_add(1);
         nodes.push(FsNode {
             parent: id,
@@ -1673,9 +1726,18 @@ fn flatten_tree(
         child_ids.push(fid);
     }
 
-    child_ids.sort_unstable_by(|&a, &b| nodes[b as usize].size.cmp(&nodes[a as usize].size));
+    let child_ids = if raw.sorted_children.is_empty() {
+        child_ids.sort_unstable_by(|&a, &b| nodes[b as usize].size.cmp(&nodes[a as usize].size));
+        child_ids
+    } else {
+        let mut order = raw.sorted_children;
+        for index in &mut order {
+            *index = child_ids[*index as usize];
+        }
+        order
+    };
     let node = &mut nodes[id as usize];
-    node.size = total_size;
+    node.size = raw.size;
     node.file_count = total_files;
     node.dir_count = total_dirs;
     node.children = child_ids.into_boxed_slice();
@@ -1795,14 +1857,16 @@ pub fn scan_path(root: &Path, counters: &ScanCounters) -> ScanReport {
             counters.dirs.store(0, Ordering::Relaxed);
             counters.bytes.store(0, Ordering::Relaxed);
 
-            let threads = effective_worker_threads(true);
+            let threads = effective_worker_threads(true).min(16);
 
+            let walk_started = Instant::now();
             let wide_root = win_fast::root_to_extended_wide(root);
             let raw = match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
                 Ok(pool) => pool.install(|| scan_dir_recursive_wide(wide_root, root_name, counters)),
                 Err(_) => scan_dir_recursive_wide(wide_root, root_name, counters),
             };
 
+            counters.directory_walk_ms.store(walk_started.elapsed().as_millis() as u64, Ordering::Relaxed);
             let node_cap = if ram_limit_mb() < 2048 {
                 (ram_limit_mb() as usize).saturating_mul(256).clamp(16_384, 500_000)
             } else {
@@ -1839,22 +1903,28 @@ pub fn scan_path(root: &Path, counters: &ScanCounters) -> ScanReport {
         };
     }
 
-    let extensions = run_in_cpu_pool(false, || {
-        // Aggregate in arena order while consecutive files are still close in memory.
-        let extensions = compute_extension_stats(&nodes, &file_ids);
-        // Sort compact (size, id) pairs without random lookups into the node arena.
-        let mut pairs: Vec<(u64, u32)> = file_ids
-            .par_iter()
-            .map(|&id| (nodes[id as usize].size, id))
-            .collect();
-        pairs.par_sort_unstable_by(|a, b| b.0.cmp(&a.0));
-        for (id, (_, sorted_id)) in file_ids.iter_mut().zip(pairs) {
-            *id = sorted_id;
+    counters.tree_ready_ms.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+    let (extensions, pairs) = run_in_cpu_pool(false, || {
+        let extensions = || compute_extension_stats(&nodes, &file_ids);
+        let sorted_pairs = || {
+            let mut pairs: Vec<(u64, u32)> = file_ids.par_iter()
+                .map(|&id| (nodes[id as usize].size, id)).collect();
+            pairs.par_sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            pairs
+        };
+        if file_ids.len() >= 250_000 {
+            rayon::join(extensions, sorted_pairs)
+        } else {
+            (extensions(), sorted_pairs())
         }
-        extensions
     });
-    nodes.shrink_to_fit();
-    file_ids.shrink_to_fit();
+    for (id, (_, sorted_id)) in file_ids.iter_mut().zip(pairs) {
+        *id = sorted_id;
+    }
+    if ram_limit_mb() < 2048 {
+        nodes.shrink_to_fit();
+        file_ids.shrink_to_fit();
+    }
 
     let total_bytes = nodes.first().map(|n| n.size).unwrap_or(0);
     let total_files = nodes.first().map(|n| n.file_count as u64).unwrap_or(0);
@@ -3730,6 +3800,7 @@ struct PendingDelete {
 
 pub struct QuotaApp {
     drives: Vec<DriveInfo>,
+    drive_refresh: Option<Receiver<Vec<DriveInfo>>>,
     target_path: String,
     report: Option<Arc<ScanReport>>,
     dup_report: Option<DuplicateReport>,
@@ -3781,7 +3852,7 @@ pub struct QuotaApp {
     search_ancestor_ids: HashSet<u32>,
     show_log: bool,
     has_serif: bool,
-    startup_trimmed: bool,
+    title_bar_initialized: bool,
     elevated: bool,
     disk_limit_mbps: u32,
     cpu_limit_pct: u32,
@@ -4278,7 +4349,7 @@ impl QuotaApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_scan: Option<PathBuf>) -> Self {
         let has_serif = Self::configure_fonts(&cc.egui_ctx);
         Self::configure_theme(&cc.egui_ctx);
-        let drives = list_drives();
+        let drives = Vec::new();
         let elevated = is_elevated();
         let res_cfg = load_resource_settings();
         disk_limiter().set_limit_mbps(res_cfg.disk_limit_mbps);
@@ -4287,19 +4358,7 @@ impl QuotaApp {
         let default_target = initial_scan
             .as_ref()
             .map(|p| p.display().to_string())
-            .or_else(|| {
-                let system = std::env::var("SystemDrive").ok()?;
-                drives
-                    .iter()
-                    .find(|drive| {
-                        drive
-                            .root
-                            .trim_end_matches('\\')
-                            .eq_ignore_ascii_case(&system)
-                    })
-                    .map(|drive| drive.root.clone())
-            })
-            .or_else(|| drives.first().map(|d| d.root.clone()))
+            .or_else(|| std::env::var("SystemDrive").ok().map(|drive| format!("{drive}\\")))
             .unwrap_or_default();
         let init_log = if elevated {
             "Administrator mode active ($MFT enabled) — choose a drive or folder to scan."
@@ -4310,6 +4369,7 @@ impl QuotaApp {
 
         let mut app = Self {
             drives,
+            drive_refresh: None,
             target_path: default_target,
             report: None,
             dup_report: None,
@@ -4361,7 +4421,7 @@ impl QuotaApp {
             search_ancestor_ids: HashSet::new(),
             show_log: true,
             has_serif,
-            startup_trimmed: false,
+            title_bar_initialized: false,
             elevated,
             disk_limit_mbps: res_cfg.disk_limit_mbps,
             cpu_limit_pct: res_cfg.cpu_limit_pct,
@@ -4369,6 +4429,7 @@ impl QuotaApp {
             fs_watcher: None,
             live_scan: res_cfg.live_scan,
         };
+        app.refresh_drives(cc.egui_ctx.clone());
         if let Some(dir) = initial_scan {
             if dir.is_dir() {
                 app.start_scan(dir);
@@ -4737,11 +4798,22 @@ impl QuotaApp {
         }
     }
 
+    fn refresh_drives(&mut self, ctx: egui::Context) {
+        let (tx, rx) = mpsc::channel();
+        self.drive_refresh = Some(rx);
+        thread::spawn(move || {
+            let _ = tx.send(list_drives());
+            ctx.request_repaint();
+        });
+    }
+
     fn start_scan(&mut self, path: PathBuf) {
         if self.busy {
             return;
         }
-        self.fs_watcher = None;
+        if let Some(watcher) = self.fs_watcher.take() {
+            thread::spawn(move || drop(watcher));
+        }
         self.target_path = path.display().to_string();
         self.busy = true;
         self.busy_label = format!("Scanning {}...", self.target_path);
@@ -4951,6 +5023,22 @@ impl QuotaApp {
                         report.scan_engine,
                         report.skipped_entries
                     ));
+                    if let Some(counters) = &self.counters {
+                        let tree_ms = counters.tree_ready_ms.load(Ordering::Relaxed);
+                        self.push_log(format!(
+                            "Scan and tree: {tree_ms} ms | File and extension indexes: {} ms",
+                            report.duration_ms.saturating_sub(tree_ms),
+                        ));
+                    }
+                    if report.scan_engine == "FindFirstFileExW" {
+                        if let Some(counters) = &self.counters {
+                            let walk = counters.directory_walk_ms.load(Ordering::Relaxed);
+                            let tree = counters.tree_ready_ms.load(Ordering::Relaxed);
+                            self.push_log(format!(
+                                "Directory walk: {walk} ms | Arena build: {} ms", tree.saturating_sub(walk)
+                            ));
+                        }
+                    }
                     if report.scan_engine == "FindFirstFileExW"
                         && report.root.to_string_lossy().len() <= 3
                     {
@@ -4981,8 +5069,6 @@ impl QuotaApp {
                 self.rx = None;
                 if check_duplicates {
                     self.start_duplicates();
-                } else {
-                    trim_working_set();
                 }
             }
             Some(WorkerMsg::Duplicates(result)) => {
@@ -5040,7 +5126,7 @@ impl QuotaApp {
                 }
                 self.selected_nodes.clear();
                 self.active_node = None;
-                self.drives = list_drives();
+                self.refresh_drives(ctx.clone());
                 self.busy = false;
                 self.busy_label.clear();
                 self.rx = None;
@@ -5953,12 +6039,18 @@ impl eframe::App for QuotaApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if !self.startup_trimmed {
-            self.startup_trimmed = true;
+        if !self.title_bar_initialized {
+            self.title_bar_initialized = true;
             apply_dark_title_bar();
-            trim_working_set();
         }
 
+        if let Some(drives) = self.drive_refresh.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            if self.target_path.is_empty() {
+                self.target_path = drives.first().map(|drive| drive.root.clone()).unwrap_or_default();
+            }
+            self.drives = drives;
+            self.drive_refresh = None;
+        }
         self.poll_worker(ctx);
         if self.busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
