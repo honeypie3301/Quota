@@ -88,6 +88,8 @@ pub struct QuotaApp {
     cached_tiles: Vec<TreemapTile>,
     protected_tiles: HashMap<u32, Option<&'static str>>,
     protected_tiles_gen: u64,
+    cached_report_gen: u64,
+    cached_ram_cap: u32,
     cached_zoom_id: u32,
     cached_bounds: Rect,
     cached_cam_zoom: f64,
@@ -657,6 +659,8 @@ impl QuotaApp {
             cached_tiles: Vec::new(),
             protected_tiles: HashMap::new(),
             protected_tiles_gen: 0,
+            cached_report_gen: u64::MAX,
+            cached_ram_cap: 0,
             cached_zoom_id: u32::MAX,
             cached_bounds: Rect::NOTHING,
             cached_cam_zoom: 1.0,
@@ -1909,7 +1913,10 @@ impl QuotaApp {
 
         let pan_dx = self.cached_cam_pan_x - self.cam_pan_x;
         let pan_dy = self.cached_cam_pan_y - self.cam_pan_y;
+        let cur_ram_cap = ram_limit_mb();
         let cam_changed = self.cached_zoom_id != self.zoom_node_id
+            || self.cached_report_gen != self.report_gen
+            || self.cached_ram_cap != cur_ram_cap
             || self.cached_bounds != avail
             || ((self.cached_cam_zoom - self.cam_zoom) / self.cam_zoom.max(1.0)).abs() > 0.00005
             || (pan_dx * pan_dx + pan_dy * pan_dy) > 0.01;
@@ -1919,21 +1926,6 @@ impl QuotaApp {
             let v_min_y = avail.min.y as f64 + self.cam_pan_y;
             let v_w = (avail.size().x as f64) * self.cam_zoom;
             let v_h = (avail.size().y as f64) * self.cam_zoom;
-            let max_depth = if self.cam_zoom > 2000.0 {
-                28
-            } else if self.cam_zoom > 500.0 {
-                22
-            } else if self.cam_zoom > 100.0 {
-                16
-            } else if self.cam_zoom > 25.0 {
-                12
-            } else if self.cam_zoom > 6.0 {
-                9
-            } else if self.cam_zoom > 1.5 {
-                7
-            } else {
-                5
-            };
             self.cached_tiles = compute_treemap_viewport_f64(
                 report_ref,
                 self.zoom_node_id,
@@ -1942,8 +1934,10 @@ impl QuotaApp {
                 v_w,
                 v_h,
                 avail,
-                max_depth,
+                32,
             );
+            self.cached_report_gen = self.report_gen;
+            self.cached_ram_cap = cur_ram_cap;
             self.cached_zoom_id = self.zoom_node_id;
             self.cached_bounds = avail;
             self.cached_cam_zoom = self.cam_zoom;
@@ -1958,8 +1952,18 @@ impl QuotaApp {
             self.protected_tiles.clear();
             self.protected_tiles_gen = self.report_gen;
         }
-        let pointer_pos = ui.input(|i| i.pointer.hover_pos());
-        let mut hovered_node_id: Option<u32> = None;
+        let pointer_pos = ui.input(|i| i.pointer.hover_pos())
+            .filter(|p| avail.contains(*p));
+        let mut hovered_tile_idx: Option<usize> = None;
+        if let Some(p) = pointer_pos {
+            for (idx, tile) in self.cached_tiles.iter().enumerate().rev() {
+                if tile.rect.contains(p) {
+                    hovered_tile_idx = Some(idx);
+                    break;
+                }
+            }
+        }
+        let hovered_node_id = hovered_tile_idx.map(|i| self.cached_tiles[i].node_id);
 
         {
             let report_ref = self.report.as_ref().unwrap();
@@ -1968,15 +1972,10 @@ impl QuotaApp {
                 !self.search_cache_query.is_empty() && self.search_pending.is_empty();
             let has_filter = active_ext.is_some() || search_active;
 
-            for tile in &self.cached_tiles {
-                let selected = self.selected_nodes.contains(&tile.node_id);
-                let active = self.active_node == Some(tile.node_id);
-                let is_hov = pointer_pos
-                    .map(|p| avail.contains(p) && tile.rect.contains(p))
-                    .unwrap_or(false);
-                if is_hov {
-                    hovered_node_id = Some(tile.node_id);
-                }
+            for (idx, tile) in self.cached_tiles.iter().enumerate() {
+                let selected = !tile.is_aggregate && self.selected_nodes.contains(&tile.node_id);
+                let active = !tile.is_aggregate && self.active_node == Some(tile.node_id);
+                let is_hov = hovered_tile_idx == Some(idx);
 
                 let ext_match = active_ext
                     .map(|ext| node_matches_ext(report_ref, tile.node_id, ext))
@@ -1994,74 +1993,86 @@ impl QuotaApp {
                 };
                 let is_match = ext_match && search_match;
 
-                let block = if tile.rect.width() > 6.0 && tile.rect.height() > 6.0 {
-                    tile.rect.shrink(1.0)
+                let min_dim = tile.rect.width().min(tile.rect.height());
+                let seam = ((min_dim - 6.0_f32) * 0.125_f32).clamp(0.0_f32, 0.5_f32);
+                let block = if seam > 0.05_f32 {
+                    tile.rect.shrink(seam)
                 } else {
                     tile.rect
                 };
+                if block.width() < 0.5_f32 || block.height() < 0.5_f32 {
+                    continue;
+                }
 
-                let protected = self
-                    .protected_tiles
-                    .entry(tile.node_id)
-                    .or_insert_with(|| {
-                        is_protected_system_path(&report_ref.node_path(tile.node_id))
-                    })
-                    .is_some();
-                let fill_color = if protected {
-                    PROTECTED_COLOR
-                } else if is_match {
-                    tile.color
+                let protected = if tile.node_id == 0 {
+                    false
                 } else {
-                    Color32::from_rgb(tile.color.r() / 4, tile.color.g() / 4, tile.color.b() / 4)
+                    self.protected_tiles
+                        .entry(tile.node_id)
+                        .or_insert_with(|| {
+                            is_protected_system_path(&report_ref.node_path(tile.node_id))
+                        })
+                        .is_some()
+                };
+                let base_color = if protected {
+                    PROTECTED_COLOR
+                } else {
+                    tile.color
+                };
+                let raw_fill = if tile.is_aggregate {
+                    lerp_color32(base_color, Color32::BLACK, 0.26_f32)
+                } else {
+                    base_color
+                };
+                let fill_color = if is_match {
+                    raw_fill
+                } else {
+                    lerp_color32(Color32::BLACK, raw_fill, 0.24_f32)
                 };
 
-                painter.rect_filled(block, Rounding::ZERO, fill_color);
-
-                if block.width() > 6.0 && block.height() > 6.0 && is_match {
-                    let top_band = Rect::from_min_max(
-                        block.min,
-                        Pos2::new(
-                            block.right(),
-                            (block.top() + block.height() * 0.45).min(block.bottom()),
-                        ),
-                    );
-                    painter.rect_filled(
-                        top_band,
-                        Rounding::ZERO,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-                    );
+                if block.width() >= 10.0_f32 && block.height() >= 10.0_f32 && is_match {
+                    let (top, mid, bot) = if !tile.is_aggregate {
+                        (
+                            lerp_color32(fill_color, Color32::WHITE, 0.11_f32),
+                            lerp_color32(fill_color, Color32::WHITE, 0.02_f32),
+                            lerp_color32(fill_color, Color32::BLACK, 0.16_f32),
+                        )
+                    } else {
+                        (
+                            lerp_color32(fill_color, Color32::WHITE, 0.05_f32),
+                            fill_color,
+                            lerp_color32(fill_color, Color32::BLACK, 0.10_f32),
+                        )
+                    };
+                    paint_gradient_rect(&painter, block, top, mid, bot);
                     painter.rect_stroke(
-                        block,
+                        block.shrink(0.5_f32),
                         Rounding::ZERO,
-                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+                        Stroke::new(1.0_f32, lerp_color32(fill_color, Color32::WHITE, 0.11_f32)),
                     );
+                } else {
+                    painter.rect_filled(block, Rounding::ZERO, fill_color);
                 }
 
                 if selected || active {
                     painter.rect_stroke(
-                        block,
+                        block.shrink(1.0_f32),
                         Rounding::ZERO,
                         Stroke::new(2.0_f32, Color32::WHITE),
                     );
-                } else if has_filter && is_match {
+                } else if is_hov
+                    || (has_filter && is_match && block.width() >= 6.0_f32 && block.height() >= 6.0_f32)
+                {
                     painter.rect_stroke(
-                        block,
-                        Rounding::ZERO,
-                        Stroke::new(1.5_f32, Color32::WHITE),
-                    );
-                } else if is_hov {
-                    painter.rect_stroke(
-                        block,
+                        block.shrink(0.75_f32),
                         Rounding::ZERO,
                         Stroke::new(1.5_f32, Color32::WHITE),
                     );
                 }
 
-                let label_rect = block.shrink2(Vec2::new(6.0, 4.0));
-                if label_rect.width() >= 26.0
-                    && label_rect.height() >= 16.0
-                    && label_rect.intersects(avail)
-                {
+                let vis_block = block.intersect(avail);
+                let label_rect = vis_block.shrink2(Vec2::new(6.0, 4.0));
+                if label_rect.width() >= 28.0 && label_rect.height() >= 16.0 {
                     let node = &report_ref.nodes[tile.node_id as usize];
                     let font = egui::FontId::monospace(10.5);
                     let fg = if is_match {
@@ -2069,11 +2080,19 @@ impl QuotaApp {
                     } else {
                         Color32::from_white_alpha(95)
                     };
+                    let (name_line, size_val) = if tile.is_aggregate {
+                        (
+                            format!("{} (+{} items)", node.name, tile.hidden_count),
+                            tile.hidden_bytes,
+                        )
+                    } else {
+                        (node.name.to_string(), node.size)
+                    };
                     let two_lines = label_rect.height() >= 30.0;
                     let primary = if two_lines {
-                        node.name.to_string()
+                        name_line
                     } else {
-                        format!("{} ({})", node.name, format_bytes(node.size))
+                        format!("{} ({})", name_line, format_bytes(size_val))
                     };
                     let paint_line = |text, pos, color| {
                         let mut job = egui::text::LayoutJob::simple(
@@ -2091,7 +2110,7 @@ impl QuotaApp {
                     if two_lines {
                         let size_color = Color32::from_white_alpha(if is_match { 195 } else { 70 });
                         paint_line(
-                            format_bytes(node.size),
+                            format_bytes(size_val),
                             label_rect.min + Vec2::new(0.0, 14.0),
                             size_color,
                         );
@@ -2111,22 +2130,31 @@ impl QuotaApp {
 
         let mut clicked_node: Option<(u32, bool)> = None;
         let mut hover_summary: Option<String> = None;
-        if let Some(nid) = hovered_node_id {
+        if let Some(tile_idx) = hovered_tile_idx {
+            let tile = &self.cached_tiles[tile_idx];
+            let nid = tile.node_id;
             let report_ref = self.report.as_ref().unwrap();
             let node = &report_ref.nodes[nid as usize];
             let rel = report_ref.node_rel_path(nid);
-            let cat = if let Some(reason) = self.protected_tiles.get(&nid).copied().flatten() {
+            let cat = if let Some(reason) = (nid != 0)
+                .then(|| self.protected_tiles.get(&nid).copied().flatten())
+                .flatten()
+            {
                 reason
             } else if node.is_dir {
                 "Folder"
             } else {
                 category_name(node.ext())
             };
-            let sz_str = format_bytes(node.size);
-            hover_summary = Some(format!("{rel} · {sz_str} · {cat}"));
-            resp.clone().on_hover_text(format!(
-                "{rel}\n{sz_str} · {cat}\nClick: Select · Scroll: Zoom · Drag: Pan · Double-click: Folder",
-            ));
+            hover_summary = if tile.is_aggregate {
+                Some(format!(
+                    "{rel} · +{} smaller items ({}) · {cat}",
+                    tile.hidden_count,
+                    format_bytes(tile.hidden_bytes)
+                ))
+            } else {
+                Some(format!("{rel} · {} · {cat}", format_bytes(node.size)))
+            };
 
             if resp.double_clicked() {
                 clicked_node = Some((nid, true));
@@ -2218,10 +2246,12 @@ impl QuotaApp {
                     self.tree_rows_key = None;
                 }
             } else {
-                if self.selected_nodes.contains(&nid) {
-                    self.selected_nodes.remove(&nid);
-                } else {
-                    self.selected_nodes.insert(nid);
+                if parent != NO_PARENT {
+                    if self.selected_nodes.contains(&nid) {
+                        self.selected_nodes.remove(&nid);
+                    } else {
+                        self.selected_nodes.insert(nid);
+                    }
                 }
                 self.reveal_in_tree(nid);
             }
@@ -3584,4 +3614,60 @@ impl eframe::App for QuotaApp {
             }
         }
     }
+}
+
+#[inline]
+fn lerp_color32(a: Color32, b: Color32, t: f32) -> Color32 {
+    let k = t.clamp(0.0_f32, 1.0_f32);
+    let r = (a.r() as f32 + (b.r() as f32 - a.r() as f32) * k).round() as u8;
+    let g = (a.g() as f32 + (b.g() as f32 - a.g() as f32) * k).round() as u8;
+    let bl = (a.b() as f32 + (b.b() as f32 - a.b() as f32) * k).round() as u8;
+    Color32::from_rgb(r, g, bl)
+}
+
+#[inline]
+fn paint_gradient_rect(
+    painter: &egui::Painter,
+    rect: Rect,
+    top: Color32,
+    mid: Color32,
+    bot: Color32,
+) {
+    let mid_y = (rect.top() + rect.bottom()) * 0.5_f32;
+    let uv = egui::epaint::WHITE_UV;
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices = vec![
+        egui::epaint::Vertex {
+            pos: Pos2::new(rect.left(), rect.top()),
+            uv,
+            color: top,
+        },
+        egui::epaint::Vertex {
+            pos: Pos2::new(rect.right(), rect.top()),
+            uv,
+            color: top,
+        },
+        egui::epaint::Vertex {
+            pos: Pos2::new(rect.left(), mid_y),
+            uv,
+            color: mid,
+        },
+        egui::epaint::Vertex {
+            pos: Pos2::new(rect.right(), mid_y),
+            uv,
+            color: mid,
+        },
+        egui::epaint::Vertex {
+            pos: Pos2::new(rect.left(), rect.bottom()),
+            uv,
+            color: bot,
+        },
+        egui::epaint::Vertex {
+            pos: Pos2::new(rect.right(), rect.bottom()),
+            uv,
+            color: bot,
+        },
+    ];
+    mesh.indices = vec![0, 1, 3, 0, 3, 2, 2, 3, 5, 2, 5, 4];
+    painter.add(egui::Shape::mesh(mesh));
 }

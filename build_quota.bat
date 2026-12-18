@@ -2869,12 +2869,20 @@ pub fn effective_tree_row_cap() -> usize {
 
 use crate::scanner::{FsNode, ScanReport};
 use eframe::egui::{Color32, Pos2, Rect};
+use std::collections::BinaryHeap;
 
 #[derive(Clone, Debug)]
 pub struct TreemapTile {
     pub node_id: u32,
     pub rect: Rect,
     pub color: Color32,
+    #[allow(dead_code)]
+    pub depth: u16,
+    #[allow(dead_code)]
+    pub is_dir: bool,
+    pub is_aggregate: bool,
+    pub hidden_count: u32,
+    pub hidden_bytes: u64,
 }
 
 pub const PROTECTED_COLOR: Color32 = Color32::from_rgb(190, 44, 49);
@@ -3109,7 +3117,7 @@ pub fn category_name(ext: &str) -> &'static str {
 
 #[allow(dead_code)]
 pub fn compute_treemap(report: &ScanReport, root_id: u32, bounds: Rect) -> Vec<TreemapTile> {
-    compute_treemap_viewport(report, root_id, bounds, bounds, 5)
+    compute_treemap_viewport(report, root_id, bounds, bounds, 32)
 }
 
 #[allow(dead_code)]
@@ -3154,18 +3162,192 @@ pub fn compute_treemap_viewport_f64(
     if root_node.size == 0 {
         return out;
     }
-    let max_tiles = crate::scanner::effective_treemap_tile_cap();
-    layout_node(
-        &report.nodes,
-        root_id,
-        v_bounds,
-        &clip,
-        0,
-        max_depth,
-        max_tiles,
-        &mut out,
-    );
+
+    let max_tiles = crate::scanner::effective_treemap_tile_cap().max(128);
+    let depth_cap = max_depth.max(24);
+    let mut pq = BinaryHeap::with_capacity(256);
+    pq.push(PendingFolder {
+        vis_area: v_bounds.visible_area(&clip),
+        node_id: root_id,
+        rect: v_bounds,
+        depth: 0,
+    });
+
+    let mut items_buf: Vec<(u32, u64)> = Vec::with_capacity(128);
+    let mut placed_buf: Vec<PlacedRegion> = Vec::with_capacity(128);
+
+    while let Some(folder) = pq.pop() {
+        let planned = out.len() + pq.len();
+        let remaining_budget = max_tiles.saturating_sub(planned);
+        let node = &report.nodes[folder.node_id as usize];
+
+        if remaining_budget < 2
+            || !should_subdivide(node, folder.rect, &clip, folder.depth, depth_cap)
+        {
+            push_node_tile(&report.nodes, folder.node_id, folder.rect, &clip, folder.depth, &mut out);
+            continue;
+        }
+
+        items_buf.clear();
+        let mut prev_sz = u64::MAX;
+        let mut sorted_desc = true;
+        for &cid in node.children.iter() {
+            let child = &report.nodes[cid as usize];
+            if child.size > 0 {
+                if child.size > prev_sz {
+                    sorted_desc = false;
+                }
+                prev_sz = child.size;
+                items_buf.push((cid, child.size));
+            }
+        }
+        if items_buf.is_empty() {
+            push_node_tile(&report.nodes, folder.node_id, folder.rect, &clip, folder.depth, &mut out);
+            continue;
+        }
+        if !sorted_desc {
+            items_buf.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        }
+
+        let per_node_cap = if pq.is_empty() {
+            remaining_budget
+        } else {
+            ((remaining_budget * 2) / 3).max(48).min(remaining_budget)
+        };
+
+        placed_buf.clear();
+        squarify_exact(&items_buf, folder.rect, &clip, per_node_cap, &mut placed_buf);
+
+        if placed_buf.is_empty() {
+            push_node_tile(&report.nodes, folder.node_id, folder.rect, &clip, folder.depth, &mut out);
+            continue;
+        }
+
+        let child_depth = folder.depth + 1;
+        for region in placed_buf.drain(..) {
+            if !region.rect.intersects(&clip) {
+                continue;
+            }
+            if region.agg_count > 0 {
+                let color = dominant_dir_color(&report.nodes, folder.node_id);
+                out.push(TreemapTile {
+                    node_id: folder.node_id,
+                    rect: region.rect.to_clamped_egui_rect(&clip),
+                    color,
+                    depth: child_depth.min(u16::MAX as usize) as u16,
+                    is_dir: true,
+                    is_aggregate: true,
+                    hidden_count: region.agg_count,
+                    hidden_bytes: region.agg_bytes,
+                });
+                continue;
+            }
+
+            let child_node = &report.nodes[region.node_id as usize];
+            if (out.len() + pq.len()) < max_tiles
+                && should_subdivide(child_node, region.rect, &clip, child_depth, depth_cap)
+            {
+                pq.push(PendingFolder {
+                    vis_area: region.rect.visible_area(&clip),
+                    node_id: region.node_id,
+                    rect: region.rect,
+                    depth: child_depth,
+                });
+            } else {
+                push_node_tile(&report.nodes, region.node_id, region.rect, &clip, child_depth, &mut out);
+            }
+        }
+    }
+
     out
+}
+
+#[inline]
+fn should_subdivide(
+    node: &FsNode,
+    rect: DRect,
+    clip: &DRect,
+    depth: usize,
+    depth_cap: usize,
+) -> bool {
+    if !node.is_dir || node.children.is_empty() || node.size == 0 || depth >= depth_cap {
+        return false;
+    }
+    let w = rect.width();
+    let h = rect.height();
+    if w < 14.0 || h < 14.0 || (w * h) < 280.0 {
+        return false;
+    }
+    let (vw, vh) = rect.visible_size(clip);
+    vw >= 3.0 && vh >= 3.0
+}
+
+#[inline]
+fn push_node_tile(
+    nodes: &[FsNode],
+    node_id: u32,
+    rect: DRect,
+    clip: &DRect,
+    depth: usize,
+    out: &mut Vec<TreemapTile>,
+) {
+    if !rect.intersects(clip) || rect.width() < 0.75 || rect.height() < 0.75 {
+        return;
+    }
+    let node = &nodes[node_id as usize];
+    let color = if node.is_dir {
+        dominant_dir_color(nodes, node_id)
+    } else {
+        category_color(node.ext())
+    };
+    out.push(TreemapTile {
+        node_id,
+        rect: rect.to_clamped_egui_rect(clip),
+        color,
+        depth: depth.min(u16::MAX as usize) as u16,
+        is_dir: node.is_dir,
+        is_aggregate: false,
+        hidden_count: 0,
+        hidden_bytes: 0,
+    });
+}
+
+#[derive(Clone, Copy)]
+struct PendingFolder {
+    vis_area: f64,
+    node_id: u32,
+    rect: DRect,
+    depth: usize,
+}
+
+impl PartialEq for PendingFolder {
+    fn eq(&self, other: &Self) -> bool {
+        self.vis_area.to_bits() == other.vis_area.to_bits() && self.node_id == other.node_id
+    }
+}
+
+impl Eq for PendingFolder {}
+
+impl PartialOrd for PendingFolder {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PendingFolder {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.vis_area
+            .total_cmp(&other.vis_area)
+            .then_with(|| other.node_id.cmp(&self.node_id))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PlacedRegion {
+    node_id: u32,
+    rect: DRect,
+    agg_count: u32,
+    agg_bytes: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -3219,29 +3401,28 @@ impl DRect {
 
     #[inline]
     fn intersects(&self, other: &Self) -> bool {
-        self.max_x >= other.min_x
-            && self.min_x <= other.max_x
-            && self.max_y >= other.min_y
-            && self.min_y <= other.max_y
+        self.max_x > other.min_x
+            && self.min_x < other.max_x
+            && self.max_y > other.min_y
+            && self.min_y < other.max_y
     }
 
     #[inline]
-    fn shrink(&self, delta: f64) -> Self {
-        let nx1 = self.min_x + delta;
-        let ny1 = self.min_y + delta;
-        let nx2 = (self.max_x - delta).max(nx1);
-        let ny2 = (self.max_y - delta).max(ny1);
-        Self {
-            min_x: nx1,
-            min_y: ny1,
-            max_x: nx2,
-            max_y: ny2,
-        }
+    fn visible_size(&self, clip: &Self) -> (f64, f64) {
+        let w = (self.max_x.min(clip.max_x) - self.min_x.max(clip.min_x)).max(0.0);
+        let h = (self.max_y.min(clip.max_y) - self.min_y.max(clip.min_y)).max(0.0);
+        (w, h)
+    }
+
+    #[inline]
+    fn visible_area(&self, clip: &Self) -> f64 {
+        let (w, h) = self.visible_size(clip);
+        w * h
     }
 
     #[inline]
     fn to_clamped_egui_rect(&self, clip: &Self) -> Rect {
-        let pad = 32.0_f64;
+        let pad = 64.0_f64;
         let x1 = self.min_x.max(clip.min_x - pad).min(clip.max_x + pad);
         let y1 = self.min_y.max(clip.min_y - pad).min(clip.max_y + pad);
         let x2 = self.max_x.max(clip.min_x - pad).min(clip.max_x + pad);
@@ -3250,84 +3431,6 @@ impl DRect {
             Pos2::new(x1 as f32, y1 as f32),
             Pos2::new(x2.max(x1) as f32, y2.max(y1) as f32),
         )
-    }
-}
-
-fn layout_node(
-    nodes: &[FsNode],
-    node_id: u32,
-    rect: DRect,
-    viewport_clip: &DRect,
-    depth: usize,
-    max_depth: usize,
-    max_tiles: usize,
-    out: &mut Vec<TreemapTile>,
-) {
-    if out.len() >= max_tiles
-        || !rect.intersects(viewport_clip)
-        || rect.width() < 2.0
-        || rect.height() < 2.0
-    {
-        return;
-    }
-    let node = &nodes[node_id as usize];
-    if node.size == 0 {
-        return;
-    }
-
-    if !node.is_dir
-        || node.children.is_empty()
-        || depth >= max_depth
-        || rect.width() < 10.0
-        || rect.height() < 10.0
-    {
-        let color = if node.is_dir {
-            dominant_dir_color(nodes, node_id)
-        } else {
-            category_color(node.ext())
-        };
-        out.push(TreemapTile {
-            node_id,
-            rect: rect.to_clamped_egui_rect(viewport_clip),
-            color,
-        });
-        return;
-    }
-
-    let items: Vec<(u32, f64)> = node
-        .children
-        .iter()
-        .copied()
-        .filter(|&cid| nodes[cid as usize].size > 0)
-        .map(|cid| (cid, nodes[cid as usize].size as f64))
-        .collect();
-
-    if items.is_empty() {
-        return;
-    }
-
-    let mut placed = Vec::new();
-    squarify(&items, rect, viewport_clip, &mut placed);
-
-    for (cid, child_rect) in placed {
-        let inset = if nodes[cid as usize].is_dir
-            && child_rect.width() > 14.0
-            && child_rect.height() > 14.0
-        {
-            child_rect.shrink(1.0)
-        } else {
-            child_rect
-        };
-        layout_node(
-            nodes,
-            cid,
-            inset,
-            viewport_clip,
-            depth + 1,
-            max_depth,
-            max_tiles,
-            out,
-        );
     }
 }
 
@@ -3345,107 +3448,184 @@ fn dominant_dir_color(nodes: &[FsNode], dir_id: u32) -> Color32 {
     Color32::from_rgb(94, 102, 118)
 }
 
-fn squarify(items: &[(u32, f64)], bounds: DRect, clip: &DRect, out: &mut Vec<(u32, DRect)>) {
-    let total: f64 = items.iter().map(|(_, v)| *v).sum();
-    if total <= 0.0 {
+fn squarify_exact(
+    items: &[(u32, u64)],
+    bounds: DRect,
+    clip: &DRect,
+    max_regions: usize,
+    out: &mut Vec<PlacedRegion>,
+) {
+    let mut remaining_bytes: u64 = items.iter().map(|(_, v)| *v).sum();
+    if remaining_bytes == 0 || !bounds.intersects(clip) || max_regions == 0 {
         return;
     }
-
-    let area_rem = bounds.width() * bounds.height();
-    let scale = area_rem / total;
 
     let mut cur_rect = bounds;
     let mut idx = 0usize;
 
     while idx < items.len() && cur_rect.intersects(clip) {
-        let w = cur_rect.width().min(cur_rect.height());
-        if w <= 0.5 || cur_rect.width() < 2.0 || cur_rect.height() < 2.0 {
+        let rw = cur_rect.width();
+        let rh = cur_rect.height();
+        if rw < 0.75 || rh < 0.75 {
             break;
         }
 
+        let remaining_count = items.len() - idx;
+        if out.len() + 1 >= max_regions
+            || (remaining_count > 1 && (rw < 3.0 || rh < 3.0))
+        {
+            out.push(PlacedRegion {
+                node_id: 0,
+                rect: cur_rect,
+                agg_count: remaining_count as u32,
+                agg_bytes: remaining_bytes,
+            });
+            break;
+        }
+
+        let scale = (rw * rh) / (remaining_bytes as f64);
+        if scale <= 0.0 || !scale.is_finite() {
+            break;
+        }
+
+        let short_side = rw.min(rh);
+        let width_squared = short_side * short_side;
         let row_start = idx;
         let mut row_area = 0.0;
+        let mut row_bytes: u64 = 0;
         let mut min_area = f64::INFINITY;
         let mut max_area = 0.0_f64;
         let mut best_ratio = f64::INFINITY;
-        let width_squared = w * w;
 
         while idx < items.len() {
-            let area = items[idx].1 * scale;
+            let w_bytes = items[idx].1;
+            let area = (w_bytes as f64) * scale;
             let sum = row_area + area;
             let smallest = min_area.min(area);
             let largest = max_area.max(area);
-            // The worst ratio comes from the smallest or largest item in the row.
             let sum_squared = sum * sum;
             let ratio = ((width_squared * largest) / sum_squared)
-                .max(sum_squared / (width_squared * smallest));
+                .max(sum_squared / (width_squared * smallest.max(1e-18)));
             if idx > row_start && ratio > best_ratio {
-                row_area = sum - area;
                 break;
             }
             row_area = sum;
+            row_bytes = row_bytes.saturating_add(w_bytes);
             min_area = smallest;
             max_area = largest;
             best_ratio = ratio;
             idx += 1;
         }
 
-        let horizontal_split = cur_rect.width() >= cur_rect.height();
-        let span = if horizontal_split {
-            cur_rect.height()
+        let horizontal_split = rw >= rh;
+        let span = if horizontal_split { rh } else { rw };
+        let thickness = if span > 0.0 {
+            (row_area / span).min(if horizontal_split { rw } else { rh })
         } else {
-            cur_rect.width()
-        };
-        let thickness = if span > 0.0 { row_area / span } else { 0.0 };
-
-        let mut cursor = if horizontal_split {
-            cur_rect.min_y
-        } else {
-            cur_rect.min_x
+            0.0
         };
 
-        for &(cid, weight) in &items[row_start..idx] {
-            let len = if thickness > 0.0 {
-                (weight * scale) / thickness
+        let (row_rect, next_rect) = if horizontal_split {
+            let split_x = (cur_rect.min_x + thickness).min(cur_rect.max_x);
+            (
+                DRect::from_min_max(cur_rect.min_x, cur_rect.min_y, split_x, cur_rect.max_y),
+                DRect::from_min_max(split_x, cur_rect.min_y, cur_rect.max_x, cur_rect.max_y),
+            )
+        } else {
+            let split_y = (cur_rect.min_y + thickness).min(cur_rect.max_y);
+            (
+                DRect::from_min_max(cur_rect.min_x, cur_rect.min_y, cur_rect.max_x, split_y),
+                DRect::from_min_max(cur_rect.min_x, split_y, cur_rect.max_x, cur_rect.max_y),
+            )
+        };
+
+        if row_rect.intersects(clip) {
+            let tail_count = items.len() - row_start;
+            if tail_count > 1 && thickness < 3.0 {
+                out.push(PlacedRegion {
+                    node_id: 0,
+                    rect: cur_rect,
+                    agg_count: tail_count as u32,
+                    agg_bytes: remaining_bytes,
+                });
+                break;
+            }
+
+            let row_end_edge = if horizontal_split {
+                row_rect.max_y
             } else {
-                0.0
+                row_rect.max_x
             };
-            let tile_rect = if horizontal_split {
-                DRect::from_min_max(
-                    cur_rect.min_x,
-                    cursor,
-                    (cur_rect.min_x + thickness).min(cur_rect.max_x),
-                    (cursor + len).min(cur_rect.max_y),
-                )
+            let mut cursor = if horizontal_split {
+                row_rect.min_y
             } else {
-                DRect::from_min_max(
-                    cursor,
-                    cur_rect.min_y,
-                    (cursor + len).min(cur_rect.max_x),
-                    (cur_rect.min_y + thickness).min(cur_rect.max_y),
-                )
+                row_rect.min_x
             };
-            cursor += len;
-            if tile_rect.width() >= 2.0 && tile_rect.height() >= 2.0 && tile_rect.intersects(clip) {
-                out.push((cid, tile_rect));
+            let mut row_rem_bytes = row_bytes;
+
+            for k in row_start..idx {
+                let (cid, weight) = items[k];
+                let items_left_in_row = idx - k;
+                let len = if thickness > 0.0 {
+                    ((weight as f64) * scale) / thickness
+                } else {
+                    0.0
+                };
+
+                if items_left_in_row > 1
+                    && (len < 3.0 || out.len() + 1 >= max_regions)
+                {
+                    let tail_rect = if horizontal_split {
+                        DRect::from_min_max(row_rect.min_x, cursor, row_rect.max_x, row_end_edge)
+                    } else {
+                        DRect::from_min_max(cursor, row_rect.min_y, row_end_edge, row_rect.max_y)
+                    };
+                    if tail_rect.intersects(clip)
+                        && tail_rect.width() >= 0.75
+                        && tail_rect.height() >= 0.75
+                    {
+                        out.push(PlacedRegion {
+                            node_id: 0,
+                            rect: tail_rect,
+                            agg_count: items_left_in_row as u32,
+                            agg_bytes: row_rem_bytes,
+                        });
+                    }
+                    break;
+                }
+
+                let next_edge = if k + 1 == idx {
+                    row_end_edge
+                } else {
+                    (cursor + len).min(row_end_edge)
+                };
+                let tile_rect = if horizontal_split {
+                    DRect::from_min_max(row_rect.min_x, cursor, row_rect.max_x, next_edge)
+                } else {
+                    DRect::from_min_max(cursor, row_rect.min_y, next_edge, row_rect.max_y)
+                };
+                cursor = next_edge;
+                row_rem_bytes = row_rem_bytes.saturating_sub(weight);
+
+                if tile_rect.intersects(clip)
+                    && tile_rect.width() >= 0.75
+                    && tile_rect.height() >= 0.75
+                {
+                    out.push(PlacedRegion {
+                        node_id: cid,
+                        rect: tile_rect,
+                        agg_count: 0,
+                        agg_bytes: 0,
+                    });
+                }
             }
         }
 
-        cur_rect = if horizontal_split {
-            DRect::from_min_max(
-                (cur_rect.min_x + thickness).min(cur_rect.max_x),
-                cur_rect.min_y,
-                cur_rect.max_x,
-                cur_rect.max_y,
-            )
-        } else {
-            DRect::from_min_max(
-                cur_rect.min_x,
-                (cur_rect.min_y + thickness).min(cur_rect.max_y),
-                cur_rect.max_x,
-                cur_rect.max_y,
-            )
-        };
+        remaining_bytes = remaining_bytes.saturating_sub(row_bytes);
+        if remaining_bytes == 0 {
+            break;
+        }
+        cur_rect = next_rect;
     }
 }
 ###__QUOTA_FILE_END:src/treemap.rs
@@ -3828,6 +4008,8 @@ pub struct QuotaApp {
     cached_tiles: Vec<TreemapTile>,
     protected_tiles: HashMap<u32, Option<&'static str>>,
     protected_tiles_gen: u64,
+    cached_report_gen: u64,
+    cached_ram_cap: u32,
     cached_zoom_id: u32,
     cached_bounds: Rect,
     cached_cam_zoom: f64,
@@ -4397,6 +4579,8 @@ impl QuotaApp {
             cached_tiles: Vec::new(),
             protected_tiles: HashMap::new(),
             protected_tiles_gen: 0,
+            cached_report_gen: u64::MAX,
+            cached_ram_cap: 0,
             cached_zoom_id: u32::MAX,
             cached_bounds: Rect::NOTHING,
             cached_cam_zoom: 1.0,
@@ -5649,7 +5833,10 @@ impl QuotaApp {
 
         let pan_dx = self.cached_cam_pan_x - self.cam_pan_x;
         let pan_dy = self.cached_cam_pan_y - self.cam_pan_y;
+        let cur_ram_cap = ram_limit_mb();
         let cam_changed = self.cached_zoom_id != self.zoom_node_id
+            || self.cached_report_gen != self.report_gen
+            || self.cached_ram_cap != cur_ram_cap
             || self.cached_bounds != avail
             || ((self.cached_cam_zoom - self.cam_zoom) / self.cam_zoom.max(1.0)).abs() > 0.00005
             || (pan_dx * pan_dx + pan_dy * pan_dy) > 0.01;
@@ -5659,21 +5846,6 @@ impl QuotaApp {
             let v_min_y = avail.min.y as f64 + self.cam_pan_y;
             let v_w = (avail.size().x as f64) * self.cam_zoom;
             let v_h = (avail.size().y as f64) * self.cam_zoom;
-            let max_depth = if self.cam_zoom > 2000.0 {
-                28
-            } else if self.cam_zoom > 500.0 {
-                22
-            } else if self.cam_zoom > 100.0 {
-                16
-            } else if self.cam_zoom > 25.0 {
-                12
-            } else if self.cam_zoom > 6.0 {
-                9
-            } else if self.cam_zoom > 1.5 {
-                7
-            } else {
-                5
-            };
             self.cached_tiles = compute_treemap_viewport_f64(
                 report_ref,
                 self.zoom_node_id,
@@ -5682,8 +5854,10 @@ impl QuotaApp {
                 v_w,
                 v_h,
                 avail,
-                max_depth,
+                32,
             );
+            self.cached_report_gen = self.report_gen;
+            self.cached_ram_cap = cur_ram_cap;
             self.cached_zoom_id = self.zoom_node_id;
             self.cached_bounds = avail;
             self.cached_cam_zoom = self.cam_zoom;
@@ -5698,8 +5872,18 @@ impl QuotaApp {
             self.protected_tiles.clear();
             self.protected_tiles_gen = self.report_gen;
         }
-        let pointer_pos = ui.input(|i| i.pointer.hover_pos());
-        let mut hovered_node_id: Option<u32> = None;
+        let pointer_pos = ui.input(|i| i.pointer.hover_pos())
+            .filter(|p| avail.contains(*p));
+        let mut hovered_tile_idx: Option<usize> = None;
+        if let Some(p) = pointer_pos {
+            for (idx, tile) in self.cached_tiles.iter().enumerate().rev() {
+                if tile.rect.contains(p) {
+                    hovered_tile_idx = Some(idx);
+                    break;
+                }
+            }
+        }
+        let hovered_node_id = hovered_tile_idx.map(|i| self.cached_tiles[i].node_id);
 
         {
             let report_ref = self.report.as_ref().unwrap();
@@ -5708,15 +5892,10 @@ impl QuotaApp {
                 !self.search_cache_query.is_empty() && self.search_pending.is_empty();
             let has_filter = active_ext.is_some() || search_active;
 
-            for tile in &self.cached_tiles {
-                let selected = self.selected_nodes.contains(&tile.node_id);
-                let active = self.active_node == Some(tile.node_id);
-                let is_hov = pointer_pos
-                    .map(|p| avail.contains(p) && tile.rect.contains(p))
-                    .unwrap_or(false);
-                if is_hov {
-                    hovered_node_id = Some(tile.node_id);
-                }
+            for (idx, tile) in self.cached_tiles.iter().enumerate() {
+                let selected = !tile.is_aggregate && self.selected_nodes.contains(&tile.node_id);
+                let active = !tile.is_aggregate && self.active_node == Some(tile.node_id);
+                let is_hov = hovered_tile_idx == Some(idx);
 
                 let ext_match = active_ext
                     .map(|ext| node_matches_ext(report_ref, tile.node_id, ext))
@@ -5734,74 +5913,86 @@ impl QuotaApp {
                 };
                 let is_match = ext_match && search_match;
 
-                let block = if tile.rect.width() > 6.0 && tile.rect.height() > 6.0 {
-                    tile.rect.shrink(1.0)
+                let min_dim = tile.rect.width().min(tile.rect.height());
+                let seam = ((min_dim - 6.0_f32) * 0.125_f32).clamp(0.0_f32, 0.5_f32);
+                let block = if seam > 0.05_f32 {
+                    tile.rect.shrink(seam)
                 } else {
                     tile.rect
                 };
+                if block.width() < 0.5_f32 || block.height() < 0.5_f32 {
+                    continue;
+                }
 
-                let protected = self
-                    .protected_tiles
-                    .entry(tile.node_id)
-                    .or_insert_with(|| {
-                        is_protected_system_path(&report_ref.node_path(tile.node_id))
-                    })
-                    .is_some();
-                let fill_color = if protected {
-                    PROTECTED_COLOR
-                } else if is_match {
-                    tile.color
+                let protected = if tile.node_id == 0 {
+                    false
                 } else {
-                    Color32::from_rgb(tile.color.r() / 4, tile.color.g() / 4, tile.color.b() / 4)
+                    self.protected_tiles
+                        .entry(tile.node_id)
+                        .or_insert_with(|| {
+                            is_protected_system_path(&report_ref.node_path(tile.node_id))
+                        })
+                        .is_some()
+                };
+                let base_color = if protected {
+                    PROTECTED_COLOR
+                } else {
+                    tile.color
+                };
+                let raw_fill = if tile.is_aggregate {
+                    lerp_color32(base_color, Color32::BLACK, 0.26_f32)
+                } else {
+                    base_color
+                };
+                let fill_color = if is_match {
+                    raw_fill
+                } else {
+                    lerp_color32(Color32::BLACK, raw_fill, 0.24_f32)
                 };
 
-                painter.rect_filled(block, Rounding::ZERO, fill_color);
-
-                if block.width() > 6.0 && block.height() > 6.0 && is_match {
-                    let top_band = Rect::from_min_max(
-                        block.min,
-                        Pos2::new(
-                            block.right(),
-                            (block.top() + block.height() * 0.45).min(block.bottom()),
-                        ),
-                    );
-                    painter.rect_filled(
-                        top_band,
-                        Rounding::ZERO,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-                    );
+                if block.width() >= 10.0_f32 && block.height() >= 10.0_f32 && is_match {
+                    let (top, mid, bot) = if !tile.is_aggregate {
+                        (
+                            lerp_color32(fill_color, Color32::WHITE, 0.11_f32),
+                            lerp_color32(fill_color, Color32::WHITE, 0.02_f32),
+                            lerp_color32(fill_color, Color32::BLACK, 0.16_f32),
+                        )
+                    } else {
+                        (
+                            lerp_color32(fill_color, Color32::WHITE, 0.05_f32),
+                            fill_color,
+                            lerp_color32(fill_color, Color32::BLACK, 0.10_f32),
+                        )
+                    };
+                    paint_gradient_rect(&painter, block, top, mid, bot);
                     painter.rect_stroke(
-                        block,
+                        block.shrink(0.5_f32),
                         Rounding::ZERO,
-                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+                        Stroke::new(1.0_f32, lerp_color32(fill_color, Color32::WHITE, 0.11_f32)),
                     );
+                } else {
+                    painter.rect_filled(block, Rounding::ZERO, fill_color);
                 }
 
                 if selected || active {
                     painter.rect_stroke(
-                        block,
+                        block.shrink(1.0_f32),
                         Rounding::ZERO,
                         Stroke::new(2.0_f32, Color32::WHITE),
                     );
-                } else if has_filter && is_match {
+                } else if is_hov
+                    || (has_filter && is_match && block.width() >= 6.0_f32 && block.height() >= 6.0_f32)
+                {
                     painter.rect_stroke(
-                        block,
-                        Rounding::ZERO,
-                        Stroke::new(1.5_f32, Color32::WHITE),
-                    );
-                } else if is_hov {
-                    painter.rect_stroke(
-                        block,
+                        block.shrink(0.75_f32),
                         Rounding::ZERO,
                         Stroke::new(1.5_f32, Color32::WHITE),
                     );
                 }
 
-                let label_rect = block.shrink2(Vec2::new(6.0, 4.0));
-                if label_rect.width() >= 26.0
-                    && label_rect.height() >= 16.0
-                    && label_rect.intersects(avail)
-                {
+                let vis_block = block.intersect(avail);
+                let label_rect = vis_block.shrink2(Vec2::new(6.0, 4.0));
+                if label_rect.width() >= 28.0 && label_rect.height() >= 16.0 {
                     let node = &report_ref.nodes[tile.node_id as usize];
                     let font = egui::FontId::monospace(10.5);
                     let fg = if is_match {
@@ -5809,11 +6000,19 @@ impl QuotaApp {
                     } else {
                         Color32::from_white_alpha(95)
                     };
+                    let (name_line, size_val) = if tile.is_aggregate {
+                        (
+                            format!("{} (+{} items)", node.name, tile.hidden_count),
+                            tile.hidden_bytes,
+                        )
+                    } else {
+                        (node.name.to_string(), node.size)
+                    };
                     let two_lines = label_rect.height() >= 30.0;
                     let primary = if two_lines {
-                        node.name.to_string()
+                        name_line
                     } else {
-                        format!("{} ({})", node.name, format_bytes(node.size))
+                        format!("{} ({})", name_line, format_bytes(size_val))
                     };
                     let paint_line = |text, pos, color| {
                         let mut job = egui::text::LayoutJob::simple(
@@ -5831,7 +6030,7 @@ impl QuotaApp {
                     if two_lines {
                         let size_color = Color32::from_white_alpha(if is_match { 195 } else { 70 });
                         paint_line(
-                            format_bytes(node.size),
+                            format_bytes(size_val),
                             label_rect.min + Vec2::new(0.0, 14.0),
                             size_color,
                         );
@@ -5851,22 +6050,31 @@ impl QuotaApp {
 
         let mut clicked_node: Option<(u32, bool)> = None;
         let mut hover_summary: Option<String> = None;
-        if let Some(nid) = hovered_node_id {
+        if let Some(tile_idx) = hovered_tile_idx {
+            let tile = &self.cached_tiles[tile_idx];
+            let nid = tile.node_id;
             let report_ref = self.report.as_ref().unwrap();
             let node = &report_ref.nodes[nid as usize];
             let rel = report_ref.node_rel_path(nid);
-            let cat = if let Some(reason) = self.protected_tiles.get(&nid).copied().flatten() {
+            let cat = if let Some(reason) = (nid != 0)
+                .then(|| self.protected_tiles.get(&nid).copied().flatten())
+                .flatten()
+            {
                 reason
             } else if node.is_dir {
                 "Folder"
             } else {
                 category_name(node.ext())
             };
-            let sz_str = format_bytes(node.size);
-            hover_summary = Some(format!("{rel} · {sz_str} · {cat}"));
-            resp.clone().on_hover_text(format!(
-                "{rel}\n{sz_str} · {cat}\nClick: Select · Scroll: Zoom · Drag: Pan · Double-click: Folder",
-            ));
+            hover_summary = if tile.is_aggregate {
+                Some(format!(
+                    "{rel} · +{} smaller items ({}) · {cat}",
+                    tile.hidden_count,
+                    format_bytes(tile.hidden_bytes)
+                ))
+            } else {
+                Some(format!("{rel} · {} · {cat}", format_bytes(node.size)))
+            };
 
             if resp.double_clicked() {
                 clicked_node = Some((nid, true));
@@ -5958,10 +6166,12 @@ impl QuotaApp {
                     self.tree_rows_key = None;
                 }
             } else {
-                if self.selected_nodes.contains(&nid) {
-                    self.selected_nodes.remove(&nid);
-                } else {
-                    self.selected_nodes.insert(nid);
+                if parent != NO_PARENT {
+                    if self.selected_nodes.contains(&nid) {
+                        self.selected_nodes.remove(&nid);
+                    } else {
+                        self.selected_nodes.insert(nid);
+                    }
                 }
                 self.reveal_in_tree(nid);
             }
@@ -7324,6 +7534,62 @@ impl eframe::App for QuotaApp {
             }
         }
     }
+}
+
+#[inline]
+fn lerp_color32(a: Color32, b: Color32, t: f32) -> Color32 {
+    let k = t.clamp(0.0_f32, 1.0_f32);
+    let r = (a.r() as f32 + (b.r() as f32 - a.r() as f32) * k).round() as u8;
+    let g = (a.g() as f32 + (b.g() as f32 - a.g() as f32) * k).round() as u8;
+    let bl = (a.b() as f32 + (b.b() as f32 - a.b() as f32) * k).round() as u8;
+    Color32::from_rgb(r, g, bl)
+}
+
+#[inline]
+fn paint_gradient_rect(
+    painter: &egui::Painter,
+    rect: Rect,
+    top: Color32,
+    mid: Color32,
+    bot: Color32,
+) {
+    let mid_y = (rect.top() + rect.bottom()) * 0.5_f32;
+    let uv = egui::epaint::WHITE_UV;
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices = vec![
+        egui::epaint::Vertex {
+            pos: Pos2::new(rect.left(), rect.top()),
+            uv,
+            color: top,
+        },
+        egui::epaint::Vertex {
+            pos: Pos2::new(rect.right(), rect.top()),
+            uv,
+            color: top,
+        },
+        egui::epaint::Vertex {
+            pos: Pos2::new(rect.left(), mid_y),
+            uv,
+            color: mid,
+        },
+        egui::epaint::Vertex {
+            pos: Pos2::new(rect.right(), mid_y),
+            uv,
+            color: mid,
+        },
+        egui::epaint::Vertex {
+            pos: Pos2::new(rect.left(), rect.bottom()),
+            uv,
+            color: bot,
+        },
+        egui::epaint::Vertex {
+            pos: Pos2::new(rect.right(), rect.bottom()),
+            uv,
+            color: bot,
+        },
+    ];
+    mesh.indices = vec![0, 1, 3, 0, 3, 2, 2, 3, 5, 2, 5, 4];
+    painter.add(egui::Shape::mesh(mesh));
 }
 ###__QUOTA_FILE_END:src/gui.rs
 ###__QUOTA_B64_BEGIN:assets/icon.ico

@@ -650,8 +650,29 @@ export async function deletePathsFromDirectoryHandle(
   return { deleted, deletedRelPaths, errors };
 }
 
-const MB = 1024 * 1024;
+const KB = 1024;
+const MB = 1024 * KB;
 const GB = 1024 * MB;
+
+function makeDenseCluster(
+  prefix: string,
+  ext: string,
+  count: number,
+  baseSize: number,
+  hashSeed: string
+): VirtualFileEntry[] {
+  const entries: VirtualFileEntry[] = [];
+  for (let i = 0; i < count; i++) {
+    const pad = String(i + 1).padStart(3, '0');
+    const size = Math.max(4 * KB, Math.round(baseSize * (1 - ((i * 11) % 61) / 100)));
+    entries.push({
+      relPath: `${prefix}/part_${pad}.${ext}`,
+      size,
+      hashHint: `${hashSeed}${pad}`,
+    });
+  }
+  return entries;
+}
 
 export function generatePreviewVolume(variant = 0): {
   rootName: string;
@@ -661,28 +682,99 @@ export function generatePreviewVolume(variant = 0): {
     {
       rootName: 'C:\\ (Local Disk)',
       files: [
-        { relPath: 'Users/Dev/Videos/4K_Capture_Raw.mkv', size: Math.round(14.8 * GB), hashHint: 'a19f08c2e14b9011' },
-        { relPath: 'Users/Dev/Videos/Backups/4K_Capture_Raw_Copy.mkv', size: Math.round(14.8 * GB), hashHint: 'a19f08c2e14b9011' },
-        { relPath: 'Users/Dev/VirtualMachines/Win11_Dev.vhdx', size: Math.round(28.4 * GB), hashHint: 'b822c4a10f9d2210' },
+        // Root OS & system files
+        { relPath: 'pagefile.sys', size: Math.round(13.0 * GB), hashHint: '00aa1100bb220001' },
+        { relPath: 'hiberfil.sys', size: Math.round(8.4 * GB), hashHint: '00aa1100bb220002' },
+        { relPath: 'swapfile.sys', size: Math.round(1.2 * GB), hashHint: '00aa1100bb220003' },
+        { relPath: 'DumpStack.log.tmp', size: Math.round(148 * MB), hashHint: '00aa1100bb220004' },
+
+        // Protected Windows OS tree (System32, WinSxS, SysWOW64, Servicing, SoftwareDistribution)
+        { relPath: 'Windows/System32/MRT.exe', size: Math.round(285 * MB), hashHint: 'sys32_0002' },
+        { relPath: 'Windows/System32/ntoskrnl.exe', size: Math.round(24 * MB), hashHint: 'sys32_0001' },
+        { relPath: 'Windows/System32/DriverStore/FileRepository/nvaci.inf_amd64/nvlddmkm.sys', size: Math.round(1.4 * GB), hashHint: 'sys32_0003' },
+        { relPath: 'Windows/System32/DriverStore/FileRepository/nvaci.inf_amd64/nvwgf2umx.dll', size: Math.round(920 * MB), hashHint: 'sys32_0004' },
+        { relPath: 'Windows/System32/DriverStore/FileRepository/nvaci.inf_amd64/nvopencl64.dll', size: Math.round(580 * MB), hashHint: 'sys32_0005' },
+        ...makeDenseCluster('Windows/System32/config/RegBack', 'dat', 24, 95 * MB, 'regb_'),
+        ...makeDenseCluster('Windows/WinSxS/amd64_microsoft-windows-core', 'dll', 70, 82 * MB, 'wsxs_'),
+        ...makeDenseCluster('Windows/WinSxS/Backup', 'manifest', 55, 65 * MB, 'wsxb_'),
+        ...makeDenseCluster('Windows/WinSxS/Temp', 'cab', 40, 58 * MB, 'wsxt_'),
+        { relPath: 'Windows/SoftwareDistribution/Download/Win11_24H2_Delta.cab', size: Math.round(3.8 * GB), hashHint: 'bb22cc33dd44ee55' },
+        { relPath: 'Windows/SoftwareDistribution/Download/Cumulative_LCU.msu', size: Math.round(1.9 * GB), hashHint: 'bb22cc33dd44ee56' },
+        ...makeDenseCluster('Windows/SysWOW64/en-US', 'mui', 34, 48 * MB, 'wowmui_'),
+        { relPath: 'Windows/Boot/EFI/bootmgfw.efi', size: Math.round(18 * MB), hashHint: 'boot_0001' },
+
+        // Games & large modular asset directories
+        { relPath: 'Games/CyberCity/Data/basegame_5_video.archive', size: Math.round(12.5 * GB), hashHint: 'd90184bb1200451a' },
+        { relPath: 'Games/CyberCity/Data/basegame_3_nightcity.archive', size: Math.round(11.1 * GB), hashHint: 'd90184bb1200451b' },
+        { relPath: 'Games/CyberCity/Data/ep1_2_gameplay.archive', size: Math.round(5.48 * GB), hashHint: 'd90184bb1200451c' },
+        { relPath: 'Games/CyberCity/Data/audio_2_soundbanks.archive', size: Math.round(8.29 * GB), hashHint: 'f4019922cc11aa09' },
+        { relPath: 'Games/CyberCity/Data/basegame_4_assets.archive', size: Math.round(6.57 * GB), hashHint: 'cc_004' },
+        { relPath: 'Games/CyberCity/Movies/cutscenes_4k.mkv', size: Math.round(6.8 * GB), hashHint: 'd90184bb1200451d' },
+        ...makeDenseCluster('Games/CyberCity/Data/localization', 'pak', 28, 190 * MB, 'cc_loc_'),
+        { relPath: 'Games/CyberCity/Binaries/Win64/CyberCity.exe', size: Math.round(460 * MB), hashHint: 'e1240019aa8812bc' },
+        { relPath: 'Games/HorizonSim/Assets/pack-e06470575.pak', size: Math.round(10.4 * GB), hashHint: 'hs_0001' },
+        { relPath: 'Games/HorizonSim/Assets/data014.cpk', size: Math.round(6.99 * GB), hashHint: 'hs_0002' },
+        { relPath: 'Games/HorizonSim/Assets/data016.cpk', size: Math.round(2.83 * GB), hashHint: 'hs_0004' },
+        ...makeDenseCluster('Games/HorizonSim/Mods/Terrain', 'cpk', 32, 165 * MB, 'hs_mod_'),
+
+        // Users/Dev: Videos, VMs, Downloads, Projects, Gradle, Pictures, Music, Documents, AppData
+        { relPath: 'Users/Dev/VirtualMachines/Win11_Dev_Snapshot.vhdx', size: Math.round(14.2 * GB), hashHint: 'b822c4a10f9d2210' },
+        { relPath: 'Users/Dev/VirtualMachines/Ubuntu_Server_Lab.vmdk', size: Math.round(7.6 * GB), hashHint: 'b822c4a10f9d2211' },
+        { relPath: 'Users/Dev/Videos/Captures/4K_Capture_Raw.mkv', size: Math.round(8.8 * GB), hashHint: 'a19f08c2e14b9011' },
+        { relPath: 'Users/Dev/Videos/Backups/4K_Capture_Raw_Copy.mkv', size: Math.round(8.8 * GB), hashHint: 'a19f08c2e14b9011' },
+        { relPath: 'Users/Dev/Videos/Renders/Promo_Cut_ProRes.mov', size: Math.round(4.4 * GB), hashHint: 'vid_0003' },
+        { relPath: 'Users/Dev/Videos/Clips/Benchmark_Run_01.mp4', size: Math.round(2.1 * GB), hashHint: 'vid_0004' },
         { relPath: 'Users/Dev/Downloads/ubuntu-24.04-desktop-amd64.iso', size: Math.round(5.7 * GB), hashHint: 'c41190fa12349811' },
         { relPath: 'Users/Dev/Downloads/Archive/ubuntu-24.04-desktop-amd64.iso', size: Math.round(5.7 * GB), hashHint: 'c41190fa12349811' },
-        { relPath: 'Games/CyberCity/Data/textures_ultra.pak', size: Math.round(18.2 * GB), hashHint: 'd90184bb1200451a' },
-        { relPath: 'Games/CyberCity/Binaries/CyberCity.exe', size: Math.round(420 * MB), hashHint: 'e1240019aa8812bc' },
-        { relPath: 'Games/CyberCity/Audio/soundtrack_lossless.flac', size: Math.round(2.4 * GB), hashHint: 'f4019922cc11aa09' },
-        { relPath: 'Users/Dev/Projects/quota/target/release/deps.rlib', size: Math.round(1.9 * GB), hashHint: '1122aabbccddeeff' },
+        { relPath: 'Users/Dev/Downloads/Installers/VisualStudioSetup.exe', size: Math.round(620 * MB), hashHint: 'dl_vs_001' },
+        { relPath: 'Users/Dev/Downloads/Installers/Duplicate/VisualStudioSetup.exe', size: Math.round(620 * MB), hashHint: 'dl_vs_001' },
+        { relPath: 'Users/Dev/Downloads/Datasets/telemetry_2025_full.sqlite', size: Math.round(4.3 * GB), hashHint: 'dl_db_001' },
+
+        // Code / Build / Gradle / Node projects
+        { relPath: 'Users/Dev/.gradle/caches/modules-2/files-2.1/neoformruntime.jar', size: Math.round(2.8 * GB), hashHint: 'gr_001' },
+        { relPath: 'Users/Dev/.gradle/caches/modules-2/files-2.1/build_cache.bin', size: Math.round(2.09 * GB), hashHint: 'gr_002' },
+        ...makeDenseCluster('Users/Dev/.gradle/caches/transforms-4', 'bin', 40, 95 * MB, 'gr_tr_'),
+        { relPath: 'Users/Dev/Projects/quota/target/release/quota.exe', size: Math.round(12.8 * MB), hashHint: 'prj_q_01' },
+        { relPath: 'Users/Dev/Projects/quota/target/release/deps/libegui.rlib', size: Math.round(1.4 * GB), hashHint: '1122aabbccddeeff' },
         { relPath: 'Users/Dev/Projects/quota/target/debug/quota.pdb', size: Math.round(3.1 * GB), hashHint: '2233445566778899' },
+        { relPath: 'Users/Dev/Projects/quota/src/gui.rs', size: Math.round(160 * KB), hashHint: 'prj_q_src1' },
+        { relPath: 'Users/Dev/Projects/quota/src/treemap.rs', size: Math.round(28 * KB), hashHint: 'prj_q_src2' },
+        { relPath: 'Users/Dev/Projects/quota/src/scanner.rs', size: Math.round(85 * KB), hashHint: 'prj_q_src3' },
+        ...makeDenseCluster('Users/Dev/Projects/quota/node_modules/.vite/deps', 'js', 55, 65 * MB, 'nm_js_'),
         { relPath: 'Users/Dev/Projects/render-engine/assets/hdr_sky_8k.psd', size: Math.round(2.8 * GB), hashHint: '3344556677889900' },
         { relPath: 'Users/Dev/Projects/render-engine/assets/renders_pack.zip', size: Math.round(4.6 * GB), hashHint: '445566778899aabb' },
-        { relPath: 'Users/Dev/Pictures/RAW/Camera_Roll_2025.zip', size: Math.round(6.3 * GB), hashHint: '5566778899aabbcc' },
+        { relPath: 'Users/Dev/Projects/render-engine/build/shader_cache.wasm', size: Math.round(640 * MB), hashHint: 'prj_re_01' },
+        { relPath: 'Users/Dev/Projects/render-engine/src/pipeline.cpp', size: Math.round(420 * KB), hashHint: 'prj_re_02' },
+
+        // Pictures / Audio / Docs
+        { relPath: 'Users/Dev/Pictures/RAW/Camera_Roll_2025.zip', size: Math.round(4.3 * GB), hashHint: '5566778899aabbcc' },
         { relPath: 'Users/Dev/Pictures/RAW/Studio_Shot_01.raw', size: Math.round(1.4 * GB), hashHint: '66778899aabbccdd' },
         { relPath: 'Users/Dev/Pictures/RAW/Studio_Shot_01_dup.raw', size: Math.round(1.4 * GB), hashHint: '66778899aabbccdd' },
-        { relPath: 'Users/Dev/AppData/Local/Temp/installer_bundle.msi', size: Math.round(1.7 * GB), hashHint: '778899aabbccddee' },
-        { relPath: 'Users/Dev/AppData/Local/CrashDumps/memory.dmp', size: Math.round(2.2 * GB), hashHint: '8899aabbccddeeff' },
-        { relPath: 'Program Files/Adobe/Cache/media_cache_01.db', size: Math.round(3.5 * GB), hashHint: '99aabbccddeeff00' },
-        { relPath: 'Program Files/NVIDIA/Installer2/driver_pkg.exe', size: Math.round(890 * MB), hashHint: 'aa11bb22cc33dd44' },
-        { relPath: 'Windows/SoftwareDistribution/Download/update_payload.cab', size: Math.round(2.9 * GB), hashHint: 'bb22cc33dd44ee55' },
-        { relPath: 'Users/Dev/Music/Masters/Session_04.wav', size: Math.round(980 * MB), hashHint: 'cc33dd44ee55ff66' },
+        { relPath: 'Users/Dev/Pictures/Exports/Editorial_Spread_4K.png', size: Math.round(780 * MB), hashHint: 'img_0001' },
+        { relPath: 'Users/Dev/Pictures/Exports/Album_Cover_Art.jpg', size: Math.round(410 * MB), hashHint: 'img_0002' },
+        { relPath: 'Users/Dev/Music/Masters/Session_04.wav', size: Math.round(1.2 * GB), hashHint: 'cc33dd44ee55ff66' },
+        { relPath: 'Users/Dev/Music/Masters/Archive/Session_04_Copy.wav', size: Math.round(1.2 * GB), hashHint: 'cc33dd44ee55ff66' },
+        { relPath: 'Users/Dev/Music/Library/Ambient_Mix.flac', size: Math.round(740 * MB), hashHint: 'aud_0002' },
         { relPath: 'Users/Dev/Documents/Exports/Telemetry_2025.csv', size: Math.round(640 * MB), hashHint: 'dd44ee55ff667788' },
+        { relPath: 'Users/Dev/Documents/Specs/Architecture_Spec_v4.pdf', size: Math.round(320 * MB), hashHint: 'doc_0002' },
+        { relPath: 'Users/Dev/Documents/Specs/Financial_Model_2025.xlsx', size: Math.round(180 * MB), hashHint: 'doc_0003' },
+
+        // AppData caches
+        { relPath: 'Users/Dev/AppData/Local/Temp/installer_bundle.msi', size: Math.round(1.7 * GB), hashHint: '778899aabbccddee' },
+        { relPath: 'Users/Dev/AppData/Local/CrashDumps/memory.dmp', size: Math.round(2.9 * GB), hashHint: '8899aabbccddeeff' },
+        { relPath: 'Users/Dev/AppData/Local/Discord/Cache/media_cache.db', size: Math.round(920 * MB), hashHint: 'appd_01' },
+        { relPath: 'Users/Dev/AppData/Roaming/Code/User/workspaceStorage/state.vscdb', size: Math.round(540 * MB), hashHint: 'appd_02' },
+        ...makeDenseCluster('Users/Dev/AppData/Local/Microsoft/Edge/UserData', 'pak', 30, 80 * MB, 'edge_u_'),
+
+        // Program Files & Protected WindowsApps + Recycle Bin
+        { relPath: 'Program Files/Adobe/Cache/media_cache_01.db', size: Math.round(5.4 * GB), hashHint: '99aabbccddeeff00' },
+        { relPath: 'Program Files/Adobe/Premiere/AdobePremiere.exe', size: Math.round(1.2 * GB), hashHint: 'pf_001' },
+        { relPath: 'Program Files/NVIDIA/Installer2/driver_pkg.exe', size: Math.round(1.8 * GB), hashHint: 'aa11bb22cc33dd44' },
+        { relPath: 'Program Files/Microsoft/EdgeCore/134.0/msedge.dll', size: Math.round(2.85 * GB), hashHint: 'pf_002' },
+        { relPath: 'Program Files/Microsoft/EdgeWebView/Application/msedgewebview2.exe', size: Math.round(2.28 * GB), hashHint: 'pf_003' },
+        { relPath: 'Program Files/WindowsApps/Microsoft.DesktopAppInstaller/AppInstaller.msix', size: Math.round(2.6 * GB), hashHint: 'wa_001' },
+        { relPath: 'Program Files/WindowsApps/Microsoft.GamingApp/XboxApp.exe', size: Math.round(1.95 * GB), hashHint: 'wa_002' },
+        { relPath: '$Recycle.Bin/S-1-5-21-1001/Deleted_Archive_Old.7z', size: Math.round(3.6 * GB), hashHint: 'rb_001' },
       ],
     },
     {

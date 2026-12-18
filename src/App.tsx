@@ -18,9 +18,12 @@ import {
 } from './diskAnalyzer';
 import {
   CATEGORY_LEGEND,
+  PROTECTED_COLOR,
   categoryColor,
   categoryLabel,
   computeTreemap,
+  darkenHex,
+  lerpHex,
   type TreemapTile,
 } from './treemapLayout';
 
@@ -484,25 +487,22 @@ export default function App() {
     return { query, matchIds, ancestorIds, rows };
   }, [report, searchFilter, zoomNodeId]);
 
+  const protectedNodeMap = useMemo(() => {
+    const map = new Map<number, string | null>();
+    if (!report) return map;
+    for (let i = 1; i < report.nodes.length; i++) {
+      const rel = getNodeRelPath(report.nodes, i);
+      const reason = isProtectedSystemPath(rel);
+      if (reason) map.set(i, reason);
+    }
+    return map;
+  }, [report]);
+
   const tiles = useMemo(() => {
     if (!report || view !== 'app' || tab !== 'treemap') return [];
     const clamped = clampCamPan(cam.panX, cam.panY, canvasSize.width, canvasSize.height, cam.zoom);
-    const maxDepth =
-      cam.zoom > 2000
-        ? 28
-        : cam.zoom > 500
-          ? 22
-          : cam.zoom > 100
-            ? 16
-            : cam.zoom > 25
-              ? 12
-              : cam.zoom > 6
-                ? 9
-                : cam.zoom > 1.5
-                  ? 7
-                  : 5;
     const maxTiles =
-      ramLimitMb >= 2048 ? 4500 : Math.max(600, Math.round((ramLimitMb / 2048) * 4500));
+      ramLimitMb >= 2048 ? 4000 : Math.max(600, Math.round((ramLimitMb / 2048) * 4000));
     return computeTreemap(
       report.nodes,
       zoomNodeId,
@@ -511,7 +511,7 @@ export default function App() {
       clamped.panX,
       clamped.panY,
       cam.zoom,
-      maxDepth,
+      32,
       maxTiles
     );
   }, [report, view, tab, zoomNodeId, canvasSize, cam, ramLimitMb]);
@@ -534,9 +534,14 @@ export default function App() {
     const hasFilter = extFilter !== null || searchActive;
 
     for (const tile of tiles) {
-      const isSelected = selectedIds.has(tile.nodeId);
-      const isActive = activeNodeId === tile.nodeId;
-      const isHovered = hoveredTile?.nodeId === tile.nodeId;
+      const isSelected = !tile.isAggregate && selectedIds.has(tile.nodeId);
+      const isActive = !tile.isAggregate && activeNodeId === tile.nodeId;
+      const isHovered =
+        hoveredTile !== null &&
+        hoveredTile.nodeId === tile.nodeId &&
+        hoveredTile.isAggregate === tile.isAggregate &&
+        Math.abs(hoveredTile.x - tile.x) < 0.5 &&
+        Math.abs(hoveredTile.y - tile.y) < 0.5;
       const extMatch =
         extFilter !== null ? nodeMatchesExt(report.nodes, tile.nodeId, extFilter) : true;
       const searchMatch = searchActive
@@ -550,74 +555,96 @@ export default function App() {
         : true;
       const isMatch = extMatch && searchMatch;
 
-      const pad = tile.w > 6 && tile.h > 6 ? 1 : 0;
-      const bx = tile.x + pad;
-      const by = tile.y + pad;
-      const bw = Math.max(0, tile.w - pad * 2);
-      const bh = Math.max(0, tile.h - pad * 2);
-      if (bw < 1 || bh < 1) continue;
+      const minDim = Math.min(tile.w, tile.h);
+      const seam = Math.max(0, Math.min(0.5, (minDim - 6) * 0.125));
+      const bx = tile.x + seam;
+      const by = tile.y + seam;
+      const bw = Math.max(0, tile.w - seam * 2);
+      const bh = Math.max(0, tile.h - seam * 2);
+      if (bw < 0.5 || bh < 0.5) continue;
+
+      const isProtected = tile.nodeId !== 0 && protectedNodeMap.has(tile.nodeId);
+      const baseColor = isProtected ? PROTECTED_COLOR : tile.color;
+      const fillColor = tile.isAggregate ? darkenHex(baseColor, 0.74) : baseColor;
 
       ctx.save();
       ctx.globalAlpha = isMatch ? 1 : 0.24;
-      ctx.fillStyle = tile.color;
-      ctx.fillRect(bx, by, bw, bh);
 
-      if (bw > 6 && bh > 6 && isMatch) {
+      if (bw >= 10 && bh >= 10 && isMatch) {
         const grad = ctx.createLinearGradient(bx, by, bx, by + bh);
-        grad.addColorStop(0, 'rgba(255,255,255,0.11)');
-        grad.addColorStop(0.5, 'rgba(255,255,255,0.02)');
-        grad.addColorStop(1, 'rgba(0,0,0,0.16)');
+        if (!tile.isAggregate) {
+          grad.addColorStop(0, lerpHex(fillColor, '#FFFFFF', 0.11));
+          grad.addColorStop(0.5, lerpHex(fillColor, '#FFFFFF', 0.02));
+          grad.addColorStop(1, lerpHex(fillColor, '#000000', 0.16));
+        } else {
+          grad.addColorStop(0, lerpHex(fillColor, '#FFFFFF', 0.05));
+          grad.addColorStop(0.5, fillColor);
+          grad.addColorStop(1, lerpHex(fillColor, '#000000', 0.1));
+        }
         ctx.fillStyle = grad;
         ctx.fillRect(bx, by, bw, bh);
 
-        ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+        ctx.strokeStyle = lerpHex(fillColor, '#FFFFFF', 0.11);
         ctx.lineWidth = 1;
         ctx.strokeRect(bx + 0.5, by + 0.5, Math.max(0, bw - 1), Math.max(0, bh - 1));
+      } else {
+        ctx.fillStyle = fillColor;
+        ctx.fillRect(bx, by, bw, bh);
       }
 
-      if (isSelected || isActive || isHovered || (hasFilter && isMatch)) {
+      if (isSelected || isActive || isHovered || (hasFilter && isMatch && bw >= 6 && bh >= 6)) {
+        const sw = isSelected || isActive ? 2 : 1.5;
+        const ins = sw * 0.5;
         ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = isSelected || isActive ? 2 : 1.5;
+        ctx.lineWidth = sw;
         ctx.strokeRect(
-          bx + 1,
-          by + 1,
-          Math.max(0, bw - 2),
-          Math.max(0, bh - 2)
+          bx + ins,
+          by + ins,
+          Math.max(0, bw - sw),
+          Math.max(0, bh - sw)
         );
       }
 
-      const innerW = bw - 12;
-      const innerH = bh - 8;
+      const vx1 = Math.max(0, bx);
+      const vy1 = Math.max(0, by);
+      const vx2 = Math.min(canvasSize.width, bx + bw);
+      const vy2 = Math.min(canvasSize.height, by + bh);
+      const innerW = vx2 - vx1 - 12;
+      const innerH = vy2 - vy1 - 8;
       if (innerW >= 28 && innerH >= 16) {
         const node = report.nodes[tile.nodeId];
         if (node) {
-          const sizeStr = formatBytes(node.size);
+          const nameLine = tile.isAggregate
+            ? `${node.name} (+${tile.hiddenCount} items)`
+            : node.name;
+          const sizeVal = tile.isAggregate ? tile.hiddenBytes : node.size;
+          const sizeStr = formatBytes(sizeVal);
           if (innerH >= 30) {
-            const fittedName = fitCanvasText(ctx, node.name, innerW);
+            const fittedName = fitCanvasText(ctx, nameLine, innerW);
             if (fittedName) {
               ctx.fillStyle = '#ffffff';
-              ctx.fillText(fittedName, bx + 6, by + 15);
+              ctx.fillText(fittedName, vx1 + 6, vy1 + 15);
 
               const fittedSize = fitCanvasText(ctx, sizeStr, innerW);
               if (fittedSize) {
                 ctx.fillStyle = 'rgba(255,255,255,0.78)';
-                ctx.fillText(fittedSize, bx + 6, by + 29);
+                ctx.fillText(fittedSize, vx1 + 6, vy1 + 29);
               }
             }
           } else {
             const fitted =
-              fitCanvasText(ctx, `${node.name} (${sizeStr})`, innerW) ||
-              fitCanvasText(ctx, node.name, innerW);
+              fitCanvasText(ctx, `${nameLine} (${sizeStr})`, innerW) ||
+              fitCanvasText(ctx, nameLine, innerW);
             if (fitted) {
               ctx.fillStyle = '#ffffff';
-              ctx.fillText(fitted, bx + 6, by + 14);
+              ctx.fillText(fitted, vx1 + 6, vy1 + 14);
             }
           }
         }
       }
       ctx.restore();
     }
-  }, [tiles, report, view, tab, canvasSize, selectedIds, activeNodeId, hoveredTile, extFilter, searchResult, zoomNodeId]);
+  }, [tiles, report, protectedNodeMap, view, tab, canvasSize, selectedIds, activeNodeId, hoveredTile, extFilter, searchResult, zoomNodeId]);
 
   const findTileAt = useCallback(
     (clientX: number, clientY: number): TreemapTile | null => {
@@ -1762,7 +1789,14 @@ export default function App() {
                         return;
                       }
                       const tile = findTileAt(e.clientX, e.clientY);
-                      setHoveredTile((prev) => (prev?.nodeId === tile?.nodeId ? prev : tile));
+                      setHoveredTile((prev) =>
+                        prev?.nodeId === tile?.nodeId &&
+                        prev?.isAggregate === tile?.isAggregate &&
+                        prev?.x === tile?.x &&
+                        prev?.y === tile?.y
+                          ? prev
+                          : tile
+                      );
                     }}
                     onPointerUp={(e) => {
                       if (panStateRef.current.active && e.pointerId === panStateRef.current.pointerId) {
@@ -1788,10 +1822,10 @@ export default function App() {
                       const tile = findTileAt(e.clientX, e.clientY);
                       if (!tile) return;
                       const node = report.nodes[tile.nodeId];
-                      if (node && node.parent !== null) {
+                      if (node && node.parent !== null && !tile.isAggregate) {
                         toggleSelectId(tile.nodeId);
-                        revealInTree(tile.nodeId);
                       }
+                      revealInTree(tile.nodeId);
                     }}
                     onDoubleClick={(e) => {
                       const tile = findTileAt(e.clientX, e.clientY);
@@ -1817,15 +1851,21 @@ export default function App() {
                   />
                 </div>
 
-                <div className="px-3 py-1.5 border-t border-neutral-900 flex flex-col xl:flex-row xl:items-center xl:justify-between gap-1 xl:gap-3 text-[11px] font-code text-neutral-400 shrink-0">
-                  <span className="block truncate whitespace-nowrap text-neutral-200 min-w-0 xl:flex-1 h-4 leading-4">
+                <div className="px-3 py-1.5 border-t border-neutral-900 flex flex-col gap-1 text-[11px] font-code text-neutral-400 shrink-0">
+                  <span className="block truncate whitespace-nowrap text-neutral-200 min-w-0 h-4 leading-4">
                     {hoveredNode && hoveredTile
-                      ? `${getNodeRelPath(report.nodes, hoveredNode.id) || hoveredNode.name} · ${formatBytes(hoveredNode.size)} · ${
-                          hoveredNode.isDir ? 'Folder' : categoryLabel(hoveredNode.ext)
-                        }`
+                      ? (() => {
+                          const rel = getNodeRelPath(report.nodes, hoveredNode.id) || hoveredNode.name;
+                          const cat =
+                            (hoveredNode.id !== 0 ? protectedNodeMap.get(hoveredNode.id) : null) ||
+                            (hoveredNode.isDir ? 'Folder' : categoryLabel(hoveredNode.ext));
+                          return hoveredTile.isAggregate
+                            ? `${rel} · +${hoveredTile.hiddenCount} smaller items (${formatBytes(hoveredTile.hiddenBytes)}) · ${cat}`
+                            : `${rel} · ${formatBytes(hoveredNode.size)} · ${cat}`;
+                        })()
                       : 'Click tile to select · Scroll to zoom · Drag to pan · Double-click folder'}
                   </span>
-                  <div className="flex flex-wrap xl:flex-nowrap items-center gap-x-2.5 gap-y-0.5 shrink-0">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 shrink-0">
                     {CATEGORY_LEGEND.map((c) => (
                       <span key={c.label} className="inline-flex items-center gap-1.5 whitespace-nowrap">
                         <span
