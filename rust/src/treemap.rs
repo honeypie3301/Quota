@@ -1,6 +1,6 @@
 // Constant reminder: ALWAYS regenerate and sync build_quota.bat and rust/build_quota.bat whenever any file in rust/ changes.
 
-use crate::scanner::{FsNode, ScanReport};
+use crate::scanner::ScanReport;
 use eframe::egui::{Color32, Pos2, Rect};
 use std::collections::BinaryHeap;
 
@@ -312,19 +312,17 @@ pub fn compute_treemap_viewport_f64(
     while let Some(folder) = pq.pop() {
         let planned = out.len() + pq.len();
         let remaining_budget = max_tiles.saturating_sub(planned);
-        let node = &report.nodes[folder.node_id as usize];
-
         if remaining_budget < 2
-            || !should_subdivide(node, folder.rect, &clip, folder.depth, depth_cap)
+            || !should_subdivide(report, folder.node_id, folder.rect, &clip, folder.depth, depth_cap)
         {
-            push_node_tile(&report.nodes, folder.node_id, folder.rect, &clip, folder.depth, &mut out);
+            push_node_tile(report, folder.node_id, folder.rect, &clip, folder.depth, &mut out);
             continue;
         }
 
         items_buf.clear();
         let mut prev_sz = u64::MAX;
         let mut sorted_desc = true;
-        for &cid in node.children.iter() {
+        for &cid in report.node_children(folder.node_id) {
             let child = &report.nodes[cid as usize];
             if child.size > 0 {
                 if child.size > prev_sz {
@@ -335,7 +333,7 @@ pub fn compute_treemap_viewport_f64(
             }
         }
         if items_buf.is_empty() {
-            push_node_tile(&report.nodes, folder.node_id, folder.rect, &clip, folder.depth, &mut out);
+            push_node_tile(report, folder.node_id, folder.rect, &clip, folder.depth, &mut out);
             continue;
         }
         if !sorted_desc {
@@ -352,7 +350,7 @@ pub fn compute_treemap_viewport_f64(
         squarify_exact(&items_buf, folder.rect, &clip, per_node_cap, &mut placed_buf);
 
         if placed_buf.is_empty() {
-            push_node_tile(&report.nodes, folder.node_id, folder.rect, &clip, folder.depth, &mut out);
+            push_node_tile(report, folder.node_id, folder.rect, &clip, folder.depth, &mut out);
             continue;
         }
 
@@ -362,7 +360,7 @@ pub fn compute_treemap_viewport_f64(
                 continue;
             }
             if region.agg_count > 0 {
-                let color = dominant_dir_color(&report.nodes, folder.node_id);
+                let color = dominant_dir_color(report, folder.node_id);
                 out.push(TreemapTile {
                     node_id: folder.node_id,
                     rect: region.rect.to_clamped_egui_rect(&clip),
@@ -376,9 +374,8 @@ pub fn compute_treemap_viewport_f64(
                 continue;
             }
 
-            let child_node = &report.nodes[region.node_id as usize];
             if (out.len() + pq.len()) < max_tiles
-                && should_subdivide(child_node, region.rect, &clip, child_depth, depth_cap)
+                && should_subdivide(report, region.node_id, region.rect, &clip, child_depth, depth_cap)
             {
                 pq.push(PendingFolder {
                     vis_area: region.rect.visible_area(&clip),
@@ -387,7 +384,7 @@ pub fn compute_treemap_viewport_f64(
                     depth: child_depth,
                 });
             } else {
-                push_node_tile(&report.nodes, region.node_id, region.rect, &clip, child_depth, &mut out);
+                push_node_tile(report, region.node_id, region.rect, &clip, child_depth, &mut out);
             }
         }
     }
@@ -397,13 +394,15 @@ pub fn compute_treemap_viewport_f64(
 
 #[inline]
 fn should_subdivide(
-    node: &FsNode,
+    report: &ScanReport,
+    node_id: u32,
     rect: DRect,
     clip: &DRect,
     depth: usize,
     depth_cap: usize,
 ) -> bool {
-    if !node.is_dir || node.children.is_empty() || node.size == 0 || depth >= depth_cap {
+    let node = &report.nodes[node_id as usize];
+    if !node.is_dir || !node.has_children() || node.size == 0 || depth >= depth_cap {
         return false;
     }
     let w = rect.width();
@@ -417,7 +416,7 @@ fn should_subdivide(
 
 #[inline]
 fn push_node_tile(
-    nodes: &[FsNode],
+    report: &ScanReport,
     node_id: u32,
     rect: DRect,
     clip: &DRect,
@@ -427,11 +426,11 @@ fn push_node_tile(
     if !rect.intersects(clip) || rect.width() < 0.75 || rect.height() < 0.75 {
         return;
     }
-    let node = &nodes[node_id as usize];
+    let node = &report.nodes[node_id as usize];
     let color = if node.is_dir {
-        dominant_dir_color(nodes, node_id)
+        dominant_dir_color(report, node_id)
     } else {
-        category_color(node.ext())
+        category_color(report.node_ext(node_id))
     };
     out.push(TreemapTile {
         node_id,
@@ -567,14 +566,14 @@ impl DRect {
     }
 }
 
-fn dominant_dir_color(nodes: &[FsNode], dir_id: u32) -> Color32 {
+fn dominant_dir_color(report: &ScanReport, dir_id: u32) -> Color32 {
     let mut cur = dir_id;
     for _ in 0..4 {
-        let Some(&first) = nodes[cur as usize].children.first() else {
+        let Some(&first) = report.node_children(cur).first() else {
             break;
         };
-        if !nodes[first as usize].is_dir {
-            return category_color(nodes[first as usize].ext());
+        if !report.nodes[first as usize].is_dir {
+            return category_color(report.node_ext(first));
         }
         cur = first;
     }

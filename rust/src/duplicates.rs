@@ -149,7 +149,7 @@ pub fn find_duplicates_cancellable(
             return None;
         }
         if !std::mem::replace(&mut excluded[id as usize], true) {
-            stack.extend_from_slice(&report.nodes[id as usize].children);
+            stack.extend_from_slice(report.node_children(id));
         }
     }
     let mut first_by_size = HashMap::new();

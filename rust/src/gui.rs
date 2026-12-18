@@ -145,7 +145,7 @@ fn node_matches_ext(report: &ScanReport, node_id: u32, ext_lower: &str) -> bool 
         return false;
     };
     if !node.is_dir {
-        let e = node.ext();
+        let e = report.node_ext(node_id);
         if ext_lower.is_empty() {
             return e.is_empty();
         }
@@ -158,15 +158,15 @@ fn node_matches_ext(report: &ScanReport, node_id: u32, ext_lower: &str) -> bool 
         if visited > 64 {
             break;
         }
-        let Some(cur) = report.nodes.get(id as usize) else {
+        if report.nodes.get(id as usize).is_none() {
             continue;
-        };
-        for &cid in cur.children.iter() {
+        }
+        for &cid in report.node_children(id) {
             let Some(child) = report.nodes.get(cid as usize) else {
                 continue;
             };
             if !child.is_dir {
-                let e = child.ext();
+                let e = report.node_ext(cid);
                 if (ext_lower.is_empty() && e.is_empty())
                     || (!ext_lower.is_empty() && e.eq_ignore_ascii_case(ext_lower))
                 {
@@ -460,9 +460,9 @@ fn write_treemap_csv(
             w,
             "{},{},{},{},{},{},{:.2},{},{}",
             csv_escape(&rel),
-            csv_escape(&n.name),
+            csv_escape(report.node_name(nid)),
             kind,
-            csv_escape(n.ext()),
+            csv_escape(report.node_ext(nid)),
             n.size,
             csv_escape(&format_bytes(n.size)),
             pct,
@@ -509,9 +509,9 @@ fn write_treemap_json(
             w,
             "    {{\"path\":\"{}\",\"name\":\"{}\",\"type\":\"{}\",\"ext\":\"{}\",\"size_bytes\":{},\"size_human\":\"{}\",\"percent\":{:.2},\"files\":{},\"dirs\":{}}}{}",
             json_escape(&rel),
-            json_escape(&n.name),
+            json_escape(report.node_name(nid)),
             kind,
-            json_escape(n.ext()),
+            json_escape(report.node_ext(nid)),
             n.size,
             json_escape(&format_bytes(n.size)),
             pct,
@@ -739,7 +739,7 @@ impl QuotaApp {
                 out.push(nid);
             }
             if n.is_dir {
-                for &cid in n.children.iter().rev() {
+                for &cid in report.node_children(nid).iter().rev() {
                     stack.push(cid);
                 }
             }
@@ -871,7 +871,7 @@ impl QuotaApp {
                 let matched = if has_sep {
                     contains_ignore_case(&report.node_rel_path(nid), &norm_needle)
                 } else {
-                    contains_ignore_case(&node.name, &norm_needle)
+                    contains_ignore_case(report.node_name(nid), &norm_needle)
                 };
                 if matched {
                     self.search_match_ids.insert(nid);
@@ -890,7 +890,7 @@ impl QuotaApp {
                 }
             }
             if node.is_dir {
-                for &cid in node.children.iter().rev() {
+                for &cid in report.node_children(nid).iter().rev() {
                     self.search_pending.push(cid);
                 }
             }
@@ -920,7 +920,7 @@ impl QuotaApp {
             let node = &nodes[nid as usize];
             if node.is_dir && (nid == self.zoom_node_id || self.search_ancestor_ids.contains(&nid))
             {
-                for &cid in node.children.iter().rev() {
+                for &cid in report.node_children(nid).iter().rev() {
                     if self.search_match_ids.contains(&cid)
                         || self.search_ancestor_ids.contains(&cid)
                     {
@@ -1294,22 +1294,30 @@ impl QuotaApp {
                             report.duration_ms.saturating_sub(tree_ms),
                         ));
                     }
-                    if report.scan_engine == "FindFirstFileExW" {
+                    if report.scan_engine == "NTFS $MFT" {
+                        if let Some(counters) = &self.counters {
+                            let parse_ms = counters.directory_walk_ms.load(Ordering::Relaxed);
+                            let tree = counters.tree_ready_ms.load(Ordering::Relaxed);
+                            self.push_log(format!(
+                                "MFT read & parse: {parse_ms} ms | Tree build: {} ms",
+                                tree.saturating_sub(parse_ms)
+                            ));
+                        }
+                    } else {
                         if let Some(counters) = &self.counters {
                             let walk = counters.directory_walk_ms.load(Ordering::Relaxed);
                             let tree = counters.tree_ready_ms.load(Ordering::Relaxed);
                             self.push_log(format!(
-                                "Directory walk: {walk} ms | Arena build: {} ms", tree.saturating_sub(walk)
+                                "Directory walk: {walk} ms | Arena build: {} ms",
+                                tree.saturating_sub(walk)
                             ));
                         }
-                    }
-                    if report.scan_engine == "FindFirstFileExW"
-                        && report.root.to_string_lossy().len() <= 3
-                    {
-                        self.push_log(
-                            "Tip: Click \"Admin (MFT)\" above to relaunch as Administrator for faster NTFS $MFT drive scans."
-                                .to_string(),
-                        );
+                        if report.root.to_string_lossy().len() <= 3 {
+                            self.push_log(
+                                "Tip: Click \"Admin (MFT)\" above to relaunch as Administrator for faster NTFS $MFT drive scans."
+                                    .to_string(),
+                            );
+                        }
                     }
                     if let Some(old_report) = self.report.replace(Arc::new(report)) {
                         thread::spawn(move || drop(old_report));
@@ -2080,13 +2088,14 @@ impl QuotaApp {
                     } else {
                         Color32::from_white_alpha(95)
                     };
+                    let node_name = report_ref.node_name(tile.node_id);
                     let (name_line, size_val) = if tile.is_aggregate {
                         (
-                            format!("{} (+{} items)", node.name, tile.hidden_count),
+                            format!("{node_name} (+{} items)", tile.hidden_count),
                             tile.hidden_bytes,
                         )
                     } else {
-                        (node.name.to_string(), node.size)
+                        (node_name.to_string(), node.size)
                     };
                     let two_lines = label_rect.height() >= 30.0;
                     let primary = if two_lines {
@@ -2144,7 +2153,7 @@ impl QuotaApp {
             } else if node.is_dir {
                 "Folder"
             } else {
-                category_name(node.ext())
+                category_name(report_ref.node_ext(nid))
             };
             hover_summary = if tile.is_aggregate {
                 Some(format!(
@@ -2194,8 +2203,8 @@ impl QuotaApp {
                                 *active_node = Some(ctx_nid);
                                 ui.close_menu();
                             }
-                        } else if !node.ext().is_empty() {
-                            let ext_l = node.ext().to_ascii_lowercase();
+                        } else if !report_ref.node_ext(ctx_nid).is_empty() {
+                            let ext_l = report_ref.node_ext(ctx_nid).to_ascii_lowercase();
                             if ui.button(format!("Highlight .{ext_l} Files")).clicked() {
                                 *ext_filter = Some(ext_l);
                                 ui.close_menu();
@@ -2305,7 +2314,7 @@ fn collect_visible_tree_rows(
     }
     let node = &report.nodes[node_id as usize];
     if node.is_dir && expanded_dirs.contains(&node_id) {
-        for &cid in node.children.iter() {
+        for &cid in report.node_children(node_id) {
             collect_visible_tree_rows(report, expanded_dirs, cid, depth + 1, cap, out);
             if out.len() >= cap {
                 break;
@@ -3117,7 +3126,7 @@ impl eframe::App for QuotaApp {
                                                 )).monospace().size(11.0).color(Color32::from_rgb(163, 163, 163));
                                                 let name_resp = Self::label_with_trailing(ui, metrics, egui::FontId::monospace(11.0),
                                                     egui::Label::new(
-                                                        egui::RichText::new(node.name.as_ref())
+                                                        egui::RichText::new(report_ref.node_name(nid))
                                                             .size(12.0)
                                                             .color(label_color),
                                                     )
@@ -3236,7 +3245,7 @@ impl eframe::App for QuotaApp {
                             if let Some(ext) = select_ext {
                                 if let Some(report_ref) = &self.report {
                                     for &fid in &report_ref.largest_files {
-                                        let node_ext = report_ref.nodes[fid as usize].ext();
+                                        let node_ext = report_ref.node_ext(fid);
                                         if (ext.is_empty() && node_ext.is_empty())
                                             || (!ext.is_empty() && node_ext.eq_ignore_ascii_case(&ext))
                                         {
@@ -3309,7 +3318,7 @@ impl eframe::App for QuotaApp {
                                                     .color(Color32::WHITE),
                                             );
                                             ui.add_space(12.0);
-                                            let category = egui::RichText::new(category_name(node.ext()))
+                                            let category = egui::RichText::new(category_name(report_ref.node_ext(fid)))
                                                 .size(11.5).color(Color32::from_rgb(140, 140, 140));
                                             let lbl_resp = Self::label_with_trailing(ui, category, egui::FontId::proportional(11.5),
                                                 egui::Label::new(
