@@ -159,7 +159,17 @@ if not defined HAS_VC (
 
 echo [4/4] Building Quota release binary (quota.exe)...
 set "CARGO_INCREMENTAL=0"
-pushd "%BUILD_DIR%"
+pushd "%BUILD_DIR%" || goto :fail
+REM Rebuild Quota even if Cargo considers an older executable up to date.
+if exist "target\release\." (
+    cargo clean --release --package quota --offline
+    if errorlevel 1 cargo clean --release --package quota
+    if errorlevel 1 (
+        popd
+        echo [ERROR] Could not clear Quota's previous release artifacts.
+        goto :fail
+    )
+)
 cargo build --release
 if errorlevel 1 (
     echo       Online build failed, retrying with offline Cargo cache...
@@ -238,8 +248,7 @@ winresource = "0.1"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
-codegen-units = 1
+lto = "off"
 strip = true
 panic = "abort"
 ###__QUOTA_FILE_END:Cargo.toml
@@ -1285,6 +1294,8 @@ mod ntfs_mft {
         let chunk_max = ((4 * 1024 * 1024) / cluster_size.max(1)).max(1) * cluster_size;
         let mut rec_index: u64 = 0;
         let mut carry: Vec<u8> = Vec::new();
+        let mut read_buf = vec![0u8; chunk_max + sector_size];
+        let mut combined = Vec::new();
         let mut bytes_processed: u64 = 0;
 
         for (lcn, clusters) in runs {
@@ -1305,32 +1316,28 @@ mod ntfs_mft {
                 if to_read % sector_size != 0 {
                     to_read = ((to_read / sector_size) + 1) * sector_size;
                 }
-                let mut buf = vec![0u8; to_read];
-                if !read_exact_at(handle_raw, base_disk_off + run_pos, &mut buf) {
+                if !read_exact_at(handle_raw, base_disk_off + run_pos, &mut read_buf[..to_read]) {
                     return None;
                 }
                 let valid_len = to_read.min(rem);
                 super::disk_limiter().throttle(valid_len as u64);
-                buf.truncate(valid_len);
 
-                let mut combined = if carry.is_empty() {
-                    buf
+                let records = if carry.is_empty() {
+                    &mut read_buf[..valid_len]
                 } else {
-                    let mut c = Vec::with_capacity(carry.len() + buf.len());
-                    c.extend_from_slice(&carry);
-                    c.extend_from_slice(&buf);
+                    combined.clear();
+                    combined.extend_from_slice(&carry);
+                    combined.extend_from_slice(&read_buf[..valid_len]);
                     carry.clear();
-                    c
+                    combined.as_mut_slice()
                 };
 
-                let full_recs = combined.len() / rec_size;
-                let tail_start = full_recs * rec_size;
-                if tail_start < combined.len() {
-                    carry.extend_from_slice(&combined[tail_start..]);
-                }
+                let full_recs = records.len() / rec_size;
+                let (complete, tail) = records.split_at_mut(full_recs * rec_size);
+                carry.extend_from_slice(tail);
 
                 let start_rec_idx = rec_index;
-                let parsed: Vec<Option<ParsedRecord>> = combined[..tail_start]
+                let parsed: Vec<Option<ParsedRecord>> = complete
                     .par_chunks_exact_mut(rec_size)
                     .enumerate()
                     .map(|(i, rec)| parse_mft_record(rec, start_rec_idx + i as u64, sector_size))
@@ -1832,18 +1839,20 @@ pub fn scan_path(root: &Path, counters: &ScanCounters) -> ScanReport {
         };
     }
 
-    // Sort compact (size, id) pairs so Rayon avoids random cache misses into nodes
-    let mut pairs: Vec<(u64, u32)> = run_in_cpu_pool(false, || {
-        let mut p: Vec<(u64, u32)> = file_ids
+    let extensions = run_in_cpu_pool(false, || {
+        // Aggregate in arena order while consecutive files are still close in memory.
+        let extensions = compute_extension_stats(&nodes, &file_ids);
+        // Sort compact (size, id) pairs without random lookups into the node arena.
+        let mut pairs: Vec<(u64, u32)> = file_ids
             .par_iter()
             .map(|&id| (nodes[id as usize].size, id))
             .collect();
-        p.par_sort_unstable_by(|a, b| b.0.cmp(&a.0));
-        p
+        pairs.par_sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        for (id, (_, sorted_id)) in file_ids.iter_mut().zip(pairs) {
+            *id = sorted_id;
+        }
+        extensions
     });
-    file_ids = pairs.drain(..).map(|(_, id)| id).collect();
-
-    let extensions = compute_extension_stats(&nodes, &file_ids);
     nodes.shrink_to_fit();
     file_ids.shrink_to_fit();
 
@@ -2309,11 +2318,13 @@ pub mod fs_watcher {
 
                     let handles = [stop_event, io_event];
                     let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, u32::MAX) };
-                    if wait == WAIT_OBJECT_0 {
-                        unsafe { CancelIo(dir_handle) };
-                        break;
-                    }
                     if wait != WAIT_OBJECT_0 + 1 {
+                        // Keep the overlapped state and buffer alive until cancellation completes.
+                        let mut transferred = 0u32;
+                        unsafe {
+                            CancelIo(dir_handle);
+                            GetOverlappedResult(dir_handle, &mut ov, &mut transferred, 1);
+                        }
                         break;
                     }
 
@@ -3063,7 +3074,6 @@ pub fn compute_treemap_viewport_f64(
         max_tiles,
         &mut out,
     );
-    out.shrink_to_fit();
     out
 }
 
@@ -3205,13 +3215,10 @@ fn layout_node(
         return;
     }
 
-    let mut placed: Vec<(u32, DRect)> = Vec::with_capacity(items.len());
-    squarify(&items, rect, &mut placed);
+    let mut placed = Vec::new();
+    squarify(&items, rect, viewport_clip, &mut placed);
 
     for (cid, child_rect) in placed {
-        if !child_rect.intersects(viewport_clip) {
-            continue;
-        }
         let inset = if nodes[cid as usize].is_dir
             && child_rect.width() > 14.0
             && child_rect.height() > 14.0
@@ -3247,7 +3254,7 @@ fn dominant_dir_color(nodes: &[FsNode], dir_id: u32) -> Color32 {
     Color32::from_rgb(94, 102, 118)
 }
 
-fn squarify(items: &[(u32, f64)], bounds: DRect, out: &mut Vec<(u32, DRect)>) {
+fn squarify(items: &[(u32, f64)], bounds: DRect, clip: &DRect, out: &mut Vec<(u32, DRect)>) {
     let total: f64 = items.iter().map(|(_, v)| *v).sum();
     if total <= 0.0 {
         return;
@@ -3259,30 +3266,37 @@ fn squarify(items: &[(u32, f64)], bounds: DRect, out: &mut Vec<(u32, DRect)>) {
     let mut cur_rect = bounds;
     let mut idx = 0usize;
 
-    while idx < items.len() {
+    while idx < items.len() && cur_rect.intersects(clip) {
         let w = cur_rect.width().min(cur_rect.height());
         if w <= 0.5 || cur_rect.width() < 2.0 || cur_rect.height() < 2.0 {
             break;
         }
 
-        let mut row: Vec<(u32, f64)> = Vec::new();
+        let row_start = idx;
         let mut row_area = 0.0;
+        let mut min_area = f64::INFINITY;
+        let mut max_area = 0.0_f64;
         let mut best_ratio = f64::INFINITY;
+        let width_squared = w * w;
 
         while idx < items.len() {
-            let (cid, val) = items[idx];
-            let a = val * scale;
-            row.push((cid, a));
-            row_area += a;
-            let ratio = worst_aspect(&row, row_area, w);
-            if row.len() == 1 || ratio <= best_ratio {
-                best_ratio = ratio;
-                idx += 1;
-            } else {
-                row.pop();
-                row_area -= a;
+            let area = items[idx].1 * scale;
+            let sum = row_area + area;
+            let smallest = min_area.min(area);
+            let largest = max_area.max(area);
+            // The worst ratio comes from the smallest or largest item in the row.
+            let sum_squared = sum * sum;
+            let ratio = ((width_squared * largest) / sum_squared)
+                .max(sum_squared / (width_squared * smallest));
+            if idx > row_start && ratio > best_ratio {
+                row_area = sum - area;
                 break;
             }
+            row_area = sum;
+            min_area = smallest;
+            max_area = largest;
+            best_ratio = ratio;
+            idx += 1;
         }
 
         let horizontal_split = cur_rect.width() >= cur_rect.height();
@@ -3299,8 +3313,12 @@ fn squarify(items: &[(u32, f64)], bounds: DRect, out: &mut Vec<(u32, DRect)>) {
             cur_rect.min_x
         };
 
-        for (cid, a) in &row {
-            let len = if thickness > 0.0 { *a / thickness } else { 0.0 };
+        for &(cid, weight) in &items[row_start..idx] {
+            let len = if thickness > 0.0 {
+                (weight * scale) / thickness
+            } else {
+                0.0
+            };
             let tile_rect = if horizontal_split {
                 DRect::from_min_max(
                     cur_rect.min_x,
@@ -3317,8 +3335,8 @@ fn squarify(items: &[(u32, f64)], bounds: DRect, out: &mut Vec<(u32, DRect)>) {
                 )
             };
             cursor += len;
-            if tile_rect.width() >= 2.0 && tile_rect.height() >= 2.0 {
-                out.push((*cid, tile_rect));
+            if tile_rect.width() >= 2.0 && tile_rect.height() >= 2.0 && tile_rect.intersects(clip) {
+                out.push((cid, tile_rect));
             }
         }
 
@@ -3338,24 +3356,6 @@ fn squarify(items: &[(u32, f64)], bounds: DRect, out: &mut Vec<(u32, DRect)>) {
             )
         };
     }
-}
-
-fn worst_aspect(row: &[(u32, f64)], sum: f64, width: f64) -> f64 {
-    if row.is_empty() || sum <= 0.0 || width <= 0.0 {
-        return f64::INFINITY;
-    }
-    let w2 = width * width;
-    let s2 = sum * sum;
-    let mut worst = 0.0_f64;
-    for &(_, a) in row {
-        if a <= 0.0 {
-            continue;
-        }
-        let r1 = (w2 * a) / s2;
-        let r2 = s2 / (w2 * a);
-        worst = worst.max(r1.max(r2));
-    }
-    worst
 }
 ###__QUOTA_FILE_END:src/treemap.rs
 ###__QUOTA_FILE_BEGIN:src/duplicates.rs
@@ -3612,7 +3612,13 @@ pub struct QuotaApp {
     search_cache_query: String,
     search_cache_zoom: u32,
     search_cache_gen: u64,
+    tree_rows: Vec<(u32, usize)>,
+    tree_rows_key: Option<(u64, u32, usize)>,
+    search_pending: Vec<u32>,
     search_rows: Vec<(u32, usize)>,
+    large_files_key: Option<(u64, String)>,
+    large_files_cursor: usize,
+    large_files_rows: Vec<u32>,
     search_match_ids: HashSet<u32>,
     search_ancestor_ids: HashSet<u32>,
     show_log: bool,
@@ -3623,6 +3629,7 @@ pub struct QuotaApp {
     cpu_limit_pct: u32,
     ram_limit_mb: u32,
     fs_watcher: Option<FsWatcher>,
+    live_scan: bool,
 }
 
 #[cfg(windows)]
@@ -3818,6 +3825,7 @@ struct ResourceSettings {
     disk_limit_mbps: u32,
     cpu_limit_pct: u32,
     ram_limit_mb: u32,
+    live_scan: bool,
 }
 
 impl Default for ResourceSettings {
@@ -3826,6 +3834,7 @@ impl Default for ResourceSettings {
             disk_limit_mbps: 1020,
             cpu_limit_pct: 100,
             ram_limit_mb: 2048,
+            live_scan: true,
         }
     }
 }
@@ -3855,6 +3864,7 @@ fn load_resource_settings() -> ResourceSettings {
                         "disk_mbps" => cfg.disk_limit_mbps = num.clamp(20, 1020),
                         "cpu_pct" => cfg.cpu_limit_pct = num.clamp(10, 100),
                         "ram_mb" => cfg.ram_limit_mb = num.clamp(128, 2048),
+                        "live_scan" => cfg.live_scan = num != 0,
                         _ => {}
                     }
                 }
@@ -3876,10 +3886,11 @@ fn save_resource_settings(cfg: ResourceSettings) {
         let _ = std::fs::create_dir_all(parent);
     }
     let body = format!(
-        "disk_mbps={}\ncpu_pct={}\nram_mb={}\n",
+        "disk_mbps={}\ncpu_pct={}\nram_mb={}\nlive_scan={}\n",
         cfg.disk_limit_mbps.clamp(20, 1020),
         cfg.cpu_limit_pct.clamp(10, 100),
-        cfg.ram_limit_mb.clamp(128, 2048)
+        cfg.ram_limit_mb.clamp(128, 2048),
+        u8::from(cfg.live_scan)
     );
     let _ = std::fs::write(path, body);
 }
@@ -4151,7 +4162,13 @@ impl QuotaApp {
             search_cache_query: String::new(),
             search_cache_zoom: u32::MAX,
             search_cache_gen: 0,
+            tree_rows: Vec::new(),
+            tree_rows_key: None,
+            search_pending: Vec::new(),
             search_rows: Vec::new(),
+            large_files_key: None,
+            large_files_cursor: 0,
+            large_files_rows: Vec::new(),
             search_match_ids: HashSet::new(),
             search_ancestor_ids: HashSet::new(),
             show_log: true,
@@ -4162,6 +4179,7 @@ impl QuotaApp {
             cpu_limit_pct: res_cfg.cpu_limit_pct,
             ram_limit_mb: res_cfg.ram_limit_mb,
             fs_watcher: None,
+            live_scan: res_cfg.live_scan,
         };
         if let Some(dir) = initial_scan {
             if dir.is_dir() {
@@ -4172,7 +4190,7 @@ impl QuotaApp {
     }
 
     fn collect_export_treemap_ids(&mut self) -> Vec<u32> {
-        self.refresh_search_cache();
+        self.refresh_search_cache(None);
         let Some(report) = &self.report else {
             return Vec::new();
         };
@@ -4181,7 +4199,7 @@ impl QuotaApp {
             return Vec::new();
         }
         let active_ext = self.ext_filter.as_deref();
-        let search_active = !self.search_cache_query.is_empty();
+        let search_active = !self.search_cache_query.is_empty() && self.search_pending.is_empty();
         let mut out = Vec::new();
         let mut stack = vec![self.zoom_node_id];
         while let Some(nid) = stack.pop() {
@@ -4296,22 +4314,25 @@ impl QuotaApp {
         }
     }
 
-    fn refresh_search_cache(&mut self) {
+    fn refresh_search_cache(&mut self, ctx: Option<&egui::Context>) {
         let needle = self.search_filter.trim().to_ascii_lowercase();
-        if self.search_cache_query == needle
-            && self.search_cache_zoom == self.zoom_node_id
-            && self.search_cache_gen == self.report_gen
+        if self.search_cache_query != needle
+            || self.search_cache_zoom != self.zoom_node_id
+            || self.search_cache_gen != self.report_gen
         {
-            return;
+            self.search_cache_query = needle.clone();
+            self.search_cache_zoom = self.zoom_node_id;
+            self.search_cache_gen = self.report_gen;
+            self.search_rows.clear();
+            self.search_match_ids.clear();
+            self.search_ancestor_ids.clear();
+            self.search_pending.clear();
+            if !needle.is_empty() {
+                self.search_pending.push(self.zoom_node_id);
+            }
         }
-        self.search_cache_query = needle.clone();
-        self.search_cache_zoom = self.zoom_node_id;
-        self.search_cache_gen = self.report_gen;
-        self.search_rows.clear();
-        self.search_match_ids.clear();
-        self.search_ancestor_ids.clear();
 
-        if needle.is_empty() {
+        if self.search_pending.is_empty() {
             return;
         }
         let Some(report) = &self.report else {
@@ -4329,8 +4350,9 @@ impl QuotaApp {
             needle
         };
 
-        let mut stack = vec![self.zoom_node_id];
-        while let Some(nid) = stack.pop() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3);
+        let mut visited = 0;
+        while let Some(nid) = self.search_pending.pop() {
             let node = &nodes[nid as usize];
             if nid != self.zoom_node_id {
                 let matched = if has_sep {
@@ -4356,7 +4378,17 @@ impl QuotaApp {
             }
             if node.is_dir {
                 for &cid in node.children.iter().rev() {
-                    stack.push(cid);
+                    self.search_pending.push(cid);
+                }
+            }
+            visited += 1;
+            if visited % 128 == 0
+                && !self.search_pending.is_empty()
+                && std::time::Instant::now() >= deadline
+            {
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint();
+                    return;
                 }
             }
         }
@@ -4507,6 +4539,16 @@ impl QuotaApp {
         ctx.set_style(style);
     }
 
+    fn update_fs_watcher(&mut self, ctx: &egui::Context) {
+        if !self.live_scan {
+            self.fs_watcher = None;
+        } else if self.fs_watcher.is_none() && self.counters.is_none() {
+            if let Some(report) = &self.report {
+                self.fs_watcher = FsWatcher::start(report.root.clone(), ctx.clone());
+            }
+        }
+    }
+
     fn start_scan(&mut self, path: PathBuf) {
         if self.busy {
             return;
@@ -4641,7 +4683,6 @@ impl QuotaApp {
                                 .to_string(),
                         );
                     }
-                    self.fs_watcher = FsWatcher::start(report.root.clone(), ctx.clone());
                     if let Some(old_report) = self.report.replace(report) {
                         thread::spawn(move || drop(old_report));
                     }
@@ -4660,6 +4701,7 @@ impl QuotaApp {
                 self.busy = false;
                 self.busy_label.clear();
                 self.counters = None;
+                self.update_fs_watcher(ctx);
                 self.rx = None;
                 trim_working_set();
             }
@@ -4790,6 +4832,7 @@ impl QuotaApp {
         self.expanded_dirs.insert(self.zoom_node_id);
         self.active_node = Some(node_id);
         self.scroll_to_node = Some(node_id);
+        self.tree_rows_key = None;
     }
 
     fn draw_hline(ui: &mut egui::Ui, color: Color32) {
@@ -4893,6 +4936,62 @@ impl QuotaApp {
             );
             ui.painter().galley(text_pos, galley, text_color);
         }
+        response
+    }
+
+    fn search_field(ui: &mut egui::Ui, value: &mut String, width: f32, hint: &str) {
+        let response = ui.add_sized(
+            [width, 24.0],
+            egui::TextEdit::singleline(value)
+                .hint_text(hint)
+                .margin(egui::Margin {
+                    left: 5.0,
+                    right: 27.0,
+                    top: 4.0,
+                    bottom: 4.0,
+                }),
+        );
+        if !value.is_empty() {
+            let clear_rect = Rect::from_center_size(
+                Pos2::new(response.rect.right() - 13.0, response.rect.center().y),
+                Vec2::splat(22.0),
+            );
+            if ui
+                .put(clear_rect, egui::Button::new("×").frame(false))
+                .on_hover_text("Clear search")
+                .clicked()
+            {
+                value.clear();
+                response.request_focus();
+            }
+        }
+    }
+
+    fn label_with_trailing(
+        ui: &mut egui::Ui,
+        trailing: egui::RichText,
+        trailing_font: egui::FontId,
+        label: egui::Label,
+    ) -> egui::Response {
+        let width = ui.fonts(|fonts| {
+            fonts
+                .layout_no_wrap(trailing.text().to_owned(), trailing_font, Color32::WHITE)
+                .size()
+                .x
+        });
+        let label_width =
+            (ui.available_width() - width - ui.spacing().item_spacing.x - 8.0).max(0.0);
+        let response = ui
+            .allocate_ui_with_layout(
+                Vec2::new(label_width, ui.spacing().interact_size.y),
+                egui::Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_width(label_width);
+                    ui.add(label)
+                },
+            )
+            .inner;
+        ui.label(trailing);
         response
     }
 
@@ -5215,7 +5314,8 @@ impl QuotaApp {
         {
             let report_ref = self.report.as_ref().unwrap();
             let active_ext = self.ext_filter.as_deref();
-            let search_active = !self.search_cache_query.is_empty();
+            let search_active =
+                !self.search_cache_query.is_empty() && self.search_pending.is_empty();
             let has_filter = active_ext.is_some() || search_active;
 
             for tile in &self.cached_tiles {
@@ -5298,50 +5398,44 @@ impl QuotaApp {
                     );
                 }
 
-                let inner_w = block.width() - 12.0;
-                let inner_h = block.height() - 8.0;
-                if inner_w >= 26.0 && inner_h >= 16.0 {
+                let label_rect = block.shrink2(Vec2::new(6.0, 4.0));
+                if label_rect.width() >= 26.0
+                    && label_rect.height() >= 16.0
+                    && label_rect.intersects(avail)
+                {
                     let node = &report_ref.nodes[tile.node_id as usize];
                     let font = egui::FontId::monospace(10.5);
-                    let size_str = format_bytes(node.size);
                     let fg = if is_match {
                         Color32::WHITE
                     } else {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 95)
+                        Color32::from_white_alpha(95)
                     };
-
-                    if inner_h >= 30.0 {
-                        if let Some(fitted_name) =
-                            Self::fit_text_with_ellipsis(ui, &node.name, &font, inner_w)
-                        {
-                            let g1 = ui.fonts(|f| f.layout_no_wrap(fitted_name, font.clone(), fg));
-                            let p1 = Pos2::new(block.left() + 6.0, block.top() + 5.0);
-                            painter.galley(p1, g1, fg);
-
-                            if let Some(fitted_sz) =
-                                Self::fit_text_with_ellipsis(ui, &size_str, &font, inner_w)
-                            {
-                                let fg_sub = if is_match {
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 195)
-                                } else {
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 70)
-                                };
-                                let g2 = ui.fonts(|f| {
-                                    f.layout_no_wrap(fitted_sz, font.clone(), fg_sub)
-                                });
-                                let p2 = Pos2::new(block.left() + 6.0, block.top() + 19.0);
-                                painter.galley(p2, g2, fg_sub);
-                            }
-                        }
+                    let two_lines = label_rect.height() >= 30.0;
+                    let primary = if two_lines {
+                        node.name.to_string()
                     } else {
-                        let combined = format!("{} ({})", node.name, size_str);
-                        let chosen = Self::fit_text_with_ellipsis(ui, &combined, &font, inner_w)
-                            .or_else(|| Self::fit_text_with_ellipsis(ui, &node.name, &font, inner_w));
-                        if let Some(label) = chosen {
-                            let g = ui.fonts(|f| f.layout_no_wrap(label, font, fg));
-                            let pos = Pos2::new(block.left() + 6.0, block.top() + 4.0);
-                            painter.galley(pos, g, fg);
-                        }
+                        format!("{} ({})", node.name, format_bytes(node.size))
+                    };
+                    let paint_line = |text, pos, color| {
+                        let mut job = egui::text::LayoutJob::simple(
+                            text,
+                            font.clone(),
+                            color,
+                            label_rect.width(),
+                        );
+                        job.wrap.max_rows = 1;
+                        job.wrap.break_anywhere = true;
+                        let galley = ui.fonts(|fonts| fonts.layout_job(job));
+                        painter.galley(pos, galley, color);
+                    };
+                    paint_line(primary, label_rect.min, fg);
+                    if two_lines {
+                        let size_color = Color32::from_white_alpha(if is_match { 195 } else { 70 });
+                        paint_line(
+                            format_bytes(node.size),
+                            label_rect.min + Vec2::new(0.0, 14.0),
+                            size_color,
+                        );
                     }
                 }
             }
@@ -5407,6 +5501,7 @@ impl QuotaApp {
                             if ui.button("Zoom Into Folder").clicked() {
                                 *zoom_node_id = ctx_nid;
                                 expanded_dirs.insert(ctx_nid);
+                                self.tree_rows_key = None;
                                 *active_node = Some(ctx_nid);
                                 ui.close_menu();
                             }
@@ -5454,10 +5549,12 @@ impl QuotaApp {
                 if is_dir {
                     self.zoom_node_id = nid;
                     self.expanded_dirs.insert(nid);
+                    self.tree_rows_key = None;
                     self.active_node = Some(nid);
                 } else if parent != NO_PARENT {
                     self.zoom_node_id = parent;
                     self.expanded_dirs.insert(parent);
+                    self.tree_rows_key = None;
                 }
             } else {
                 if self.selected_nodes.contains(&nid) {
@@ -5542,18 +5639,18 @@ fn collect_visible_tree_rows(
     expanded_dirs: &HashSet<u32>,
     node_id: u32,
     depth: usize,
+    cap: usize,
     out: &mut Vec<(u32, usize)>,
 ) {
-    let cap = effective_tree_row_cap();
     out.push((node_id, depth));
-    if out.len() > cap {
+    if out.len() >= cap {
         return;
     }
     let node = &report.nodes[node_id as usize];
     if node.is_dir && expanded_dirs.contains(&node_id) {
         for &cid in node.children.iter() {
-            collect_visible_tree_rows(report, expanded_dirs, cid, depth + 1, out);
-            if out.len() > cap {
+            collect_visible_tree_rows(report, expanded_dirs, cid, depth + 1, cap, out);
+            if out.len() >= cap {
                 break;
             }
         }
@@ -5580,7 +5677,7 @@ impl eframe::App for QuotaApp {
 
         self.poll_worker(ctx);
         if self.busy {
-            ctx.request_repaint();
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
 
         let dropped_dir = ctx.input(|i| {
@@ -5598,7 +5695,7 @@ impl eframe::App for QuotaApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(Color32::BLACK).inner_margin(0.0))
             .show(ctx, |ui| {
-                let inner = screen_rect;
+                let inner = ui.max_rect().intersect(screen_rect);
                 let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
                 ui.set_clip_rect(inner);
 
@@ -5616,7 +5713,7 @@ impl eframe::App for QuotaApp {
                     };
                     ui.label(egui::RichText::new("Quota").font(title_font).color(Color32::WHITE));
 
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
                         ui.add_space(16.0);
                         if Self::ui_button(ui, "Browse Folder", BtnStyle::Outline, !self.busy, 32.0)
                             .clicked()
@@ -5695,11 +5792,10 @@ impl eframe::App for QuotaApp {
                 let mut export_action: Option<ExportAction> = None;
                 ui.allocate_ui_with_layout(
                     Vec2::new(ui.available_width(), 44.0),
-                    egui::Layout::left_to_right(Align::Center),
+                    egui::Layout::left_to_right(Align::Center).with_main_wrap(true),
                     |ui| {
                     ui.set_min_height(44.0);
                     ui.add_space(16.0);
-                    let prev_tab = self.tab;
                     let (ext_tab_lbl, large_tab_lbl, dup_tab_lbl) =
                         if let Some(report) = &self.report {
                             let d_count = self
@@ -5730,11 +5826,6 @@ impl eframe::App for QuotaApp {
                         ],
                         30.0,
                     );
-                    if prev_tab == ViewTab::Treemap && self.tab != ViewTab::Treemap {
-                        self.cached_tiles.clear();
-                        self.cached_zoom_id = u32::MAX;
-                        trim_working_set();
-                    }
 
                     ui.add_space(8.0);
                     let recycle_lbl = if self.permanent_delete {
@@ -5914,14 +6005,14 @@ impl eframe::App for QuotaApp {
                                 "Cap tile/tree caches & trim Windows working set (128–2048 MB)",
                             );
 
-                            ui.add_space(6.0_f32);
-                            ui.label(
-                                egui::RichText::new(
-                                    "Saved automatically for scans & hashing.",
-                                )
-                                .size(10.5_f32)
-                                .color(Color32::from_rgb(130, 130, 130)),
-                            );
+                            ui.add_space(6.0);
+                            if ui.checkbox(&mut self.live_scan, "Live scanning")
+                                .on_hover_text("Watch for new file changes after a scan. Use Rescan to pick up changes made while live scanning was off.")
+                                .changed()
+                            {
+                                self.update_fs_watcher(ctx);
+                                should_save_res = true;
+                            }
                         },
                     );
                     if should_save_res {
@@ -5929,6 +6020,7 @@ impl eframe::App for QuotaApp {
                             disk_limit_mbps: self.disk_limit_mbps,
                             cpu_limit_pct: self.cpu_limit_pct,
                             ram_limit_mb: self.ram_limit_mb,
+                            live_scan: self.live_scan,
                         });
                     }
 
@@ -6016,8 +6108,7 @@ impl eframe::App for QuotaApp {
                         }
                     }
 
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_space(16.0);
+                    {
                         let sel_count = self.selected_nodes.len();
                         let sel_size = self.selected_bytes();
                         let del_label = if sel_count > 0 {
@@ -6043,7 +6134,7 @@ impl eframe::App for QuotaApp {
                         {
                             self.selected_nodes.clear();
                         }
-                    });
+                    }
                 });
                 if let Some(act) = export_action {
                     self.handle_export(act);
@@ -6054,134 +6145,83 @@ impl eframe::App for QuotaApp {
                 // Status strip
                 ui.allocate_ui_with_layout(
                     Vec2::new(ui.available_width(), 28.0),
-                    egui::Layout::left_to_right(Align::Center),
+                    egui::Layout::right_to_left(Align::Center),
                     |ui| {
                     ui.set_min_height(28.0);
                     ui.add_space(16.0);
-                    let mono = egui::FontId::monospace(11.5);
-                    if self.busy {
-                        if let Some(c) = &self.counters {
-                            let c_cancel = Arc::clone(c);
-                            let f = c_cancel.files.load(Ordering::Relaxed);
-                            let d = c_cancel.dirs.load(Ordering::Relaxed);
-                            let b = c_cancel.bytes.load(Ordering::Relaxed);
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{}   {f} files · {d} dirs · {}",
-                                    self.busy_label,
-                                    format_bytes(b)
-                                ))
-                                .font(mono)
-                                .color(Color32::WHITE),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                ui.add_space(16.0);
-                                if Self::ui_button(ui, "Cancel", BtnStyle::Outline, true, 22.0)
-                                    .clicked()
-                                {
-                                    c_cancel.request_cancel();
-                                    self.busy_label = "Cancelling scan...".to_string();
-                                }
-                            });
+                    let (status, color) = if self.busy {
+                        let text = if let Some(counters) = &self.counters {
+                            if Self::ui_button(ui, "Cancel", BtnStyle::Outline, true, 22.0).clicked() {
+                                counters.request_cancel();
+                                self.busy_label = "Cancelling scan...".to_string();
+                            }
+                            let files = counters.files.load(Ordering::Relaxed);
+                            let dirs = counters.dirs.load(Ordering::Relaxed);
+                            let bytes = counters.bytes.load(Ordering::Relaxed);
+                            format!("{}   {files} files · {dirs} dirs · {}", self.busy_label, format_bytes(bytes))
                         } else {
-                            ui.label(
-                                egui::RichText::new(&self.busy_label)
-                                    .font(mono)
-                                    .color(Color32::WHITE),
-                            );
-                        }
+                            self.busy_label.clone()
+                        };
+                        (text, Color32::WHITE)
                     } else if let Some(report) = &self.report {
+                        if self.cam_zoom > 1.01 {
+                            let label = if self.cam_zoom >= 100.0 {
+                                format!("Reset {:.0}x", self.cam_zoom)
+                            } else {
+                                format!("Reset {:.1}x", self.cam_zoom)
+                            };
+                            if Self::ui_button(ui, &label, BtnStyle::Ghost, true, 24.0).clicked() {
+                                self.cam_zoom = 1.0;
+                                self.cam_pan_x = 0.0;
+                                self.cam_pan_y = 0.0;
+                            }
+                        }
+                        if self.zoom_node_id != 0 {
+                            if Self::ui_button(ui, "Zoom Out", BtnStyle::Ghost, true, 24.0).clicked() {
+                                let parent = report.nodes[self.zoom_node_id as usize].parent;
+                                self.zoom_node_id = if parent == NO_PARENT { 0 } else { parent };
+                            }
+                            if Self::ui_button(ui, "Root", BtnStyle::Ghost, true, 24.0).clicked() {
+                                self.zoom_node_id = 0;
+                            }
+                        }
+                        if let Some(ext) = &self.ext_filter {
+                            let label = if ext.is_empty() { "Clear Highlight (no ext)".to_string() }
+                                else { format!("Clear .{ext}") };
+                            let short = Self::fit_text_with_ellipsis(ui, &label,
+                                &egui::FontId::proportional(12.0), ui.available_width().min(220.0))
+                                .unwrap_or_else(|| "Clear Highlight".to_string());
+                            if Self::ui_button(ui, &short, BtnStyle::Ghost, true, 24.0)
+                                .on_hover_text(label).clicked()
+                            {
+                                self.ext_filter = None;
+                            }
+                        }
                         let active_text = if let Some(aid) = self.active_node {
-                            let n = &report.nodes[aid as usize];
-                            format!(
-                                "Selected: {} ({})",
-                                report.node_rel_path(aid),
-                                format_bytes(n.size)
-                            )
+                            format!("Selected: {} ({})", report.node_rel_path(aid),
+                                format_bytes(report.nodes[aid as usize].size))
                         } else {
                             format!("View: {}", report.node_rel_path(self.zoom_node_id))
                         };
-                        let wasted_seg = if let Some(dup) = &self.dup_report {
+                        let wasted = self.dup_report.as_ref().map_or_else(String::new, |dup| {
                             format!("  ·  Wasted: {}", format_bytes(dup.total_wasted_bytes))
-                        } else {
-                            String::new()
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(format!(
-                                    "Files: {}  ·  Folders: {}  ·  Total: {}{}  ·  Scan: {} ms  ·  {}",
-                                    report.total_files,
-                                    report.total_dirs,
-                                    format_bytes(report.total_bytes),
-                                    wasted_seg,
-                                    report.duration_ms,
-                                    active_text
-                                ))
-                                .font(mono)
-                                .color(Color32::from_rgb(180, 180, 180)),
-                            )
-                            .truncate(),
-                        );
-                        if self.zoom_node_id != 0
-                            || self.ext_filter.is_some()
-                            || self.cam_zoom > 1.01
-                        {
-                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                ui.add_space(16.0);
-                                if self.cam_zoom > 1.01 {
-                                    let lbl = if self.cam_zoom >= 100.0 {
-                                        format!("Reset {:.0}x", self.cam_zoom)
-                                    } else {
-                                        format!("Reset {:.1}x", self.cam_zoom)
-                                    };
-                                    if Self::ui_button(ui, &lbl, BtnStyle::Ghost, true, 24.0)
-                                        .clicked()
-                                    {
-                                        self.cam_zoom = 1.0;
-                                        self.cam_pan_x = 0.0;
-                                        self.cam_pan_y = 0.0;
-                                    }
-                                }
-                                if self.zoom_node_id != 0 {
-                                    if Self::ui_button(ui, "Zoom Out", BtnStyle::Ghost, true, 24.0)
-                                        .clicked()
-                                    {
-                                        let p = report.nodes[self.zoom_node_id as usize].parent;
-                                        self.zoom_node_id = if p == NO_PARENT { 0 } else { p };
-                                    }
-                                    if Self::ui_button(ui, "Root", BtnStyle::Ghost, true, 24.0)
-                                        .clicked()
-                                    {
-                                        self.zoom_node_id = 0;
-                                    }
-                                }
-                                if let Some(ext) = self.ext_filter.clone() {
-                                    let lbl = if ext.is_empty() {
-                                        "Clear Highlight (no ext)".to_string()
-                                    } else {
-                                        format!("Clear .{ext}")
-                                    };
-                                    if Self::ui_button(ui, &lbl, BtnStyle::Ghost, true, 24.0)
-                                        .clicked()
-                                    {
-                                        self.ext_filter = None;
-                                    }
-                                }
-                            });
-                        }
+                        });
+                        (format!("Files: {}  ·  Folders: {}  ·  Total: {}{}  ·  Scan: {} ms  ·  {}",
+                            report.total_files, report.total_dirs, format_bytes(report.total_bytes),
+                            wasted, report.duration_ms, active_text), Color32::from_rgb(180, 180, 180))
                     } else {
-                        ui.label(
-                            egui::RichText::new("Idle — choose a drive or folder to start scanning.")
-                                .font(mono)
-                                .color(Color32::from_rgb(115, 115, 115)),
-                        );
-                    }
+                        ("Idle — choose a drive or folder to start scanning.".to_string(), Color32::from_rgb(115, 115, 115))
+                    };
+                    ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                        ui.add_space(16.0);
+                        ui.add(egui::Label::new(egui::RichText::new(status).monospace().size(11.5).color(color)).truncate());
+                    });
                 });
 
                 Self::draw_hline(&mut ui, Color32::from_rgb(24, 24, 24));
 
-                let log_height = if self.show_log { 88.0 } else { 28.0 };
-                let work_h = (ui.available_height() - log_height - 1.0).max(180.0);
+                let log_height = if self.show_log { 88.0 } else { 36.0 };
+                let work_h = (ui.available_height() - log_height - ui.spacing().item_spacing.y - 1.0).max(0.0);
                 let work_rect = Rect::from_min_size(
                     ui.cursor().min,
                     Vec2::new(ui.available_width(), work_h),
@@ -6189,7 +6229,7 @@ impl eframe::App for QuotaApp {
                 ui.allocate_rect(work_rect, Sense::hover());
 
                 let mut work_ui = ui.new_child(egui::UiBuilder::new().max_rect(work_rect));
-                work_ui.set_clip_rect(work_rect);
+                work_ui.set_clip_rect(work_rect.intersect(inner));
 
                 if self.report.is_none() {
                     work_ui.centered_and_justified(|ui| {
@@ -6201,6 +6241,7 @@ impl eframe::App for QuotaApp {
                     });
                 } else {
                     match self.tab {
+                        ViewTab::Treemap if work_rect.height() < 12.0 => {}
                         ViewTab::Treemap => {
                             let left_w = (work_rect.width() * self.split_ratio)
                                 .clamp(200.0, (work_rect.width() - 220.0).max(200.0));
@@ -6250,8 +6291,6 @@ impl eframe::App for QuotaApp {
                                 Stroke::new(1.0_f32, div_color),
                             );
 
-                            self.refresh_search_cache();
-
                             let mut tree_ui =
                                 work_ui.new_child(egui::UiBuilder::new().max_rect(left_rect));
                             tree_ui.set_clip_rect(left_rect);
@@ -6259,44 +6298,25 @@ impl eframe::App for QuotaApp {
                             tree_ui.add_space(4.0_f32);
                             tree_ui.horizontal(|ui| {
                                 ui.add_space(10.0_f32);
-                                let has_q = !self.search_filter.is_empty();
-                                let input_w = (left_rect.width()
-                                    - if has_q { 42.0_f32 } else { 20.0_f32 })
-                                .max(80.0_f32);
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.search_filter)
-                                        .hint_text("Search tree & map...")
-                                        .desired_width(input_w),
-                                );
-                                if has_q
-                                    && Self::ui_button(ui, "x", BtnStyle::Ghost, true, 20.0_f32)
-                                        .clicked()
-                                {
-                                    self.search_filter.clear();
-                                }
+                                let width = (ui.available_width() - 10.0).max(0.0);
+                                Self::search_field(ui, &mut self.search_filter, width, "Search tree & map...");
                             });
                             tree_ui.add_space(4.0_f32);
                             Self::draw_hline(&mut tree_ui, Color32::from_rgb(24, 24, 24));
-                            self.refresh_search_cache();
+                            self.refresh_search_cache(Some(ctx));
 
                             {
                                 let report_ref = self.report.as_ref().unwrap();
                                 let searching = !self.search_cache_query.is_empty();
-                                let mut scratch_rows = Vec::new();
-                                if !searching {
-                                    collect_visible_tree_rows(
-                                        report_ref,
-                                        &self.expanded_dirs,
-                                        self.zoom_node_id,
-                                        0,
-                                        &mut scratch_rows,
-                                    );
+                                let cap = effective_tree_row_cap();
+                                let key = (self.report_gen, self.zoom_node_id, cap);
+                                if !searching && self.tree_rows_key != Some(key) {
+                                    self.tree_rows.clear();
+                                    collect_visible_tree_rows(report_ref, &self.expanded_dirs,
+                                        self.zoom_node_id, 0, cap, &mut self.tree_rows);
+                                    self.tree_rows_key = Some(key);
                                 }
-                                let rows: &[(u32, usize)] = if searching {
-                                    &self.search_rows
-                                } else {
-                                    &scratch_rows
-                                };
+                                let rows = if searching { &self.search_rows } else { &self.tree_rows };
                                 let search_match_ids = &self.search_match_ids;
                                 let search_ancestor_ids = &self.search_ancestor_ids;
                                 let zoom_size =
@@ -6305,24 +6325,24 @@ impl eframe::App for QuotaApp {
                                 let expanded_dirs = &mut self.expanded_dirs;
                                 let zoom_node_id = &mut self.zoom_node_id;
                                 let active_node = &mut self.active_node;
-                                let scroll_to_node = &mut self.scroll_to_node;
-
-                                egui::ScrollArea::vertical().id_salt("tree_scroll").show(
-                                    &mut tree_ui,
-                                    |ui| {
-                                        if searching && rows.is_empty() {
-                                            ui.add_space(12.0_f32);
-                                            ui.horizontal(|ui| {
-                                                ui.add_space(12.0_f32);
-                                                ui.label(
-                                                    egui::RichText::new("No matching files or folders.")
-                                                        .size(12.0_f32)
-                                                        .color(Color32::from_rgb(120, 120, 120)),
-                                                );
-                                            });
-                                            return;
-                                        }
-                                        for &(nid, depth) in rows {
+                                let tree_rows_key = &mut self.tree_rows_key;
+                                const ROW_HEIGHT: f32 = 22.0;
+                                let mut scroll = egui::ScrollArea::vertical().id_salt("tree_scroll");
+                                if let Some(nid) = self.scroll_to_node.take() {
+                                    if let Some(index) = rows.iter().position(|&(id, _)| id == nid) {
+                                        let pitch = ROW_HEIGHT + tree_ui.spacing().item_spacing.y;
+                                        scroll = scroll.vertical_scroll_offset(
+                                            (index as f32 * pitch - tree_ui.available_height() * 0.5).max(0.0),
+                                        );
+                                    }
+                                }
+                                if searching && rows.is_empty() {
+                                    tree_ui.add_space(12.0);
+                                    tree_ui.label(egui::RichText::new(if self.search_pending.is_empty() { "No matching files or folders." } else { "Searching…" })
+                                        .size(12.0).color(Color32::from_rgb(120, 120, 120)));
+                                }
+                                scroll.show_rows(&mut tree_ui, ROW_HEIGHT, rows.len(), |ui, range| {
+                                        for &(nid, depth) in &rows[range] {
                                             let node = &report_ref.nodes[nid as usize];
                                             let is_sel = selected_nodes.contains(&nid);
                                             let is_active = *active_node == Some(nid);
@@ -6330,11 +6350,12 @@ impl eframe::App for QuotaApp {
                                                 searching && search_match_ids.contains(&nid);
                                             let pct = (node.size as f64 / zoom_size as f64) * 100.0;
 
-                                            let row_resp = ui.horizontal(|ui| {
+                                            ui.push_id(nid, |ui| ui.horizontal(|ui| {
+                                                ui.set_min_height(ROW_HEIGHT);
                                                 if is_active {
                                                     let bg = Rect::from_min_size(
                                                         ui.cursor().min,
-                                                        Vec2::new(left_rect.width(), 22.0),
+                                                        Vec2::new(ui.available_width(), ROW_HEIGHT),
                                                     );
                                                     ui.painter().rect_filled(
                                                         bg,
@@ -6346,10 +6367,10 @@ impl eframe::App for QuotaApp {
                                                         Stroke::new(2.0_f32, Color32::WHITE),
                                                     );
                                                 }
-                                                ui.add_space(10.0 + (depth as f32) * 14.0);
+                                                ui.add_space((10.0 + depth as f32 * 14.0).min(ui.available_width() * 0.25));
                                                 if node.parent != NO_PARENT {
                                                     let mut checked = is_sel;
-                                                    if ui.checkbox(&mut checked, "").changed() {
+                                                    if ui.add_sized([18.0, ROW_HEIGHT], egui::Checkbox::without_text(&mut checked)).changed() {
                                                         if checked {
                                                             selected_nodes.insert(nid);
                                                         } else {
@@ -6357,6 +6378,8 @@ impl eframe::App for QuotaApp {
                                                         }
                                                         *active_node = Some(nid);
                                                     }
+                                                } else {
+                                                    ui.allocate_exact_size(Vec2::new(18.0, ROW_HEIGHT), Sense::hover());
                                                 }
                                                 if node.is_dir {
                                                     let exp = if searching {
@@ -6367,7 +6390,8 @@ impl eframe::App for QuotaApp {
                                                     };
                                                     let sym = if exp { "[-]" } else { "[+]" };
                                                     if ui
-                                                        .add(
+                                                        .add_sized(
+                                                            [26.0, ROW_HEIGHT],
                                                             egui::Button::new(
                                                                 egui::RichText::new(sym)
                                                                     .monospace()
@@ -6378,12 +6402,15 @@ impl eframe::App for QuotaApp {
                                                         )
                                                         .clicked()
                                                     {
+                                                        *tree_rows_key = None;
                                                         if expanded_dirs.contains(&nid) {
                                                             expanded_dirs.remove(&nid);
                                                         } else {
                                                             expanded_dirs.insert(nid);
                                                         }
                                                     }
+                                                } else {
+                                                    ui.allocate_exact_size(Vec2::new(26.0, ROW_HEIGHT), Sense::hover());
                                                 }
                                                 let label_color = if is_hit || is_active {
                                                     Color32::WHITE
@@ -6394,7 +6421,10 @@ impl eframe::App for QuotaApp {
                                                 } else {
                                                     Color32::from_rgb(212, 212, 212)
                                                 };
-                                                let name_resp = ui.add(
+                                                let metrics = egui::RichText::new(format!(
+                                                    "{} ({pct:.1}%)", format_bytes(node.size)
+                                                )).monospace().size(11.0).color(Color32::from_rgb(163, 163, 163));
+                                                let name_resp = Self::label_with_trailing(ui, metrics, egui::FontId::monospace(11.0),
                                                     egui::Label::new(
                                                         egui::RichText::new(node.name.as_ref())
                                                             .size(12.0)
@@ -6406,6 +6436,7 @@ impl eframe::App for QuotaApp {
                                                 if name_resp.double_clicked() && node.is_dir {
                                                     *zoom_node_id = nid;
                                                     expanded_dirs.insert(nid);
+                                                    *tree_rows_key = None;
                                                 } else if name_resp.clicked() {
                                                     *active_node = Some(nid);
                                                 }
@@ -6424,32 +6455,12 @@ impl eframe::App for QuotaApp {
                                                     {
                                                         *zoom_node_id = nid;
                                                         expanded_dirs.insert(nid);
+                                                        *tree_rows_key = None;
                                                         *active_node = Some(nid);
                                                         ui.close_menu();
                                                     }
                                                 });
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(Align::Center),
-                                                    |ui| {
-                                                        ui.add_space(12.0);
-                                                        ui.label(
-                                                            egui::RichText::new(format!(
-                                                                "{} ({pct:.1}%)",
-                                                                format_bytes(node.size)
-                                                            ))
-                                                            .monospace()
-                                                            .size(11.0)
-                                                            .color(Color32::from_rgb(163, 163, 163)),
-                                                        );
-                                                    },
-                                                );
-                                            })
-                                            .response;
-
-                                            if *scroll_to_node == Some(nid) {
-                                                row_resp.scroll_to_me(Some(Align::Center));
-                                                *scroll_to_node = None;
-                                            }
+                                            }));
                                         }
                                     },
                                 );
@@ -6466,8 +6477,9 @@ impl eframe::App for QuotaApp {
                             {
                                 let report_ref = self.report.as_ref().unwrap();
                                 let total_bytes = report_ref.total_bytes.max(1);
-                                egui::ScrollArea::vertical().id_salt("ext_scroll").show(&mut work_ui, |ui| {
-                                    for st in report_ref.extensions.iter().take(250) {
+                                let rows = &report_ref.extensions[..report_ref.extensions.len().min(250)];
+                                egui::ScrollArea::vertical().id_salt("ext_scroll").show_rows(&mut work_ui, 24.0, rows.len(), |ui, range| {
+                                    for (index, st) in rows[range.clone()].iter().enumerate() {
                                         let pct = (st.total_bytes as f64 / total_bytes as f64) * 100.0;
                                         let ext_display = if st.ext.is_empty() {
                                             "(no ext)".to_string()
@@ -6476,17 +6488,19 @@ impl eframe::App for QuotaApp {
                                         };
                                         let is_hl = self.ext_filter.as_deref() == Some(st.ext.as_ref());
                                         ui.add_space(4.0);
-                                        ui.horizontal(|ui| {
+                                        ui.push_id(range.start + index, |ui| ui.horizontal(|ui| {
+                                            ui.set_min_height(24.0);
                                             ui.add_space(16.0);
                                             let (sq, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                                             ui.painter().rect_filled(sq, Rounding::ZERO, category_color(&st.ext));
                                             ui.add_space(6.0);
-                                            ui.label(
-                                                egui::RichText::new(format!("{:<12}", ext_display))
-                                                    .monospace()
-                                                    .size(12.0)
-                                                    .color(if is_hl { Color32::WHITE } else { Color32::from_rgb(228, 228, 228) }),
-                                            );
+                                            ui.allocate_ui_with_layout([120.0, 24.0].into(), egui::Layout::left_to_right(Align::Center), |ui| {
+                                                ui.set_width(120.0);
+                                                ui.add(egui::Label::new(egui::RichText::new(&ext_display)
+                                                    .monospace().size(12.0).color(if is_hl { Color32::WHITE }
+                                                        else { Color32::from_rgb(228, 228, 228) })).truncate())
+                                                    .on_hover_text(&ext_display);
+                                            });
                                             ui.label(
                                                 egui::RichText::new(format!("{:<18}", st.category))
                                                     .size(11.5)
@@ -6520,7 +6534,7 @@ impl eframe::App for QuotaApp {
                                                     switch_treemap = Some(st.ext.to_string());
                                                 }
                                             });
-                                        });
+                                        }));
                                     }
                                 });
                             }
@@ -6552,30 +6566,42 @@ impl eframe::App for QuotaApp {
                                             .size(12.0)
                                             .color(Color32::from_rgb(163, 163, 163)),
                                     );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.search_filter)
-                                            .desired_width(260.0),
-                                    );
+                                    let width = ui.available_width().min(272.0);
+                                    Self::search_field(ui, &mut self.search_filter, width, "");
                                 });
                                 Self::draw_hline(&mut work_ui, Color32::from_rgb(24, 24, 24));
                                 let needle = self.search_filter.to_ascii_lowercase();
+                                let key = (self.report_gen, needle);
+                                if self.large_files_key.as_ref() != Some(&key) {
+                                    self.large_files_key = Some(key);
+                                    self.large_files_cursor = 0;
+                                    self.large_files_rows.clear();
+                                }
+                                let needle = &self.large_files_key.as_ref().unwrap().1;
+                                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3);
+                                let files = &report_ref.largest_files;
+                                while self.large_files_rows.len() < 500 && self.large_files_cursor < files.len() {
+                                    let fid = files[self.large_files_cursor];
+                                    self.large_files_cursor += 1;
+                                    let node = &report_ref.nodes[fid as usize];
+                                    if (node.parent != NO_PARENT || fid == 0)
+                                        && (needle.is_empty() || contains_ignore_case(&report_ref.node_rel_path(fid), needle))
+                                    {
+                                        self.large_files_rows.push(fid);
+                                    }
+                                    if self.large_files_cursor % 128 == 0 && std::time::Instant::now() >= deadline {
+                                        ctx.request_repaint();
+                                        break;
+                                    }
+                                }
                                 let selected_nodes = &mut self.selected_nodes;
-                                egui::ScrollArea::vertical().id_salt("large_scroll").show(&mut work_ui, |ui| {
-                                    let mut shown = 0usize;
-                                    for &fid in &report_ref.largest_files {
+                                let rows = &self.large_files_rows;
+                                egui::ScrollArea::vertical().id_salt("large_scroll").show_rows(&mut work_ui, 22.0, rows.len(), |ui, range| {
+                                    for &fid in &rows[range] {
                                         let node = &report_ref.nodes[fid as usize];
-                                        if node.parent == NO_PARENT && fid != 0 {
-                                            continue;
-                                        }
                                         let rel = report_ref.node_rel_path(fid);
-                                        if !needle.is_empty() && !rel.to_ascii_lowercase().contains(&needle) {
-                                            continue;
-                                        }
-                                        shown += 1;
-                                        if shown > 500 {
-                                            break;
-                                        }
-                                        ui.horizontal(|ui| {
+                                        ui.push_id(fid, |ui| ui.horizontal(|ui| {
+                                            ui.set_min_height(22.0);
                                             ui.add_space(16.0);
                                             let mut checked = selected_nodes.contains(&fid);
                                             if ui.checkbox(&mut checked, "").changed() {
@@ -6592,7 +6618,9 @@ impl eframe::App for QuotaApp {
                                                     .color(Color32::WHITE),
                                             );
                                             ui.add_space(12.0);
-                                            let lbl_resp = ui.add(
+                                            let category = egui::RichText::new(category_name(node.ext()))
+                                                .size(11.5).color(Color32::from_rgb(140, 140, 140));
+                                            let lbl_resp = Self::label_with_trailing(ui, category, egui::FontId::proportional(11.5),
                                                 egui::Label::new(
                                                     egui::RichText::new(rel)
                                                         .monospace()
@@ -6615,15 +6643,7 @@ impl eframe::App for QuotaApp {
                                                     ui.close_menu();
                                                 }
                                             });
-                                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                                ui.add_space(16.0);
-                                                ui.label(
-                                                    egui::RichText::new(category_name(node.ext()))
-                                                        .size(11.5)
-                                                        .color(Color32::from_rgb(140, 140, 140)),
-                                                );
-                                            });
-                                        });
+                                        }));
                                     }
                                 });
                             }
@@ -6644,12 +6664,23 @@ impl eframe::App for QuotaApp {
                                 } else {
                                     let report_ref = self.report.as_ref().unwrap();
                                     let selected_nodes = &mut self.selected_nodes;
-                                    egui::ScrollArea::vertical().id_salt("dup_scroll").show(&mut work_ui, |ui| {
-                                        for g in dup.groups.iter().take(300) {
-                                            ui.add_space(8.0);
-                                            ui.horizontal(|ui| {
-                                                ui.add_space(16.0);
-                                                ui.label(
+                                    let groups = &dup.groups[..dup.groups.len().min(300)];
+                                    let mut group_offsets = Vec::with_capacity(groups.len() + 1);
+                                    group_offsets.push(0);
+                                    for group in groups {
+                                        group_offsets.push(group_offsets.last().unwrap() + 1 + group.node_ids.len());
+                                    }
+                                    let row_count = *group_offsets.last().unwrap();
+                                    egui::ScrollArea::vertical().id_salt("dup_scroll").show_rows(&mut work_ui, 22.0, row_count, |ui, range| {
+                                        for row_index in range {
+                                            let group_index = group_offsets.partition_point(|&offset| offset <= row_index) - 1;
+                                            let g = &groups[group_index];
+                                            let offset = row_index - group_offsets[group_index];
+                                            if offset == 0 {
+                                                ui.horizontal(|ui| {
+                                                    ui.set_min_height(22.0);
+                                                    ui.add_space(16.0);
+                                                ui.add(egui::Label::new(
                                                     egui::RichText::new(format!(
                                                         "{} copies x {} = {} wasted   [sha256:{}]",
                                                         g.node_ids.len(),
@@ -6660,11 +6691,14 @@ impl eframe::App for QuotaApp {
                                                     .monospace()
                                                     .size(12.0)
                                                     .color(Color32::WHITE),
-                                                );
-                                            });
-                                            for (idx, &nid) in g.node_ids.iter().enumerate() {
+                                                ).truncate());
+                                                });
+                                            } else {
+                                                let idx = offset - 1;
+                                                let nid = g.node_ids[idx];
                                                 let rel = report_ref.node_rel_path(nid);
-                                                ui.horizontal(|ui| {
+                                                ui.push_id(nid, |ui| ui.horizontal(|ui| {
+                                                    ui.set_min_height(22.0);
                                                     ui.add_space(32.0);
                                                     let mut checked = selected_nodes.contains(&nid);
                                                     if ui.checkbox(&mut checked, "").changed() {
@@ -6674,7 +6708,9 @@ impl eframe::App for QuotaApp {
                                                             selected_nodes.remove(&nid);
                                                         }
                                                     }
-                                                    let lbl_resp = ui.add(
+                                                    let role = egui::RichText::new(if idx == 0 { "Original" } else { "Duplicate" })
+                                                        .size(11.0).color(Color32::from_rgb(115, 115, 115));
+                                                    let lbl_resp = Self::label_with_trailing(ui, role, egui::FontId::proportional(11.0),
                                                         egui::Label::new(
                                                             egui::RichText::new(rel)
                                                                 .monospace()
@@ -6695,19 +6731,7 @@ impl eframe::App for QuotaApp {
                                                             ui.close_menu();
                                                         }
                                                     });
-                                                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                                        ui.add_space(16.0);
-                                                        ui.label(
-                                                            egui::RichText::new(if idx == 0 {
-                                                                "Original"
-                                                            } else {
-                                                                "Duplicate"
-                                                            })
-                                                            .size(11.0)
-                                                            .color(Color32::from_rgb(115, 115, 115)),
-                                                        );
-                                                    });
-                                                });
+                                                }));
                                             }
                                         }
                                     });

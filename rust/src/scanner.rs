@@ -905,6 +905,8 @@ mod ntfs_mft {
         let chunk_max = ((4 * 1024 * 1024) / cluster_size.max(1)).max(1) * cluster_size;
         let mut rec_index: u64 = 0;
         let mut carry: Vec<u8> = Vec::new();
+        let mut read_buf = vec![0u8; chunk_max + sector_size];
+        let mut combined = Vec::new();
         let mut bytes_processed: u64 = 0;
 
         for (lcn, clusters) in runs {
@@ -925,32 +927,28 @@ mod ntfs_mft {
                 if to_read % sector_size != 0 {
                     to_read = ((to_read / sector_size) + 1) * sector_size;
                 }
-                let mut buf = vec![0u8; to_read];
-                if !read_exact_at(handle_raw, base_disk_off + run_pos, &mut buf) {
+                if !read_exact_at(handle_raw, base_disk_off + run_pos, &mut read_buf[..to_read]) {
                     return None;
                 }
                 let valid_len = to_read.min(rem);
                 super::disk_limiter().throttle(valid_len as u64);
-                buf.truncate(valid_len);
 
-                let mut combined = if carry.is_empty() {
-                    buf
+                let records = if carry.is_empty() {
+                    &mut read_buf[..valid_len]
                 } else {
-                    let mut c = Vec::with_capacity(carry.len() + buf.len());
-                    c.extend_from_slice(&carry);
-                    c.extend_from_slice(&buf);
+                    combined.clear();
+                    combined.extend_from_slice(&carry);
+                    combined.extend_from_slice(&read_buf[..valid_len]);
                     carry.clear();
-                    c
+                    combined.as_mut_slice()
                 };
 
-                let full_recs = combined.len() / rec_size;
-                let tail_start = full_recs * rec_size;
-                if tail_start < combined.len() {
-                    carry.extend_from_slice(&combined[tail_start..]);
-                }
+                let full_recs = records.len() / rec_size;
+                let (complete, tail) = records.split_at_mut(full_recs * rec_size);
+                carry.extend_from_slice(tail);
 
                 let start_rec_idx = rec_index;
-                let parsed: Vec<Option<ParsedRecord>> = combined[..tail_start]
+                let parsed: Vec<Option<ParsedRecord>> = complete
                     .par_chunks_exact_mut(rec_size)
                     .enumerate()
                     .map(|(i, rec)| parse_mft_record(rec, start_rec_idx + i as u64, sector_size))
@@ -1452,18 +1450,20 @@ pub fn scan_path(root: &Path, counters: &ScanCounters) -> ScanReport {
         };
     }
 
-    // Sort compact (size, id) pairs so Rayon avoids random cache misses into nodes
-    let mut pairs: Vec<(u64, u32)> = run_in_cpu_pool(false, || {
-        let mut p: Vec<(u64, u32)> = file_ids
+    let extensions = run_in_cpu_pool(false, || {
+        // Aggregate in arena order while consecutive files are still close in memory.
+        let extensions = compute_extension_stats(&nodes, &file_ids);
+        // Sort compact (size, id) pairs without random lookups into the node arena.
+        let mut pairs: Vec<(u64, u32)> = file_ids
             .par_iter()
             .map(|&id| (nodes[id as usize].size, id))
             .collect();
-        p.par_sort_unstable_by(|a, b| b.0.cmp(&a.0));
-        p
+        pairs.par_sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        for (id, (_, sorted_id)) in file_ids.iter_mut().zip(pairs) {
+            *id = sorted_id;
+        }
+        extensions
     });
-    file_ids = pairs.drain(..).map(|(_, id)| id).collect();
-
-    let extensions = compute_extension_stats(&nodes, &file_ids);
     nodes.shrink_to_fit();
     file_ids.shrink_to_fit();
 
@@ -1929,11 +1929,13 @@ pub mod fs_watcher {
 
                     let handles = [stop_event, io_event];
                     let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, u32::MAX) };
-                    if wait == WAIT_OBJECT_0 {
-                        unsafe { CancelIo(dir_handle) };
-                        break;
-                    }
                     if wait != WAIT_OBJECT_0 + 1 {
+                        // Keep the overlapped state and buffer alive until cancellation completes.
+                        let mut transferred = 0u32;
+                        unsafe {
+                            CancelIo(dir_handle);
+                            GetOverlappedResult(dir_handle, &mut ov, &mut transferred, 1);
+                        }
                         break;
                     }
 

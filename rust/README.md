@@ -7,7 +7,7 @@ Blazingly fast Windows desktop and CLI disk space analyzer built in Rust with a 
 Run `build_quota.bat` on Windows. It automatically:
 - Regenerates any deleted source or icon file (`Cargo.toml`, `build.rs`, `src/*.rs`, `assets/*`) if missing.
 - Installs Rust (`rustup`) and Visual Studio C++ Build Tools if not already present.
-- Compiles `target/release/quota.exe` with thin LTO and symbol stripping.
+- Compiles `target/release/quota.exe` with release optimization and symbol stripping.
 - Copies `quota.exe` directly into your Windows `Downloads` folder.
 
 ## CLI Usage

@@ -292,7 +292,6 @@ pub fn compute_treemap_viewport_f64(
         max_tiles,
         &mut out,
     );
-    out.shrink_to_fit();
     out
 }
 
@@ -434,13 +433,10 @@ fn layout_node(
         return;
     }
 
-    let mut placed: Vec<(u32, DRect)> = Vec::with_capacity(items.len());
-    squarify(&items, rect, &mut placed);
+    let mut placed = Vec::new();
+    squarify(&items, rect, viewport_clip, &mut placed);
 
     for (cid, child_rect) in placed {
-        if !child_rect.intersects(viewport_clip) {
-            continue;
-        }
         let inset = if nodes[cid as usize].is_dir
             && child_rect.width() > 14.0
             && child_rect.height() > 14.0
@@ -476,7 +472,7 @@ fn dominant_dir_color(nodes: &[FsNode], dir_id: u32) -> Color32 {
     Color32::from_rgb(94, 102, 118)
 }
 
-fn squarify(items: &[(u32, f64)], bounds: DRect, out: &mut Vec<(u32, DRect)>) {
+fn squarify(items: &[(u32, f64)], bounds: DRect, clip: &DRect, out: &mut Vec<(u32, DRect)>) {
     let total: f64 = items.iter().map(|(_, v)| *v).sum();
     if total <= 0.0 {
         return;
@@ -488,30 +484,37 @@ fn squarify(items: &[(u32, f64)], bounds: DRect, out: &mut Vec<(u32, DRect)>) {
     let mut cur_rect = bounds;
     let mut idx = 0usize;
 
-    while idx < items.len() {
+    while idx < items.len() && cur_rect.intersects(clip) {
         let w = cur_rect.width().min(cur_rect.height());
         if w <= 0.5 || cur_rect.width() < 2.0 || cur_rect.height() < 2.0 {
             break;
         }
 
-        let mut row: Vec<(u32, f64)> = Vec::new();
+        let row_start = idx;
         let mut row_area = 0.0;
+        let mut min_area = f64::INFINITY;
+        let mut max_area = 0.0_f64;
         let mut best_ratio = f64::INFINITY;
+        let width_squared = w * w;
 
         while idx < items.len() {
-            let (cid, val) = items[idx];
-            let a = val * scale;
-            row.push((cid, a));
-            row_area += a;
-            let ratio = worst_aspect(&row, row_area, w);
-            if row.len() == 1 || ratio <= best_ratio {
-                best_ratio = ratio;
-                idx += 1;
-            } else {
-                row.pop();
-                row_area -= a;
+            let area = items[idx].1 * scale;
+            let sum = row_area + area;
+            let smallest = min_area.min(area);
+            let largest = max_area.max(area);
+            // The worst ratio comes from the smallest or largest item in the row.
+            let sum_squared = sum * sum;
+            let ratio = ((width_squared * largest) / sum_squared)
+                .max(sum_squared / (width_squared * smallest));
+            if idx > row_start && ratio > best_ratio {
+                row_area = sum - area;
                 break;
             }
+            row_area = sum;
+            min_area = smallest;
+            max_area = largest;
+            best_ratio = ratio;
+            idx += 1;
         }
 
         let horizontal_split = cur_rect.width() >= cur_rect.height();
@@ -528,8 +531,12 @@ fn squarify(items: &[(u32, f64)], bounds: DRect, out: &mut Vec<(u32, DRect)>) {
             cur_rect.min_x
         };
 
-        for (cid, a) in &row {
-            let len = if thickness > 0.0 { *a / thickness } else { 0.0 };
+        for &(cid, weight) in &items[row_start..idx] {
+            let len = if thickness > 0.0 {
+                (weight * scale) / thickness
+            } else {
+                0.0
+            };
             let tile_rect = if horizontal_split {
                 DRect::from_min_max(
                     cur_rect.min_x,
@@ -546,8 +553,8 @@ fn squarify(items: &[(u32, f64)], bounds: DRect, out: &mut Vec<(u32, DRect)>) {
                 )
             };
             cursor += len;
-            if tile_rect.width() >= 2.0 && tile_rect.height() >= 2.0 {
-                out.push((*cid, tile_rect));
+            if tile_rect.width() >= 2.0 && tile_rect.height() >= 2.0 && tile_rect.intersects(clip) {
+                out.push((cid, tile_rect));
             }
         }
 
@@ -567,22 +574,4 @@ fn squarify(items: &[(u32, f64)], bounds: DRect, out: &mut Vec<(u32, DRect)>) {
             )
         };
     }
-}
-
-fn worst_aspect(row: &[(u32, f64)], sum: f64, width: f64) -> f64 {
-    if row.is_empty() || sum <= 0.0 || width <= 0.0 {
-        return f64::INFINITY;
-    }
-    let w2 = width * width;
-    let s2 = sum * sum;
-    let mut worst = 0.0_f64;
-    for &(_, a) in row {
-        if a <= 0.0 {
-            continue;
-        }
-        let r1 = (w2 * a) / s2;
-        let r2 = s2 / (w2 * a);
-        worst = worst.max(r1.max(r2));
-    }
-    worst
 }
