@@ -1,2 +1,4 @@
 * text=auto
 *.bat text eol=crlf
+/build_quota.bat linguist-generated
+/rust/build_quota.bat linguist-generated
