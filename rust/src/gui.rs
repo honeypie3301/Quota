@@ -2,7 +2,8 @@
 
 use crate::duplicates::{find_duplicates_cancellable, DuplicateProgress, DuplicateReport};
 use crate::scanner::{
-    delete_targets, disk_limiter, effective_tree_row_cap, format_bytes,
+    delete_targets, disk_limiter, effective_tree_row_cap, find_cleanup_candidates, format_bytes,
+    CleanupKind, CleanupResult,
     fs_watcher::FsWatcher, is_elevated, is_protected_system_path, list_drives, ram_limit_mb,
     relaunch_as_admin, scan_path, set_cpu_limit_pct, set_ram_limit_mb, DeleteResult, DriveInfo,
     ScanCounters, ScanReport, NO_PARENT,
@@ -17,7 +18,7 @@ use eframe::egui::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
@@ -28,6 +29,7 @@ enum ViewTab {
     Extensions,
     LargeFiles,
     Duplicates,
+    Cleanup,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,6 +52,7 @@ enum WorkerMsg {
     Scanned(ScanReport),
     Duplicates(Option<DuplicateReport>),
     Deleted(DeleteResult),
+    Cleanup(Option<CleanupResult>),
 }
 
 struct PendingDelete {
@@ -64,6 +67,13 @@ pub struct QuotaApp {
     target_path: String,
     report: Option<Arc<ScanReport>>,
     dup_report: Option<DuplicateReport>,
+    cleanup_kind: CleanupKind,
+    cleanup_min_mb: u32,
+    cleanup_min_days: u32,
+    cleanup_result: Option<CleanupResult>,
+    cleanup_gen: u64,
+    cleanup_cancel: Option<Arc<AtomicBool>>,
+    cleanup_empty_selected: HashSet<PathBuf>,
     tab: ViewTab,
     zoom_node_id: u32,
     active_node: Option<u32>,
@@ -124,20 +134,67 @@ pub struct QuotaApp {
 }
 
 #[cfg(windows)]
-fn reveal_in_explorer(path: &Path) {
-    let _ = std::process::Command::new("explorer")
-        .arg(format!("/select,{}", path.display()))
-        .spawn();
+fn reveal_in_explorer(path: &Path) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, flags: u32) -> i32;
+        fn CoUninitialize();
+        fn CoTaskMemFree(memory: *mut c_void);
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHParseDisplayName(name: *const u16, bind_context: *mut c_void,
+            pidl: *mut *mut c_void, attributes: u32, result_attributes: *mut u32) -> i32;
+        fn SHOpenFolderAndSelectItems(folder: *const c_void, count: u32,
+            items: *const *const c_void, flags: u32) -> i32;
+    }
+
+    let absolute = std::path::absolute(path).map_err(|err| err.to_string())?;
+    let wide: Vec<u16> = absolute.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    thread::spawn(move || unsafe {
+        // Shell selection requires COM initialization. Use a dedicated STA because
+        // the GUI thread may already use a different COM apartment.
+        let initialized = CoInitializeEx(std::ptr::null_mut(), 2);
+        if initialized < 0 {
+            return Err(format!("COM initialization failed (0x{:08X})", initialized as u32));
+        }
+        let mut pidl = std::ptr::null_mut();
+        let parsed = SHParseDisplayName(wide.as_ptr(), std::ptr::null_mut(),
+            &mut pidl, 0, std::ptr::null_mut());
+        let status = if parsed >= 0 && !pidl.is_null() {
+            SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0)
+        } else {
+            parsed
+        };
+        if !pidl.is_null() {
+            CoTaskMemFree(pidl);
+        }
+        CoUninitialize();
+        if parsed >= 0 && pidl.is_null() {
+            Err("Explorer could not resolve the selected path".to_owned())
+        } else if parsed < 0 || status < 0 {
+            Err(format!("Explorer could not reveal the selected path (0x{:08X})", status as u32))
+        } else {
+            Ok(())
+        }
+    }).join().map_err(|_| "Explorer request failed".to_owned())?
 }
 
 #[cfg(not(windows))]
-fn reveal_in_explorer(path: &Path) {
-    let target = if path.is_dir() {
-        path
-    } else {
-        path.parent().unwrap_or(path)
-    };
-    let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+fn reveal_in_explorer(path: &Path) -> Result<(), String> {
+    let target = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
+    std::process::Command::new("xdg-open").arg(target).spawn()
+        .map(|_| ()).map_err(|err| err.to_string())
+}
+
+fn explorer_log(path: &Path) -> String {
+    match reveal_in_explorer(path) {
+        Ok(()) => format!("Opened in Explorer: {}", path.display()),
+        Err(err) => format!("Could not open {}: {err}", path.display()),
+    }
 }
 
 fn node_matches_ext(report: &ScanReport, node_id: u32, ext_lower: &str) -> bool {
@@ -635,6 +692,13 @@ impl QuotaApp {
             target_path: default_target,
             report: None,
             dup_report: None,
+            cleanup_kind: CleanupKind::Suggestions,
+            cleanup_min_mb: 1,
+            cleanup_min_days: 365,
+            cleanup_result: None,
+            cleanup_gen: u64::MAX,
+            cleanup_cancel: None,
+            cleanup_empty_selected: HashSet::new(),
             tab: ViewTab::Treemap,
             zoom_node_id: 0,
             active_node: None,
@@ -1085,6 +1149,8 @@ impl QuotaApp {
             thread::spawn(move || drop(old_dup));
         }
         self.selected_nodes.clear();
+        self.cleanup_empty_selected.clear();
+        self.cleanup_result = None;
         self.active_node = None;
         self.scroll_to_node = None;
         self.ext_filter = None;
@@ -1105,6 +1171,28 @@ impl QuotaApp {
         thread::spawn(move || {
             let report = scan_path(&path, &counters);
             let _ = tx.send(WorkerMsg::Scanned(report));
+        });
+    }
+
+    fn start_cleanup(&mut self, ctx: &egui::Context) {
+        if self.busy { return; }
+        let Some(report) = self.report.clone() else { return; };
+        let kind = self.cleanup_kind;
+        let min_bytes = u64::from(self.cleanup_min_mb) * 1024 * 1024;
+        let min_days = self.cleanup_min_days;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cleanup_cancel = Some(Arc::clone(&cancel));
+        self.cleanup_result = None;
+        self.cleanup_gen = self.report_gen;
+        self.busy = true;
+        self.busy_label = format!("Finding {}...", kind.label().to_lowercase());
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = find_cleanup_candidates(&report, kind, min_bytes, min_days, &cancel);
+            let _ = tx.send(WorkerMsg::Cleanup(result));
+            ctx.request_repaint();
         });
     }
 
@@ -1226,6 +1314,13 @@ impl QuotaApp {
         for &id in &self.selected_nodes {
             if let Some(node) = report.nodes.get(id as usize) {
                 if node.parent != NO_PARENT {
+                    let mut ancestor = node.parent;
+                    let mut covered = false;
+                    while ancestor != NO_PARENT {
+                        if self.selected_nodes.contains(&ancestor) { covered = true; break; }
+                        ancestor = report.nodes[ancestor as usize].parent;
+                    }
+                    if covered { continue; }
                     let full_path = report.node_path(id);
                     if let Some(reason) = is_protected_system_path(&full_path) {
                         protected_warnings.push((full_path.display().to_string(), reason));
@@ -1255,8 +1350,9 @@ impl QuotaApp {
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
 
+        let empty_only = self.cleanup_empty_selected.clone();
         thread::spawn(move || {
-            let res = delete_targets(&items, permanent);
+            let res = delete_targets(&items, permanent, &empty_only);
             let _ = tx.send(WorkerMsg::Deleted(res));
         });
     }
@@ -1364,6 +1460,13 @@ impl QuotaApp {
                 self.busy_label.clear();
                 self.rx = None;
             }
+            Some(WorkerMsg::Cleanup(result)) => {
+                let cancelled = self.cleanup_cancel.take().is_some_and(|flag| flag.load(Ordering::Relaxed));
+                self.cleanup_result = if cancelled { None } else { result };
+                self.busy = false;
+                self.busy_label.clear();
+                self.rx = None;
+            }
             Some(WorkerMsg::Deleted(res)) => {
                 self.push_log(format!(
                     "Deleted {} items ({} freed, mode: {})",
@@ -1397,6 +1500,8 @@ impl QuotaApp {
                     thread::spawn(move || drop(old_dup));
                 }
                 self.selected_nodes.clear();
+                self.cleanup_empty_selected.clear();
+                self.cleanup_result = None;
                 self.active_node = None;
                 self.refresh_drives(ctx.clone());
                 self.busy = false;
@@ -1417,6 +1522,10 @@ impl QuotaApp {
                 }
             }
             if changed_any {
+                if let (Some(result), Some(report)) = (&mut self.cleanup_result, &self.report) {
+                    result.rows.retain(|row| report.nodes.get(row.id as usize).is_some_and(|node| node.parent != NO_PARENT));
+                    result.bytes = result.rows.iter().map(|row| report.nodes[row.id as usize].size).sum();
+                }
                 self.report_gen = self.report_gen.wrapping_add(1);
                 self.cached_zoom_id = u32::MAX;
                 if let Some(report) = &self.report {
@@ -2186,8 +2295,7 @@ impl QuotaApp {
                     if let Some(node) = report_ref.nodes.get(ctx_nid as usize) {
                         let full = report_ref.node_path(ctx_nid);
                         if ui.button("Open in Explorer").clicked() {
-                            reveal_in_explorer(&full);
-                            action_log = Some(format!("Opened in Explorer: {}", full.display()));
+                            action_log = Some(explorer_log(&full));
                             ui.close_menu();
                         }
                         if ui.button("Copy Full Path").clicked() {
@@ -2331,6 +2439,9 @@ impl eframe::App for QuotaApp {
         if let Some(progress) = &self.duplicate_progress {
             progress.cancelled.store(true, Ordering::Relaxed);
         }
+        if let Some(cancel) = &self.cleanup_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
         self.fs_watcher = None;
         std::mem::forget(self.report.take());
         std::mem::forget(self.dup_report.take());
@@ -2352,7 +2463,8 @@ impl eframe::App for QuotaApp {
         }
         self.poll_worker(ctx);
         if self.busy {
-            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+            let interval = if self.counters.is_some() { 100 } else { 33 };
+            ctx.request_repaint_after(std::time::Duration::from_millis(interval));
         }
 
         let dropped_dir = ctx.input(|i| {
@@ -2498,6 +2610,7 @@ impl eframe::App for QuotaApp {
                             (ViewTab::Extensions, ext_tab_lbl),
                             (ViewTab::LargeFiles, large_tab_lbl),
                             (ViewTab::Duplicates, dup_tab_lbl),
+                            (ViewTab::Cleanup, "Cleanup".to_string()),
                         ],
                         30.0,
                     );
@@ -2775,6 +2888,7 @@ impl eframe::App for QuotaApp {
                                 .clicked()
                             {
                                 self.selected_nodes.clear();
+                                self.cleanup_empty_selected.clear();
                                 for g in &dup.groups {
                                     for &id in g.node_ids.iter().skip(1) {
                                         self.selected_nodes.insert(id);
@@ -2809,6 +2923,7 @@ impl eframe::App for QuotaApp {
                                 .clicked()
                         {
                             self.selected_nodes.clear();
+                            self.cleanup_empty_selected.clear();
                         }
                     }
                 });
@@ -2842,8 +2957,28 @@ impl eframe::App for QuotaApp {
                             let files = counters.files.load(Ordering::Relaxed);
                             let dirs = counters.dirs.load(Ordering::Relaxed);
                             let bytes = counters.bytes.load(Ordering::Relaxed);
-                            format!("{}   {files} files · {dirs} dirs · {}", self.busy_label, format_bytes(bytes))
+                            let phase = if counters.is_cancelled() {
+                                "Cancelling scan...".to_owned()
+                            } else {
+                                match counters.phase() {
+                                    crate::scanner::ScanPhase::ReadingMft => {
+                                        let done = counters.mft_records.load(Ordering::Relaxed);
+                                        let total = counters.mft_total.load(Ordering::Relaxed);
+                                        format!("Reading NTFS metadata ({}%)", done.saturating_mul(100).checked_div(total).unwrap_or(0).min(100))
+                                    }
+                                    crate::scanner::ScanPhase::BuildingTree => "Building file tree...".to_owned(),
+                                    crate::scanner::ScanPhase::Indexing => "Indexing files and extensions...".to_owned(),
+                                    crate::scanner::ScanPhase::Enumerating => "Scanning folders...".to_owned(),
+                                }
+                            };
+                            format!("{phase}   {files} files · {dirs} dirs · {}", format_bytes(bytes))
                         } else {
+                            if let Some(cancel) = &self.cleanup_cancel {
+                                if Self::ui_button(ui, "Cancel", BtnStyle::Outline, !cancel.load(Ordering::Relaxed), 22.0).clicked() {
+                                    cancel.store(true, Ordering::Relaxed);
+                                    self.busy_label = "Cancelling cleanup review...".into();
+                                }
+                            }
                             self.busy_label.clone()
                         };
                         (text, Color32::WHITE)
@@ -2931,7 +3066,12 @@ impl eframe::App for QuotaApp {
                 let mut work_ui = ui.new_child(egui::UiBuilder::new().max_rect(work_rect));
                 work_ui.set_clip_rect(work_rect.intersect(inner));
 
-                if self.report.is_none() {
+                let mut explorer_message = None;
+                if self.counters.is_some() {
+                    work_ui.centered_and_justified(|ui| {
+                        ui.label(egui::RichText::new(&self.busy_label).size(13.0).color(Color32::from_rgb(163, 163, 163)));
+                    });
+                } else if self.report.is_none() {
                     work_ui.centered_and_justified(|ui| {
                         ui.label(
                             egui::RichText::new("Click a drive button (e.g. C:\\) or drop any folder here to visualize disk space.")
@@ -3004,6 +3144,30 @@ impl eframe::App for QuotaApp {
                             tree_ui.add_space(4.0_f32);
                             Self::draw_hline(&mut tree_ui, Color32::from_rgb(24, 24, 24));
                             self.refresh_search_cache(Some(ctx));
+                            if !self.search_cache_query.is_empty() && self.search_pending.is_empty() {
+                                tree_ui.horizontal(|ui| {
+                                    ui.add_space(10.0);
+                                    if Self::ui_button(ui, "Select All Matches", BtnStyle::Ghost, !self.busy && !self.search_match_ids.is_empty(), 22.0)
+                                        .on_hover_text("Select matching files and folders, including folder contents").clicked()
+                                    {
+                                        let report = self.report.as_ref().unwrap();
+                                        for &id in &self.search_match_ids {
+                                            let mut parent = report.nodes[id as usize].parent;
+                                            let mut covered = false;
+                                            while parent != NO_PARENT {
+                                                if self.search_match_ids.contains(&parent) {
+                                                    covered = true;
+                                                    break;
+                                                }
+                                                parent = report.nodes[parent as usize].parent;
+                                            }
+                                            if !covered {
+                                                self.selected_nodes.insert(id);
+                                            }
+                                        }
+                                    }
+                                });
+                            }
 
                             {
                                 let report_ref = self.report.as_ref().unwrap();
@@ -3143,7 +3307,7 @@ impl eframe::App for QuotaApp {
                                                 name_resp.context_menu(|ui| {
                                                     let full = report_ref.node_path(nid);
                                                     if ui.button("Open in Explorer").clicked() {
-                                                        reveal_in_explorer(&full);
+                                                        explorer_message = Some(explorer_log(&full));
                                                         ui.close_menu();
                                                     }
                                                     if ui.button("Copy Full Path").clicked() {
@@ -3218,7 +3382,7 @@ impl eframe::App for QuotaApp {
                                             );
                                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                                 ui.add_space(16.0);
-                                                if Self::ui_button(ui, "Select", BtnStyle::Ghost, true, 22.0).clicked() {
+                                                if Self::ui_button(ui, "Select All", BtnStyle::Ghost, !self.busy, 22.0).clicked() {
                                                     select_ext = Some(st.ext.to_string());
                                                 }
                                                 let hl_lbl = if is_hl { "Highlighted" } else { "Highlight" };
@@ -3257,6 +3421,7 @@ impl eframe::App for QuotaApp {
                         }
                         ViewTab::LargeFiles => {
                             let mut log_msg: Option<String> = None;
+                            let mut select_listed = false;
                             {
                                 let report_ref = self.report.as_ref().unwrap();
                                 work_ui.horizontal(|ui| {
@@ -3268,6 +3433,10 @@ impl eframe::App for QuotaApp {
                                     );
                                     let width = ui.available_width().min(272.0);
                                     Self::search_field(ui, &mut self.search_filter, width, "");
+                                    let ready = self.large_files_key.as_ref().is_some_and(|(gen, query)| *gen == self.report_gen && *query == self.search_filter.to_ascii_lowercase())
+                                        && (self.large_files_rows.len() == 500 || self.large_files_cursor >= report_ref.largest_files.len());
+                                    select_listed = Self::ui_button(ui, "Select All (listed)", BtnStyle::Ghost, !self.busy && ready && !self.large_files_rows.is_empty(), 22.0)
+                                        .on_hover_text("Select all files in this filtered list (up to 500)").clicked();
                                 });
                                 Self::draw_hline(&mut work_ui, Color32::from_rgb(24, 24, 24));
                                 let needle = self.search_filter.to_ascii_lowercase();
@@ -3296,6 +3465,7 @@ impl eframe::App for QuotaApp {
                                 }
                                 let selected_nodes = &mut self.selected_nodes;
                                 let rows = &self.large_files_rows;
+                                if select_listed { selected_nodes.extend(rows.iter().copied()); }
                                 egui::ScrollArea::vertical().id_salt("large_scroll").show_rows(&mut work_ui, 22.0, rows.len(), |ui, range| {
                                     for &fid in &rows[range] {
                                         let node = &report_ref.nodes[fid as usize];
@@ -3333,8 +3503,7 @@ impl eframe::App for QuotaApp {
                                             lbl_resp.context_menu(|ui| {
                                                 let full = report_ref.node_path(fid);
                                                 if ui.button("Open in Explorer").clicked() {
-                                                    reveal_in_explorer(&full);
-                                                    log_msg = Some(format!("Opened in Explorer: {}", full.display()));
+                                                    log_msg = Some(explorer_log(&full));
                                                     ui.close_menu();
                                                 }
                                                 if ui.button("Copy Full Path").clicked() {
@@ -3349,6 +3518,113 @@ impl eframe::App for QuotaApp {
                             }
                             if let Some(msg) = log_msg {
                                 self.push_log(msg);
+                            }
+                        }
+                        ViewTab::Cleanup => {
+                            let mut analyze = false;
+                            let previous = (self.cleanup_kind, self.cleanup_min_mb, self.cleanup_min_days);
+                            work_ui.horizontal_wrapped(|ui| {
+                                ui.add_space(16.0);
+                                ui.add_enabled_ui(!self.busy, |ui| {
+                                    egui::ComboBox::from_id_salt("cleanup_kind")
+                                        .selected_text(self.cleanup_kind.label())
+                                        .show_ui(ui, |ui| {
+                                            for kind in CleanupKind::ALL {
+                                                ui.selectable_value(&mut self.cleanup_kind, kind, kind.label());
+                                            }
+                                        });
+                                    if self.cleanup_kind != CleanupKind::EmptyFolders {
+                                        ui.label("Min MB");
+                                        ui.add(egui::DragValue::new(&mut self.cleanup_min_mb).range(0..=1_048_576));
+                                    }
+                                    if self.cleanup_kind == CleanupKind::OldFiles {
+                                        ui.label("Min days");
+                                        ui.add(egui::DragValue::new(&mut self.cleanup_min_days).range(1..=36500));
+                                    }
+                                    analyze = Self::ui_button(ui, "Find Candidates", BtnStyle::Outline, !self.busy, 30.0).clicked();
+                                });
+                            });
+                            if previous != (self.cleanup_kind, self.cleanup_min_mb, self.cleanup_min_days) {
+                                self.cleanup_result = None;
+                            }
+                            if analyze {
+                                self.start_cleanup(ctx);
+                            }
+                            Self::draw_hline(&mut work_ui, Color32::from_rgb(24, 24, 24));
+                            if let Some(result) = &self.cleanup_result {
+                                let report = self.report.as_ref().unwrap();
+                                work_ui.horizontal(|ui| {
+                                    ui.add_space(16.0);
+                                    ui.label(egui::RichText::new(format!(
+                                        "{} candidates · {} potential space · {} unreadable",
+                                        result.rows.len(), format_bytes(result.bytes), result.unreadable
+                                    )).monospace().size(12.0).color(Color32::from_rgb(163, 163, 163)));
+                                    if Self::ui_button(ui, "Select All", BtnStyle::Ghost, !self.busy && !result.rows.is_empty(), 22.0).clicked() {
+                                        for row in &result.rows {
+                                            self.selected_nodes.insert(row.id);
+                                            if self.cleanup_kind == CleanupKind::EmptyFolders {
+                                                self.cleanup_empty_selected.insert(report.node_path(row.id));
+                                            }
+                                        }
+                                    }
+                                    if self.cleanup_gen != self.report_gen {
+                                        ui.label(egui::RichText::new("Scan changed · refresh candidates").size(11.5).color(Color32::from_rgb(163, 163, 163)));
+                                    }
+                                });
+                                let rows = &result.rows;
+                                egui::ScrollArea::vertical().id_salt("cleanup_scroll").show_rows(&mut work_ui, 22.0, rows.len(), |ui, range| {
+                                    for row in &rows[range] {
+                                        let id = row.id;
+                                        let node = &report.nodes[id as usize];
+                                        ui.push_id(id, |ui| ui.horizontal(|ui| {
+                                            ui.set_min_height(22.0);
+                                            ui.add_space(16.0);
+                                            let mut checked = self.selected_nodes.contains(&id);
+                                            if ui.add_enabled(!self.busy, egui::Checkbox::new(&mut checked, "")).changed() {
+                                                if checked {
+                                                    self.selected_nodes.insert(id);
+                                                    if self.cleanup_kind == CleanupKind::EmptyFolders {
+                                                        self.cleanup_empty_selected.insert(report.node_path(id));
+                                                    }
+                                                } else {
+                                                    self.selected_nodes.remove(&id);
+                                                    self.cleanup_empty_selected.remove(&report.node_path(id));
+                                                }
+                                            }
+                                            ui.label(egui::RichText::new(format!("{:>10}", format_bytes(node.size))).monospace().size(12.0).color(Color32::WHITE));
+                                            ui.add_space(12.0);
+                                            let response = Self::label_with_trailing(ui,
+                                                egui::RichText::new(&row.reason).size(11.5).color(Color32::from_rgb(140, 140, 140)),
+                                                egui::FontId::proportional(11.5),
+                                                egui::Label::new(egui::RichText::new(report.node_rel_path(id)).monospace().size(12.0).color(Color32::from_rgb(212, 212, 212))).truncate().sense(Sense::click()),
+                                            );
+                                            response.context_menu(|ui| {
+                                                let full = report.node_path(id);
+                                                if ui.button("Open in Explorer").clicked() {
+                                                    explorer_message = Some(explorer_log(&full));
+                                                    ui.close_menu();
+                                                }
+                                                if ui.button("Copy Full Path").clicked() {
+                                                    ui.ctx().copy_text(full.display().to_string());
+                                                    ui.close_menu();
+                                                }
+                                            });
+                                        }));
+                                    }
+                                });
+                                if rows.is_empty() {
+                                    work_ui.centered_and_justified(|ui| {
+                                        ui.label(egui::RichText::new("No candidates match these filters.").size(13.0).color(Color32::from_rgb(163, 163, 163)));
+                                    });
+                                }
+                            } else {
+                                work_ui.centered_and_justified(|ui| {
+                                    ui.label(egui::RichText::new(if self.cleanup_cancel.is_some() {
+                                        self.busy_label.as_str()
+                                    } else {
+                                        "Choose a category and Find Candidates to review possible cleanup items."
+                                    }).size(13.0).color(Color32::from_rgb(163, 163, 163)));
+                                });
                             }
                         }
                         ViewTab::Duplicates => {
@@ -3423,7 +3699,7 @@ impl eframe::App for QuotaApp {
                                                     lbl_resp.context_menu(|ui| {
                                                         let full = report_ref.node_path(nid);
                                                         if ui.button("Open in Explorer").clicked() {
-                                                            reveal_in_explorer(&full);
+                                                            explorer_message = Some(explorer_log(&full));
                                                             ui.close_menu();
                                                         }
                                                         if ui.button("Copy Full Path").clicked() {
@@ -3453,6 +3729,7 @@ impl eframe::App for QuotaApp {
                     }
                 }
 
+                if let Some(message) = explorer_message { self.push_log(message); }
                 Self::draw_hline(&mut ui, Color32::from_rgb(38, 38, 38));
 
                 // Toggleable Summary Log footer

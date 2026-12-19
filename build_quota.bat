@@ -328,6 +328,9 @@ fn main() {
             report.skipped_entries
         );
 
+        let walk = counters.directory_walk_ms.load(std::sync::atomic::Ordering::Relaxed);
+        let tree = counters.tree_ready_ms.load(std::sync::atomic::Ordering::Relaxed);
+        println!("Engine: {} | Enumeration: {walk} ms | Tree: {} ms | Indexes: {} ms", report.scan_engine, tree.saturating_sub(walk), report.duration_ms.saturating_sub(tree));
         println!("\nTop {} largest files:", cli.top);
         for &fid in report.largest_files.iter().take(cli.top) {
             let node = &report.nodes[fid as usize];
@@ -528,7 +531,247 @@ impl ScanReport {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CleanupKind {
+    Suggestions,
+    Developer,
+    OldFiles,
+    SimilarNames,
+    EmptyFolders,
+}
+
+impl CleanupKind {
+    pub const ALL: [Self; 5] = [
+        Self::Suggestions, Self::Developer, Self::OldFiles, Self::SimilarNames, Self::EmptyFolders,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Suggestions => "Cleanup suggestions",
+            Self::Developer => "Developer cleanup",
+            Self::OldFiles => "Old files",
+            Self::SimilarNames => "Similar filenames",
+            Self::EmptyFolders => "Empty folders",
+        }
+    }
+}
+
+pub struct CleanupRow {
+    pub id: u32,
+    pub reason: String,
+}
+
+pub struct CleanupResult {
+    pub rows: Vec<CleanupRow>,
+    pub bytes: u64,
+    pub unreadable: usize,
+}
+
+fn cleanup_allowed(path: &Path) -> bool {
+    if is_protected_system_path(path).is_some() {
+        return false;
+    }
+    !path.components().any(|part| {
+        let name = part.as_os_str().to_string_lossy();
+        ["windows", "program files", "program files (x86)", "programdata", "$recycle.bin",
+            "system volume information", ".git", ".svn", ".hg"].iter()
+            .any(|protected| name.eq_ignore_ascii_case(protected))
+    })
+}
+
+fn has_named_child(report: &ScanReport, id: u32, names: &[&str]) -> bool {
+    report.node_children(id).iter().any(|&child| {
+        names.iter().any(|name| report.node_name(child).eq_ignore_ascii_case(name))
+    })
+}
+
+fn cleanup_reason(report: &ScanReport, id: u32, kind: CleanupKind) -> Option<&'static str> {
+    let node = &report.nodes[id as usize];
+    let name = report.node_name(id);
+    let name = name.to_ascii_lowercase();
+    let parent = report.node_name(node.parent).to_ascii_lowercase();
+    if kind == CleanupKind::Developer {
+        if !node.is_dir {
+            return None;
+        }
+        return match name.as_str() {
+            "node_modules" => Some("Installed Node dependencies"),
+            ".gradle" if has_named_child(report, node.parent, &["gradlew", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"]) => Some("Gradle project cache"),
+            "caches" if parent == ".gradle" => Some("Gradle dependency cache"),
+            "target" if has_named_child(report, node.parent, &["Cargo.toml"]) => Some("Rust build artifacts"),
+            "build" if has_named_child(report, node.parent, &["build.gradle", "build.gradle.kts"]) => Some("Gradle build artifacts"),
+            ".next" if has_named_child(report, node.parent, &["package.json"]) => Some("Next.js build output"),
+            "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" => Some("Python cache"),
+            _ => None,
+        };
+    }
+    if node.is_dir {
+        return match name.as_str() {
+            "cache" | "code cache" | "gpucache" if parent == "default" || parent == "profile 1" || parent == "electron" => Some("Application cache"),
+            "crashdumps" if parent == "local" => Some("Crash dumps"),
+            "temp" if parent == "local" => Some("Temporary files"),
+            _ => None,
+        };
+    }
+    let ext = report.node_ext(id);
+    if ["tmp", "temp", "dmp", "mdmp"].iter().any(|e| ext.eq_ignore_ascii_case(e)) {
+        return Some(if ext.eq_ignore_ascii_case("dmp") || ext.eq_ignore_ascii_case("mdmp") { "Crash dump" } else { "Temporary file" });
+    }
+    if parent == "downloads" && (ext.eq_ignore_ascii_case("msi") || ext.eq_ignore_ascii_case("msix")
+        || (ext.eq_ignore_ascii_case("exe") && (name.contains("setup") || name.contains("install")))) {
+        return Some("Downloaded installer");
+    }
+    None
+}
+
+fn numbered_copy_base(name: &str) -> Option<String> {
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, Some(ext)),
+        _ => (name, None),
+    };
+    let stem = stem.strip_suffix(')')?;
+    let (base, count) = stem.rsplit_once(" (")?;
+    if base.is_empty() || count.is_empty() || !count.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(match extension {
+        Some(ext) => format!("{base}.{ext}"),
+        None => base.to_owned(),
+    }.to_ascii_lowercase())
+}
+
+pub fn is_empty_cleanup_directory(path: &Path) -> std::io::Result<bool> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Ok(false);
+        }
+    }
+    match std::fs::read_dir(path)?.next() {
+        None => Ok(true),
+        Some(Ok(_)) => Ok(false),
+        Some(Err(error)) => Err(error),
+    }
+}
+
+pub fn find_cleanup_candidates(
+    report: &ScanReport,
+    kind: CleanupKind,
+    min_bytes: u64,
+    min_days: u32,
+    cancelled: &AtomicBool,
+) -> Option<CleanupResult> {
+    let mut rows = Vec::new();
+    let mut unreadable = 0;
+    match kind {
+        CleanupKind::Suggestions | CleanupKind::Developer => {
+            // A selected directory includes its descendants, so never list both.
+            let mut stack = Vec::new();
+            stack.extend_from_slice(report.node_children(0));
+            while let Some(id) = stack.pop() {
+                if cancelled.load(Ordering::Relaxed) { return None; }
+                let node = &report.nodes[id as usize];
+                if node.parent == NO_PARENT || node.size < min_bytes { continue; }
+                if let Some(reason) = cleanup_reason(report, id, kind) {
+                    if cleanup_allowed(&report.node_path(id)) {
+                        rows.push(CleanupRow { id, reason: reason.into() });
+                        continue;
+                    }
+                }
+                if node.is_dir { stack.extend_from_slice(report.node_children(id)); }
+            }
+        }
+        CleanupKind::SimilarNames => {
+            // Index only parents that contain numbered copies, and inspect each parent once.
+            let mut parents: HashMap<u32, Vec<(u32, String)>> = HashMap::new();
+            for &id in &report.largest_files {
+                if cancelled.load(Ordering::Relaxed) { return None; }
+                let node = &report.nodes[id as usize];
+                if node.parent != NO_PARENT && node.size >= min_bytes {
+                    if let Some(base) = numbered_copy_base(report.node_name(id)) {
+                        parents.entry(node.parent).or_default().push((id, base));
+                    }
+                }
+            }
+            for (parent, copies) in parents {
+                if cancelled.load(Ordering::Relaxed) { return None; }
+                let originals: std::collections::HashSet<_> = report.node_children(parent).iter()
+                    .filter(|&&id| !report.nodes[id as usize].is_dir)
+                    .map(|&id| report.node_name(id).to_ascii_lowercase()).collect();
+                let mut counts = HashMap::new();
+                for (_, base) in &copies {
+                    *counts.entry(base.clone()).or_insert(0usize) += 1;
+                }
+                for (id, base) in copies {
+                    if (originals.contains(&base) || counts[&base] > 1) && cleanup_allowed(&report.node_path(id)) {
+                        rows.push(CleanupRow { id, reason: "Numbered copy; compare contents".into() });
+                    }
+                }
+            }
+        }
+        CleanupKind::OldFiles => {
+            let now = std::time::SystemTime::now();
+            for &id in &report.largest_files {
+                if cancelled.load(Ordering::Relaxed) { return None; }
+                let node = &report.nodes[id as usize];
+                if node.size < min_bytes { continue; }
+                if node.parent == NO_PARENT { continue; }
+                let path = report.node_path(id);
+                if !cleanup_allowed(&path) { continue; }
+                match std::fs::symlink_metadata(&path).and_then(|m| {
+                    if !m.is_file() || m.file_type().is_symlink() {
+                        return Err(std::io::Error::other("File changed"));
+                    }
+                    m.modified()
+                }) {
+                    Ok(modified) => {
+                        if let Ok(age) = now.duration_since(modified) {
+                            let days = age.as_secs() / 86400;
+                            if days >= min_days as u64 {
+                                rows.push(CleanupRow { id, reason: format!("Modified {days} days ago") });
+                            }
+                        }
+                    }
+                    Err(_) => unreadable += 1,
+                }
+            }
+        }
+        CleanupKind::EmptyFolders => {
+            for (id, node) in report.nodes.iter().enumerate().skip(1) {
+                if cancelled.load(Ordering::Relaxed) { return None; }
+                if !node.is_dir || node.parent == NO_PARENT || node.has_children() { continue; }
+                let path = report.node_path(id as u32);
+                if !cleanup_allowed(&path) { continue; }
+                match is_empty_cleanup_directory(&path) {
+                    Ok(true) => rows.push(CleanupRow { id: id as u32, reason: "Empty folder".into() }),
+                    Ok(false) => {},
+                    Err(_) => unreadable += 1,
+                }
+            }
+        }
+    }
+    rows.sort_unstable_by_key(|row| (std::cmp::Reverse(report.nodes[row.id as usize].size), row.id));
+    let bytes = rows.iter().map(|row| report.nodes[row.id as usize].size).sum();
+    Some(CleanupResult { rows, bytes, unreadable })
+}
+
+#[derive(Clone, Copy)]
+pub enum ScanPhase {
+    Enumerating,
+    ReadingMft,
+    BuildingTree,
+    Indexing,
+}
+
 pub struct ScanCounters {
+    phase: AtomicU32,
+    pub mft_records: AtomicU64,
+    pub mft_total: AtomicU64,
     pub files: AtomicU64,
     pub dirs: AtomicU64,
     pub bytes: AtomicU64,
@@ -540,12 +783,35 @@ pub struct ScanCounters {
 impl ScanCounters {
     pub fn new() -> Self {
         Self {
+            phase: AtomicU32::new(0),
+            mft_records: AtomicU64::new(0),
+            mft_total: AtomicU64::new(0),
             files: AtomicU64::new(0),
             dirs: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             cancel: AtomicBool::new(false),
             tree_ready_ms: AtomicU64::new(0),
             directory_walk_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn set_phase(&self, phase: ScanPhase) {
+        self.phase.store(phase as u32, Ordering::Relaxed);
+    }
+
+    pub fn phase(&self) -> ScanPhase {
+        match self.phase.load(Ordering::Relaxed) {
+            1 => ScanPhase::ReadingMft,
+            2 => ScanPhase::BuildingTree,
+            3 => ScanPhase::Indexing,
+            _ => ScanPhase::Enumerating,
+        }
+    }
+
+    fn record_files(&self, count: usize, bytes: u64) {
+        if count != 0 {
+            self.files.fetch_add(count as u64, Ordering::Relaxed);
+            self.bytes.fetch_add(bytes, Ordering::Relaxed);
         }
     }
 
@@ -612,16 +878,14 @@ pub fn is_protected_system_path(path: &Path) -> Option<&'static str> {
 #[inline]
 fn push_u16_to_string(dst: &mut String, slice: &[u16]) -> (u32, u16) {
     let off = dst.len().min(u32::MAX as usize) as u32;
-    if slice.iter().all(|&c| c < 0x80) {
+    let ascii_prefix = slice.iter().position(|&c| c >= 0x80).unwrap_or(slice.len());
+    if ascii_prefix != 0 {
         let vec = unsafe { dst.as_mut_vec() };
         vec.reserve(slice.len());
-        for &c in slice {
-            vec.push(c as u8);
-        }
-    } else {
-        for ch in std::char::decode_utf16(slice.iter().copied()) {
-            dst.push(ch.unwrap_or(char::REPLACEMENT_CHARACTER));
-        }
+        vec.extend(slice[..ascii_prefix].iter().map(|&c| c as u8));
+    }
+    for ch in std::char::decode_utf16(slice[ascii_prefix..].iter().copied()) {
+        dst.push(ch.unwrap_or(char::REPLACEMENT_CHARACTER));
     }
     let len = (dst.len().saturating_sub(off as usize)).min(u16::MAX as usize) as u16;
     (off, len)
@@ -821,8 +1085,8 @@ mod win_fast {
     }
 
     thread_local! {
-        // 64 KB 8-byte aligned reusable buffer per worker thread for NtQueryDirectoryFile.
-        static NT_DIR_BUF: RefCell<Vec<u64>> = RefCell::new(vec![0u64; 8_192]);
+        // Reuse a 256 KiB aligned buffer so large directories need fewer kernel calls.
+        static NT_DIR_BUF: RefCell<Vec<u64>> = RefCell::new(vec![0u64; 32_768]);
     }
 
     pub fn to_wide(s: &str) -> Vec<u16> {
@@ -934,7 +1198,7 @@ mod win_fast {
         bytes: u64,
     }
 
-    fn enum_dir_handle_nt_paths(handle: isize, dir_nt_wide: &[u16]) -> Result<NtDirEntries, ()> {
+    fn enum_dir_handle_nt_paths(handle: isize, dir_nt_wide: &[u16], counters: &ScanCounters) -> Result<NtDirEntries, ()> {
         let base_len = dir_nt_wide.len();
         let has_trailing_slash = dir_nt_wide.last().copied() == Some(b'\\' as u16);
         let extra = usize::from(!has_trailing_slash);
@@ -954,9 +1218,13 @@ mod win_fast {
             let mut buf = cell.borrow_mut();
             let buf_bytes = buf.len() * std::mem::size_of::<u64>();
             let buf_ptr = buf.as_mut_ptr() as *mut u8;
+            let mut query_bytes = buf_bytes.min(32 * 1024);
             let mut first_call = true;
+            let mut reported_files = 0;
+            let mut reported_bytes = 0;
 
             loop {
+                if counters.is_cancelled() { break; }
                 let mut iosb = IoStatusBlock {
                     status: 0,
                     information: 0,
@@ -969,7 +1237,7 @@ mod win_fast {
                         std::ptr::null_mut(),
                         &mut iosb,
                         buf_ptr as *mut std::ffi::c_void,
-                        buf_bytes as u32,
+                        query_bytes as u32,
                         FILE_DIRECTORY_INFORMATION_CLASS,
                         0,
                         std::ptr::null(),
@@ -989,6 +1257,10 @@ mod win_fast {
                 first_call = false;
                 if iosb.information == 0 {
                     break;
+                }
+                // Small directories avoid large kernel buffers; grow for dense listings.
+                if iosb.information >= query_bytes / 2 {
+                    query_bytes = buf_bytes;
                 }
 
                 let mut off = 0usize;
@@ -1045,7 +1317,13 @@ mod win_fast {
                     }
                     off += info.next_entry_offset as usize;
                 }
+                if out.files.len() - reported_files >= 512 {
+                    counters.record_files(out.files.len() - reported_files, out.bytes - reported_bytes);
+                    reported_files = out.files.len();
+                    reported_bytes = out.bytes;
+                }
             }
+            counters.record_files(out.files.len() - reported_files, out.bytes - reported_bytes);
         });
 
         if failed_first {
@@ -1135,12 +1413,6 @@ mod win_fast {
         }
 
         counters.dirs.fetch_add(1, Ordering::Relaxed);
-        if !entries.files.is_empty() {
-            counters
-                .files
-                .fetch_add(entries.files.len() as u64, Ordering::Relaxed);
-            counters.bytes.fetch_add(entries.bytes, Ordering::Relaxed);
-        }
 
         let subdirs: Vec<RawDirTree> = if entries.dirs.len() > 1 {
             entries
@@ -1160,14 +1432,19 @@ mod win_fast {
         let count = subdirs.len() + entries.files.len();
         let sorted_children = if count >= 64 && count <= u32::MAX as usize {
             let mut children: Vec<u32> = (0..count as u32).collect();
-            children.sort_unstable_by_key(|&index| {
+            let key = |&index: &u32| {
                 let index = index as usize;
                 std::cmp::Reverse(if index < subdirs.len() {
                     subdirs[index].size
                 } else {
                     entries.files[index - subdirs.len()].size
                 })
-            });
+            };
+            if count >= 8192 {
+                children.par_sort_unstable_by_key(key);
+            } else {
+                children.sort_unstable_by_key(key);
+            }
             children
         } else {
             Vec::new()
@@ -1199,7 +1476,7 @@ mod win_fast {
         let Some(guard) = nt_open_dir_handle(&dir_nt_wide) else {
             return RawDirTree::empty(name_off, name_len, 1);
         };
-        let entries_res = enum_dir_handle_nt_paths(guard.0, &dir_nt_wide);
+        let entries_res = enum_dir_handle_nt_paths(guard.0, &dir_nt_wide, counters);
         drop(guard);
         let Ok(entries) = entries_res else {
             return RawDirTree::empty(name_off, name_len, 1);
@@ -1248,7 +1525,10 @@ mod win_fast {
         let mut first_suffix = [0u16; 260];
         let mut first_len = 0usize;
 
+        let mut reported_files = 0;
+        let mut reported_bytes = 0;
         loop {
+            if counters.is_cancelled() { break; }
             let fd = unsafe { data.assume_init_ref() };
             let mut len = 0usize;
             while len < fd.file_name.len() && fd.file_name[len] != 0 {
@@ -1285,6 +1565,11 @@ mod win_fast {
                 }
             }
 
+            if files.len() - reported_files >= 256 {
+                counters.record_files(files.len() - reported_files, dir_bytes - reported_bytes);
+                reported_files = files.len();
+                reported_bytes = dir_bytes;
+            }
             if unsafe { FindNextFileW(handle, data.as_mut_ptr()) } == 0 {
                 break;
             }
@@ -1301,10 +1586,7 @@ mod win_fast {
         }
 
         counters.dirs.fetch_add(1, Ordering::Relaxed);
-        if !files.is_empty() {
-            counters.files.fetch_add(files.len() as u64, Ordering::Relaxed);
-            counters.bytes.fetch_add(dir_bytes, Ordering::Relaxed);
-        }
+        counters.record_files(files.len() - reported_files, dir_bytes - reported_bytes);
 
         let subdirs: Vec<RawDirTree> = if dir_entries.len() > 1 {
             dir_entries
@@ -1322,14 +1604,19 @@ mod win_fast {
         let count = subdirs.len() + files.len();
         let sorted_children = if count >= 64 && count <= u32::MAX as usize {
             let mut children: Vec<u32> = (0..count as u32).collect();
-            children.sort_unstable_by_key(|&index| {
+            let key = |&index: &u32| {
                 let index = index as usize;
                 std::cmp::Reverse(if index < subdirs.len() {
                     subdirs[index].size
                 } else {
                     files[index - subdirs.len()].size
                 })
-            });
+            };
+            if count >= 8192 {
+                children.par_sort_unstable_by_key(key);
+            } else {
+                children.sort_unstable_by_key(key);
+            }
             children
         } else {
             Vec::new()
@@ -1356,7 +1643,7 @@ mod win_fast {
 
         if let Some(nt_root) = wide_to_nt_path(&wide_root) {
             if let Some(guard) = nt_open_dir_handle(&nt_root) {
-                let entries_res = enum_dir_handle_nt_paths(guard.0, &nt_root);
+                let entries_res = enum_dir_handle_nt_paths(guard.0, &nt_root, counters);
                 drop(guard);
                 if let Ok(entries) = entries_res {
                     return finish_nt_dir(nt_root, entries, 0, 0, counters);
@@ -1370,6 +1657,7 @@ mod win_fast {
 
 #[cfg(windows)]
 mod ntfs_mft {
+    use rayon::prelude::ParallelSliceMut;
     use super::{win_fast::to_wide, FsNode, ScanCounters, NO_PARENT};
     use std::path::Path;
     use std::sync::atomic::Ordering;
@@ -2211,7 +2499,7 @@ mod ntfs_mft {
         let target_chunk = if super::ram_limit_mb() < 512 {
             1024 * 1024
         } else {
-            2 * 1024 * 1024
+            8 * 1024 * 1024
         };
         let chunk_max = ((target_chunk / cluster_size.max(1)).max(1)) * cluster_size;
         let sub_block = ((1024 * 1024) / cluster_size.max(1)).max(1) * cluster_size;
@@ -2275,15 +2563,33 @@ mod ntfs_mft {
             }
         }
 
+        // Merge consecutive live bitmap blocks into larger sequential reads.
+        let mut coalesced: Vec<MftReadSpec> = Vec::with_capacity(specs.len());
+        for spec in specs {
+            if let Some(last) = coalesced.last_mut() {
+                if last.disk_offset + last.to_read as u64 == spec.disk_offset
+                    && last.start_rec + (last.valid_len / rec_size) as u64 == spec.start_rec
+                    && last.valid_len == last.to_read
+                    && last.to_read + spec.to_read <= chunk_max
+                {
+                    last.valid_len += spec.valid_len;
+                    last.to_read += spec.to_read;
+                    continue;
+                }
+            }
+            coalesced.push(spec);
+        }
+        let specs = coalesced;
+        counters.mft_total.store(
+            specs.iter().map(|spec| (spec.valid_len / rec_size) as u64).sum(),
+            Ordering::Relaxed,
+        );
+        counters.set_phase(super::ScanPhase::ReadingMft);
         let total_records = (total_mft_bytes / rec_size as u64) as usize;
         let mut slots: Vec<MftSlot> = vec![MftSlot::EMPTY; total_records];
 
-        let num_workers = super::effective_worker_threads(false).clamp(2, 16);
-        let buf_count = if super::ram_limit_mb() < 512 {
-            num_workers + 2
-        } else {
-            num_workers + 4
-        };
+        let num_workers = super::effective_worker_threads(false).clamp(1, 16);
+        let buf_count = (num_workers + 2).min((super::ram_limit_mb() as usize * 1024 * 1024 / 8 / chunk_max).max(3));
         let buf_alloc_size = chunk_max + sector_size;
 
         let mut name_chunks: Vec<String> = Vec::with_capacity(num_workers + 1);
@@ -2423,6 +2729,7 @@ mod ntfs_mft {
                             }
                         }
 
+                        counters.mft_records.fetch_add((valid_len / rec_size) as u64, Ordering::Relaxed);
                         let _ = recycle_tx_w.send(buf);
 
                         if batch_files > 0 {
@@ -2472,6 +2779,7 @@ mod ntfs_mft {
             .directory_walk_ms
             .store(parse_started.elapsed().as_millis() as u64, Ordering::Relaxed);
 
+        counters.set_phase(super::ScanPhase::BuildingTree);
         for (base_rec, data_size) in ext_records {
             if let Some(slot) = slots.get_mut(base_rec as usize) {
                 if (slot.flags & 1) != 0 && (slot.flags & 2) == 0 && data_size > slot.size {
@@ -2487,6 +2795,7 @@ mod ntfs_mft {
 
         let n_slots = slots.len();
         for rec_id in 0..n_slots {
+            if rec_id % 16384 == 0 && counters.is_cancelled() { return None; }
             if rec_id == root_idx {
                 continue;
             }
@@ -2591,8 +2900,13 @@ mod ntfs_mft {
             }
 
             let nodes_ref = &nodes;
-            children_arena[c_start..c_start + written]
-                .sort_unstable_by(|&a, &b| nodes_ref[b as usize].size.cmp(&nodes_ref[a as usize].size));
+            let children = &mut children_arena[c_start..c_start + written];
+            let compare = |&a: &u32, &b: &u32| nodes_ref[b as usize].size.cmp(&nodes_ref[a as usize].size);
+            if written >= 8192 && super::cpu_limit_pct() >= 100 {
+                children.par_sort_unstable_by(compare);
+            } else {
+                children.sort_unstable_by(compare);
+            }
 
             let node = &mut nodes[id as usize];
             node.size = total_size;
@@ -2819,8 +3133,8 @@ fn flatten_raw_parallel(
     let mut skipped_total = raw.skipped;
     let root_subdirs = std::mem::take(&mut raw.subdirs);
     let root_files = std::mem::take(&mut raw.files);
-    let mut root_names = String::with_capacity(raw.dir_names.len() + root_name.len());
-    root_names.push_str(&raw.dir_names);
+    let mut root_names = std::mem::take(&mut raw.dir_names);
+    root_names.reserve(root_name.len());
     let root_n_off = root_names.len() as u32;
     root_names.push_str(root_name);
     let root_n_len = root_name.len().min(u16::MAX as usize) as u16;
@@ -2970,9 +3284,17 @@ fn flatten_raw_parallel(
         top_idx += 1;
     }
 
-    let nodes_ref = &nodes;
-    children_arena[0..top_count]
-        .sort_unstable_by(|&a, &b| nodes_ref[b as usize].size.cmp(&nodes_ref[a as usize].size));
+    if raw.sorted_children.len() == top_count {
+        let mut permutation = raw.sorted_children;
+        for slot in &mut permutation {
+            *slot = children_arena[*slot as usize];
+        }
+        children_arena[..top_count].copy_from_slice(&permutation);
+    } else {
+        let nodes_ref = &nodes;
+        children_arena[..top_count]
+            .sort_unstable_by(|&a, &b| nodes_ref[b as usize].size.cmp(&nodes_ref[a as usize].size));
+    }
     nodes[0].file_count = total_files;
     nodes[0].dir_count = total_dirs;
 
@@ -3032,7 +3354,13 @@ impl ExtBucket {
         }
     }
 
-    fn merge(&mut self, other: Self) {
+    fn merge(&mut self, mut other: Self) {
+        if self.fast.len() < other.fast.len() {
+            std::mem::swap(&mut self.fast, &mut other.fast);
+        }
+        if self.slow.len() < other.slow.len() {
+            std::mem::swap(&mut self.slow, &mut other.slow);
+        }
         for (k, (c, s)) in other.fast {
             let e = self.fast.entry(k).or_insert((0, 0));
             e.0 = e.0.saturating_add(c);
@@ -3073,8 +3401,9 @@ pub(crate) fn compute_extension_stats(
     };
 
     let merged = if file_ids.len() >= 8192 {
+        let chunk_size = (file_ids.len() / (rayon::current_num_threads() * 4).max(1)).max(16_384);
         file_ids
-            .par_chunks(16_384)
+            .par_chunks(chunk_size)
             .map(acc_chunk)
             .reduce(
                 || ExtBucket::with_capacity(128),
@@ -3127,6 +3456,7 @@ pub fn scan_path(root: &Path, counters: &ScanCounters) -> ScanReport {
             scan_engine = "NTFS $MFT";
             mft_res
         } else if !counters.is_cancelled() {
+            counters.set_phase(ScanPhase::Enumerating);
             counters.files.store(0, Ordering::Relaxed);
             counters.dirs.store(0, Ordering::Relaxed);
             counters.bytes.store(0, Ordering::Relaxed);
@@ -3140,7 +3470,12 @@ pub fn scan_path(root: &Path, counters: &ScanCounters) -> ScanReport {
             counters
                 .directory_walk_ms
                 .store(walk_started.elapsed().as_millis() as u64, Ordering::Relaxed);
-            flatten_raw_parallel(raw, &root_name)
+            counters.set_phase(ScanPhase::BuildingTree);
+            if counters.is_cancelled() {
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0)
+            } else {
+                run_in_cpu_pool(false, || flatten_raw_parallel(raw, &root_name))
+            }
         } else {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0)
         };
@@ -3167,6 +3502,7 @@ pub fn scan_path(root: &Path, counters: &ScanCounters) -> ScanReport {
     counters
         .tree_ready_ms
         .store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+    counters.set_phase(ScanPhase::Indexing);
     let (extensions, pairs) = run_in_cpu_pool(false, || {
         let extensions = || compute_extension_stats(&nodes, &name_chunks, &file_ids);
         let sorted_pairs = || {
@@ -3208,7 +3544,7 @@ pub fn scan_path(root: &Path, counters: &ScanCounters) -> ScanReport {
         skipped_entries,
         duration_ms: started.elapsed().as_millis() as u64,
         scan_engine,
-        cancelled: false,
+        cancelled: counters.is_cancelled(),
     }
 }
 
@@ -3840,7 +4176,7 @@ pub struct DeleteResult {
     pub errors: Vec<String>,
 }
 
-pub fn delete_targets(items: &[(PathBuf, u64, bool)], permanent: bool) -> DeleteResult {
+pub fn delete_targets(items: &[(PathBuf, u64, bool)], permanent: bool, empty_only: &std::collections::HashSet<PathBuf>) -> DeleteResult {
     let mut deleted_count = 0usize;
     let mut freed_bytes = 0u64;
     let mut deleted_paths = Vec::new();
@@ -3848,6 +4184,10 @@ pub fn delete_targets(items: &[(PathBuf, u64, bool)], permanent: bool) -> Delete
 
     if !permanent {
         for (path, size, _) in items {
+            if empty_only.contains(path) && !matches!(is_empty_cleanup_directory(path), Ok(true)) {
+                errors.push(format!("{}: folder is no longer empty or accessible", path.display()));
+                continue;
+            }
             match trash::delete(path) {
                 Ok(()) => {
                     deleted_count += 1;
@@ -3859,7 +4199,12 @@ pub fn delete_targets(items: &[(PathBuf, u64, bool)], permanent: bool) -> Delete
         }
     } else {
         for (path, size, is_dir) in items {
-            let res = if *is_dir {
+            let res = if empty_only.contains(path) {
+                match is_empty_cleanup_directory(path) {
+                    Ok(true) => std::fs::remove_dir(path),
+                    _ => Err(std::io::Error::other("Folder is no longer empty or accessible")),
+                }
+            } else if *is_dir {
                 std::fs::remove_dir_all(path)
             } else {
                 std::fs::remove_file(path)
@@ -4187,6 +4532,63 @@ pub fn effective_tree_row_cap() -> usize {
         2500
     } else {
         ((mb as usize * 2500) / 2048).clamp(350, 2500)
+    }
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+    use std::fs;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn cleanup_review_categories_and_empty_revalidation() -> std::io::Result<()> {
+        let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("quota-cleanup-test-{stamp}"));
+        fs::create_dir_all(root.join("project/target/nested"))?;
+        fs::create_dir_all(root.join("project/node_modules"))?;
+        fs::create_dir_all(root.join("Downloads"))?;
+        fs::create_dir_all(root.join("empty"))?;
+        fs::create_dir_all(root.join("not-empty"))?;
+        fs::create_dir_all(root.join("Windows"))?;
+        let result = (|| -> std::io::Result<()> {
+            fs::write(root.join("project/Cargo.toml"), b"project")?;
+            fs::write(root.join("project/target/nested/output.bin"), b"data")?;
+            fs::write(root.join("project/node_modules/library.js"), b"data")?;
+            fs::write(root.join("Downloads/setup.exe"), b"installer")?;
+            fs::write(root.join("Downloads/report.pdf"), b"first")?;
+            fs::write(root.join("Downloads/report (2).pdf"), b"second")?;
+            fs::write(root.join("Downloads/alone (3).pdf"), b"alone")?;
+            fs::write(root.join("old.txt"), b"old")?;
+            fs::OpenOptions::new().write(true).open(root.join("old.txt"))?.set_times(fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(400 * 86400)))?;
+            fs::write(root.join("not-empty/file"), b"")?;
+            fs::write(root.join("Windows/test.tmp"), b"protected")?;
+            let report = scan_path(&root, &ScanCounters::new());
+            let cancelled = AtomicBool::new(false);
+            let find = |kind| find_cleanup_candidates(&report, kind, 0, 365, &cancelled).unwrap();
+            let names = |result: &CleanupResult| result.rows.iter().map(|row| report.node_name(row.id)).collect::<Vec<_>>();
+            assert_eq!(names(&find(CleanupKind::Suggestions)), vec!["setup.exe"]);
+            let dev = find(CleanupKind::Developer);
+            assert_eq!(dev.rows.len(), 2);
+            assert!(names(&dev).contains(&"target"));
+            assert!(names(&dev).contains(&"node_modules"));
+            assert_eq!(dev.bytes, 8);
+            assert_eq!(names(&find(CleanupKind::OldFiles)), vec!["old.txt"]);
+            assert_eq!(names(&find(CleanupKind::SimilarNames)), vec!["report (2).pdf"]);
+            let empty = find(CleanupKind::EmptyFolders);
+            assert_eq!(names(&empty), vec!["empty"]);
+            let empty_path = root.join("empty");
+            fs::write(empty_path.join("new.txt"), b"keep")?;
+            let guarded = std::collections::HashSet::from([empty_path.clone()]);
+            let deletion = delete_targets(&[(empty_path.clone(), 0, true)], true, &guarded);
+            assert_eq!(deletion.deleted_count, 0);
+            assert!(empty_path.join("new.txt").exists());
+            cancelled.store(true, Ordering::Relaxed);
+            assert!(find_cleanup_candidates(&report, CleanupKind::Suggestions, 0, 365, &cancelled).is_none());
+            Ok(())
+        })();
+        fs::remove_dir_all(root)?;
+        result
     }
 }
 ###__QUOTA_FILE_END:src/scanner.rs
@@ -5247,7 +5649,8 @@ pub fn find_duplicates_cancellable(
 
 use crate::duplicates::{find_duplicates_cancellable, DuplicateProgress, DuplicateReport};
 use crate::scanner::{
-    delete_targets, disk_limiter, effective_tree_row_cap, format_bytes,
+    delete_targets, disk_limiter, effective_tree_row_cap, find_cleanup_candidates, format_bytes,
+    CleanupKind, CleanupResult,
     fs_watcher::FsWatcher, is_elevated, is_protected_system_path, list_drives, ram_limit_mb,
     relaunch_as_admin, scan_path, set_cpu_limit_pct, set_ram_limit_mb, DeleteResult, DriveInfo,
     ScanCounters, ScanReport, NO_PARENT,
@@ -5262,7 +5665,7 @@ use eframe::egui::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
@@ -5273,6 +5676,7 @@ enum ViewTab {
     Extensions,
     LargeFiles,
     Duplicates,
+    Cleanup,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5295,6 +5699,7 @@ enum WorkerMsg {
     Scanned(ScanReport),
     Duplicates(Option<DuplicateReport>),
     Deleted(DeleteResult),
+    Cleanup(Option<CleanupResult>),
 }
 
 struct PendingDelete {
@@ -5309,6 +5714,13 @@ pub struct QuotaApp {
     target_path: String,
     report: Option<Arc<ScanReport>>,
     dup_report: Option<DuplicateReport>,
+    cleanup_kind: CleanupKind,
+    cleanup_min_mb: u32,
+    cleanup_min_days: u32,
+    cleanup_result: Option<CleanupResult>,
+    cleanup_gen: u64,
+    cleanup_cancel: Option<Arc<AtomicBool>>,
+    cleanup_empty_selected: HashSet<PathBuf>,
     tab: ViewTab,
     zoom_node_id: u32,
     active_node: Option<u32>,
@@ -5369,20 +5781,67 @@ pub struct QuotaApp {
 }
 
 #[cfg(windows)]
-fn reveal_in_explorer(path: &Path) {
-    let _ = std::process::Command::new("explorer")
-        .arg(format!("/select,{}", path.display()))
-        .spawn();
+fn reveal_in_explorer(path: &Path) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, flags: u32) -> i32;
+        fn CoUninitialize();
+        fn CoTaskMemFree(memory: *mut c_void);
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHParseDisplayName(name: *const u16, bind_context: *mut c_void,
+            pidl: *mut *mut c_void, attributes: u32, result_attributes: *mut u32) -> i32;
+        fn SHOpenFolderAndSelectItems(folder: *const c_void, count: u32,
+            items: *const *const c_void, flags: u32) -> i32;
+    }
+
+    let absolute = std::path::absolute(path).map_err(|err| err.to_string())?;
+    let wide: Vec<u16> = absolute.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    thread::spawn(move || unsafe {
+        // Shell selection requires COM initialization. Use a dedicated STA because
+        // the GUI thread may already use a different COM apartment.
+        let initialized = CoInitializeEx(std::ptr::null_mut(), 2);
+        if initialized < 0 {
+            return Err(format!("COM initialization failed (0x{:08X})", initialized as u32));
+        }
+        let mut pidl = std::ptr::null_mut();
+        let parsed = SHParseDisplayName(wide.as_ptr(), std::ptr::null_mut(),
+            &mut pidl, 0, std::ptr::null_mut());
+        let status = if parsed >= 0 && !pidl.is_null() {
+            SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0)
+        } else {
+            parsed
+        };
+        if !pidl.is_null() {
+            CoTaskMemFree(pidl);
+        }
+        CoUninitialize();
+        if parsed >= 0 && pidl.is_null() {
+            Err("Explorer could not resolve the selected path".to_owned())
+        } else if parsed < 0 || status < 0 {
+            Err(format!("Explorer could not reveal the selected path (0x{:08X})", status as u32))
+        } else {
+            Ok(())
+        }
+    }).join().map_err(|_| "Explorer request failed".to_owned())?
 }
 
 #[cfg(not(windows))]
-fn reveal_in_explorer(path: &Path) {
-    let target = if path.is_dir() {
-        path
-    } else {
-        path.parent().unwrap_or(path)
-    };
-    let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+fn reveal_in_explorer(path: &Path) -> Result<(), String> {
+    let target = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
+    std::process::Command::new("xdg-open").arg(target).spawn()
+        .map(|_| ()).map_err(|err| err.to_string())
+}
+
+fn explorer_log(path: &Path) -> String {
+    match reveal_in_explorer(path) {
+        Ok(()) => format!("Opened in Explorer: {}", path.display()),
+        Err(err) => format!("Could not open {}: {err}", path.display()),
+    }
 }
 
 fn node_matches_ext(report: &ScanReport, node_id: u32, ext_lower: &str) -> bool {
@@ -5880,6 +6339,13 @@ impl QuotaApp {
             target_path: default_target,
             report: None,
             dup_report: None,
+            cleanup_kind: CleanupKind::Suggestions,
+            cleanup_min_mb: 1,
+            cleanup_min_days: 365,
+            cleanup_result: None,
+            cleanup_gen: u64::MAX,
+            cleanup_cancel: None,
+            cleanup_empty_selected: HashSet::new(),
             tab: ViewTab::Treemap,
             zoom_node_id: 0,
             active_node: None,
@@ -6330,6 +6796,8 @@ impl QuotaApp {
             thread::spawn(move || drop(old_dup));
         }
         self.selected_nodes.clear();
+        self.cleanup_empty_selected.clear();
+        self.cleanup_result = None;
         self.active_node = None;
         self.scroll_to_node = None;
         self.ext_filter = None;
@@ -6350,6 +6818,28 @@ impl QuotaApp {
         thread::spawn(move || {
             let report = scan_path(&path, &counters);
             let _ = tx.send(WorkerMsg::Scanned(report));
+        });
+    }
+
+    fn start_cleanup(&mut self, ctx: &egui::Context) {
+        if self.busy { return; }
+        let Some(report) = self.report.clone() else { return; };
+        let kind = self.cleanup_kind;
+        let min_bytes = u64::from(self.cleanup_min_mb) * 1024 * 1024;
+        let min_days = self.cleanup_min_days;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cleanup_cancel = Some(Arc::clone(&cancel));
+        self.cleanup_result = None;
+        self.cleanup_gen = self.report_gen;
+        self.busy = true;
+        self.busy_label = format!("Finding {}...", kind.label().to_lowercase());
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = find_cleanup_candidates(&report, kind, min_bytes, min_days, &cancel);
+            let _ = tx.send(WorkerMsg::Cleanup(result));
+            ctx.request_repaint();
         });
     }
 
@@ -6471,6 +6961,13 @@ impl QuotaApp {
         for &id in &self.selected_nodes {
             if let Some(node) = report.nodes.get(id as usize) {
                 if node.parent != NO_PARENT {
+                    let mut ancestor = node.parent;
+                    let mut covered = false;
+                    while ancestor != NO_PARENT {
+                        if self.selected_nodes.contains(&ancestor) { covered = true; break; }
+                        ancestor = report.nodes[ancestor as usize].parent;
+                    }
+                    if covered { continue; }
                     let full_path = report.node_path(id);
                     if let Some(reason) = is_protected_system_path(&full_path) {
                         protected_warnings.push((full_path.display().to_string(), reason));
@@ -6500,8 +6997,9 @@ impl QuotaApp {
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
 
+        let empty_only = self.cleanup_empty_selected.clone();
         thread::spawn(move || {
-            let res = delete_targets(&items, permanent);
+            let res = delete_targets(&items, permanent, &empty_only);
             let _ = tx.send(WorkerMsg::Deleted(res));
         });
     }
@@ -6609,6 +7107,13 @@ impl QuotaApp {
                 self.busy_label.clear();
                 self.rx = None;
             }
+            Some(WorkerMsg::Cleanup(result)) => {
+                let cancelled = self.cleanup_cancel.take().is_some_and(|flag| flag.load(Ordering::Relaxed));
+                self.cleanup_result = if cancelled { None } else { result };
+                self.busy = false;
+                self.busy_label.clear();
+                self.rx = None;
+            }
             Some(WorkerMsg::Deleted(res)) => {
                 self.push_log(format!(
                     "Deleted {} items ({} freed, mode: {})",
@@ -6642,6 +7147,8 @@ impl QuotaApp {
                     thread::spawn(move || drop(old_dup));
                 }
                 self.selected_nodes.clear();
+                self.cleanup_empty_selected.clear();
+                self.cleanup_result = None;
                 self.active_node = None;
                 self.refresh_drives(ctx.clone());
                 self.busy = false;
@@ -6662,6 +7169,10 @@ impl QuotaApp {
                 }
             }
             if changed_any {
+                if let (Some(result), Some(report)) = (&mut self.cleanup_result, &self.report) {
+                    result.rows.retain(|row| report.nodes.get(row.id as usize).is_some_and(|node| node.parent != NO_PARENT));
+                    result.bytes = result.rows.iter().map(|row| report.nodes[row.id as usize].size).sum();
+                }
                 self.report_gen = self.report_gen.wrapping_add(1);
                 self.cached_zoom_id = u32::MAX;
                 if let Some(report) = &self.report {
@@ -7431,8 +7942,7 @@ impl QuotaApp {
                     if let Some(node) = report_ref.nodes.get(ctx_nid as usize) {
                         let full = report_ref.node_path(ctx_nid);
                         if ui.button("Open in Explorer").clicked() {
-                            reveal_in_explorer(&full);
-                            action_log = Some(format!("Opened in Explorer: {}", full.display()));
+                            action_log = Some(explorer_log(&full));
                             ui.close_menu();
                         }
                         if ui.button("Copy Full Path").clicked() {
@@ -7576,6 +8086,9 @@ impl eframe::App for QuotaApp {
         if let Some(progress) = &self.duplicate_progress {
             progress.cancelled.store(true, Ordering::Relaxed);
         }
+        if let Some(cancel) = &self.cleanup_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
         self.fs_watcher = None;
         std::mem::forget(self.report.take());
         std::mem::forget(self.dup_report.take());
@@ -7597,7 +8110,8 @@ impl eframe::App for QuotaApp {
         }
         self.poll_worker(ctx);
         if self.busy {
-            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+            let interval = if self.counters.is_some() { 100 } else { 33 };
+            ctx.request_repaint_after(std::time::Duration::from_millis(interval));
         }
 
         let dropped_dir = ctx.input(|i| {
@@ -7743,6 +8257,7 @@ impl eframe::App for QuotaApp {
                             (ViewTab::Extensions, ext_tab_lbl),
                             (ViewTab::LargeFiles, large_tab_lbl),
                             (ViewTab::Duplicates, dup_tab_lbl),
+                            (ViewTab::Cleanup, "Cleanup".to_string()),
                         ],
                         30.0,
                     );
@@ -8020,6 +8535,7 @@ impl eframe::App for QuotaApp {
                                 .clicked()
                             {
                                 self.selected_nodes.clear();
+                                self.cleanup_empty_selected.clear();
                                 for g in &dup.groups {
                                     for &id in g.node_ids.iter().skip(1) {
                                         self.selected_nodes.insert(id);
@@ -8054,6 +8570,7 @@ impl eframe::App for QuotaApp {
                                 .clicked()
                         {
                             self.selected_nodes.clear();
+                            self.cleanup_empty_selected.clear();
                         }
                     }
                 });
@@ -8087,8 +8604,28 @@ impl eframe::App for QuotaApp {
                             let files = counters.files.load(Ordering::Relaxed);
                             let dirs = counters.dirs.load(Ordering::Relaxed);
                             let bytes = counters.bytes.load(Ordering::Relaxed);
-                            format!("{}   {files} files · {dirs} dirs · {}", self.busy_label, format_bytes(bytes))
+                            let phase = if counters.is_cancelled() {
+                                "Cancelling scan...".to_owned()
+                            } else {
+                                match counters.phase() {
+                                    crate::scanner::ScanPhase::ReadingMft => {
+                                        let done = counters.mft_records.load(Ordering::Relaxed);
+                                        let total = counters.mft_total.load(Ordering::Relaxed);
+                                        format!("Reading NTFS metadata ({}%)", done.saturating_mul(100).checked_div(total).unwrap_or(0).min(100))
+                                    }
+                                    crate::scanner::ScanPhase::BuildingTree => "Building file tree...".to_owned(),
+                                    crate::scanner::ScanPhase::Indexing => "Indexing files and extensions...".to_owned(),
+                                    crate::scanner::ScanPhase::Enumerating => "Scanning folders...".to_owned(),
+                                }
+                            };
+                            format!("{phase}   {files} files · {dirs} dirs · {}", format_bytes(bytes))
                         } else {
+                            if let Some(cancel) = &self.cleanup_cancel {
+                                if Self::ui_button(ui, "Cancel", BtnStyle::Outline, !cancel.load(Ordering::Relaxed), 22.0).clicked() {
+                                    cancel.store(true, Ordering::Relaxed);
+                                    self.busy_label = "Cancelling cleanup review...".into();
+                                }
+                            }
                             self.busy_label.clone()
                         };
                         (text, Color32::WHITE)
@@ -8176,7 +8713,12 @@ impl eframe::App for QuotaApp {
                 let mut work_ui = ui.new_child(egui::UiBuilder::new().max_rect(work_rect));
                 work_ui.set_clip_rect(work_rect.intersect(inner));
 
-                if self.report.is_none() {
+                let mut explorer_message = None;
+                if self.counters.is_some() {
+                    work_ui.centered_and_justified(|ui| {
+                        ui.label(egui::RichText::new(&self.busy_label).size(13.0).color(Color32::from_rgb(163, 163, 163)));
+                    });
+                } else if self.report.is_none() {
                     work_ui.centered_and_justified(|ui| {
                         ui.label(
                             egui::RichText::new("Click a drive button (e.g. C:\\) or drop any folder here to visualize disk space.")
@@ -8249,6 +8791,30 @@ impl eframe::App for QuotaApp {
                             tree_ui.add_space(4.0_f32);
                             Self::draw_hline(&mut tree_ui, Color32::from_rgb(24, 24, 24));
                             self.refresh_search_cache(Some(ctx));
+                            if !self.search_cache_query.is_empty() && self.search_pending.is_empty() {
+                                tree_ui.horizontal(|ui| {
+                                    ui.add_space(10.0);
+                                    if Self::ui_button(ui, "Select All Matches", BtnStyle::Ghost, !self.busy && !self.search_match_ids.is_empty(), 22.0)
+                                        .on_hover_text("Select matching files and folders, including folder contents").clicked()
+                                    {
+                                        let report = self.report.as_ref().unwrap();
+                                        for &id in &self.search_match_ids {
+                                            let mut parent = report.nodes[id as usize].parent;
+                                            let mut covered = false;
+                                            while parent != NO_PARENT {
+                                                if self.search_match_ids.contains(&parent) {
+                                                    covered = true;
+                                                    break;
+                                                }
+                                                parent = report.nodes[parent as usize].parent;
+                                            }
+                                            if !covered {
+                                                self.selected_nodes.insert(id);
+                                            }
+                                        }
+                                    }
+                                });
+                            }
 
                             {
                                 let report_ref = self.report.as_ref().unwrap();
@@ -8388,7 +8954,7 @@ impl eframe::App for QuotaApp {
                                                 name_resp.context_menu(|ui| {
                                                     let full = report_ref.node_path(nid);
                                                     if ui.button("Open in Explorer").clicked() {
-                                                        reveal_in_explorer(&full);
+                                                        explorer_message = Some(explorer_log(&full));
                                                         ui.close_menu();
                                                     }
                                                     if ui.button("Copy Full Path").clicked() {
@@ -8463,7 +9029,7 @@ impl eframe::App for QuotaApp {
                                             );
                                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                                 ui.add_space(16.0);
-                                                if Self::ui_button(ui, "Select", BtnStyle::Ghost, true, 22.0).clicked() {
+                                                if Self::ui_button(ui, "Select All", BtnStyle::Ghost, !self.busy, 22.0).clicked() {
                                                     select_ext = Some(st.ext.to_string());
                                                 }
                                                 let hl_lbl = if is_hl { "Highlighted" } else { "Highlight" };
@@ -8502,6 +9068,7 @@ impl eframe::App for QuotaApp {
                         }
                         ViewTab::LargeFiles => {
                             let mut log_msg: Option<String> = None;
+                            let mut select_listed = false;
                             {
                                 let report_ref = self.report.as_ref().unwrap();
                                 work_ui.horizontal(|ui| {
@@ -8513,6 +9080,10 @@ impl eframe::App for QuotaApp {
                                     );
                                     let width = ui.available_width().min(272.0);
                                     Self::search_field(ui, &mut self.search_filter, width, "");
+                                    let ready = self.large_files_key.as_ref().is_some_and(|(gen, query)| *gen == self.report_gen && *query == self.search_filter.to_ascii_lowercase())
+                                        && (self.large_files_rows.len() == 500 || self.large_files_cursor >= report_ref.largest_files.len());
+                                    select_listed = Self::ui_button(ui, "Select All (listed)", BtnStyle::Ghost, !self.busy && ready && !self.large_files_rows.is_empty(), 22.0)
+                                        .on_hover_text("Select all files in this filtered list (up to 500)").clicked();
                                 });
                                 Self::draw_hline(&mut work_ui, Color32::from_rgb(24, 24, 24));
                                 let needle = self.search_filter.to_ascii_lowercase();
@@ -8541,6 +9112,7 @@ impl eframe::App for QuotaApp {
                                 }
                                 let selected_nodes = &mut self.selected_nodes;
                                 let rows = &self.large_files_rows;
+                                if select_listed { selected_nodes.extend(rows.iter().copied()); }
                                 egui::ScrollArea::vertical().id_salt("large_scroll").show_rows(&mut work_ui, 22.0, rows.len(), |ui, range| {
                                     for &fid in &rows[range] {
                                         let node = &report_ref.nodes[fid as usize];
@@ -8578,8 +9150,7 @@ impl eframe::App for QuotaApp {
                                             lbl_resp.context_menu(|ui| {
                                                 let full = report_ref.node_path(fid);
                                                 if ui.button("Open in Explorer").clicked() {
-                                                    reveal_in_explorer(&full);
-                                                    log_msg = Some(format!("Opened in Explorer: {}", full.display()));
+                                                    log_msg = Some(explorer_log(&full));
                                                     ui.close_menu();
                                                 }
                                                 if ui.button("Copy Full Path").clicked() {
@@ -8594,6 +9165,113 @@ impl eframe::App for QuotaApp {
                             }
                             if let Some(msg) = log_msg {
                                 self.push_log(msg);
+                            }
+                        }
+                        ViewTab::Cleanup => {
+                            let mut analyze = false;
+                            let previous = (self.cleanup_kind, self.cleanup_min_mb, self.cleanup_min_days);
+                            work_ui.horizontal_wrapped(|ui| {
+                                ui.add_space(16.0);
+                                ui.add_enabled_ui(!self.busy, |ui| {
+                                    egui::ComboBox::from_id_salt("cleanup_kind")
+                                        .selected_text(self.cleanup_kind.label())
+                                        .show_ui(ui, |ui| {
+                                            for kind in CleanupKind::ALL {
+                                                ui.selectable_value(&mut self.cleanup_kind, kind, kind.label());
+                                            }
+                                        });
+                                    if self.cleanup_kind != CleanupKind::EmptyFolders {
+                                        ui.label("Min MB");
+                                        ui.add(egui::DragValue::new(&mut self.cleanup_min_mb).range(0..=1_048_576));
+                                    }
+                                    if self.cleanup_kind == CleanupKind::OldFiles {
+                                        ui.label("Min days");
+                                        ui.add(egui::DragValue::new(&mut self.cleanup_min_days).range(1..=36500));
+                                    }
+                                    analyze = Self::ui_button(ui, "Find Candidates", BtnStyle::Outline, !self.busy, 30.0).clicked();
+                                });
+                            });
+                            if previous != (self.cleanup_kind, self.cleanup_min_mb, self.cleanup_min_days) {
+                                self.cleanup_result = None;
+                            }
+                            if analyze {
+                                self.start_cleanup(ctx);
+                            }
+                            Self::draw_hline(&mut work_ui, Color32::from_rgb(24, 24, 24));
+                            if let Some(result) = &self.cleanup_result {
+                                let report = self.report.as_ref().unwrap();
+                                work_ui.horizontal(|ui| {
+                                    ui.add_space(16.0);
+                                    ui.label(egui::RichText::new(format!(
+                                        "{} candidates · {} potential space · {} unreadable",
+                                        result.rows.len(), format_bytes(result.bytes), result.unreadable
+                                    )).monospace().size(12.0).color(Color32::from_rgb(163, 163, 163)));
+                                    if Self::ui_button(ui, "Select All", BtnStyle::Ghost, !self.busy && !result.rows.is_empty(), 22.0).clicked() {
+                                        for row in &result.rows {
+                                            self.selected_nodes.insert(row.id);
+                                            if self.cleanup_kind == CleanupKind::EmptyFolders {
+                                                self.cleanup_empty_selected.insert(report.node_path(row.id));
+                                            }
+                                        }
+                                    }
+                                    if self.cleanup_gen != self.report_gen {
+                                        ui.label(egui::RichText::new("Scan changed · refresh candidates").size(11.5).color(Color32::from_rgb(163, 163, 163)));
+                                    }
+                                });
+                                let rows = &result.rows;
+                                egui::ScrollArea::vertical().id_salt("cleanup_scroll").show_rows(&mut work_ui, 22.0, rows.len(), |ui, range| {
+                                    for row in &rows[range] {
+                                        let id = row.id;
+                                        let node = &report.nodes[id as usize];
+                                        ui.push_id(id, |ui| ui.horizontal(|ui| {
+                                            ui.set_min_height(22.0);
+                                            ui.add_space(16.0);
+                                            let mut checked = self.selected_nodes.contains(&id);
+                                            if ui.add_enabled(!self.busy, egui::Checkbox::new(&mut checked, "")).changed() {
+                                                if checked {
+                                                    self.selected_nodes.insert(id);
+                                                    if self.cleanup_kind == CleanupKind::EmptyFolders {
+                                                        self.cleanup_empty_selected.insert(report.node_path(id));
+                                                    }
+                                                } else {
+                                                    self.selected_nodes.remove(&id);
+                                                    self.cleanup_empty_selected.remove(&report.node_path(id));
+                                                }
+                                            }
+                                            ui.label(egui::RichText::new(format!("{:>10}", format_bytes(node.size))).monospace().size(12.0).color(Color32::WHITE));
+                                            ui.add_space(12.0);
+                                            let response = Self::label_with_trailing(ui,
+                                                egui::RichText::new(&row.reason).size(11.5).color(Color32::from_rgb(140, 140, 140)),
+                                                egui::FontId::proportional(11.5),
+                                                egui::Label::new(egui::RichText::new(report.node_rel_path(id)).monospace().size(12.0).color(Color32::from_rgb(212, 212, 212))).truncate().sense(Sense::click()),
+                                            );
+                                            response.context_menu(|ui| {
+                                                let full = report.node_path(id);
+                                                if ui.button("Open in Explorer").clicked() {
+                                                    explorer_message = Some(explorer_log(&full));
+                                                    ui.close_menu();
+                                                }
+                                                if ui.button("Copy Full Path").clicked() {
+                                                    ui.ctx().copy_text(full.display().to_string());
+                                                    ui.close_menu();
+                                                }
+                                            });
+                                        }));
+                                    }
+                                });
+                                if rows.is_empty() {
+                                    work_ui.centered_and_justified(|ui| {
+                                        ui.label(egui::RichText::new("No candidates match these filters.").size(13.0).color(Color32::from_rgb(163, 163, 163)));
+                                    });
+                                }
+                            } else {
+                                work_ui.centered_and_justified(|ui| {
+                                    ui.label(egui::RichText::new(if self.cleanup_cancel.is_some() {
+                                        self.busy_label.as_str()
+                                    } else {
+                                        "Choose a category and Find Candidates to review possible cleanup items."
+                                    }).size(13.0).color(Color32::from_rgb(163, 163, 163)));
+                                });
                             }
                         }
                         ViewTab::Duplicates => {
@@ -8668,7 +9346,7 @@ impl eframe::App for QuotaApp {
                                                     lbl_resp.context_menu(|ui| {
                                                         let full = report_ref.node_path(nid);
                                                         if ui.button("Open in Explorer").clicked() {
-                                                            reveal_in_explorer(&full);
+                                                            explorer_message = Some(explorer_log(&full));
                                                             ui.close_menu();
                                                         }
                                                         if ui.button("Copy Full Path").clicked() {
@@ -8698,6 +9376,7 @@ impl eframe::App for QuotaApp {
                     }
                 }
 
+                if let Some(message) = explorer_message { self.push_log(message); }
                 Self::draw_hline(&mut ui, Color32::from_rgb(38, 38, 38));
 
                 // Toggleable Summary Log footer

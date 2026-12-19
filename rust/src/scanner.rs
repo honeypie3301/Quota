@@ -139,7 +139,247 @@ impl ScanReport {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CleanupKind {
+    Suggestions,
+    Developer,
+    OldFiles,
+    SimilarNames,
+    EmptyFolders,
+}
+
+impl CleanupKind {
+    pub const ALL: [Self; 5] = [
+        Self::Suggestions, Self::Developer, Self::OldFiles, Self::SimilarNames, Self::EmptyFolders,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Suggestions => "Cleanup suggestions",
+            Self::Developer => "Developer cleanup",
+            Self::OldFiles => "Old files",
+            Self::SimilarNames => "Similar filenames",
+            Self::EmptyFolders => "Empty folders",
+        }
+    }
+}
+
+pub struct CleanupRow {
+    pub id: u32,
+    pub reason: String,
+}
+
+pub struct CleanupResult {
+    pub rows: Vec<CleanupRow>,
+    pub bytes: u64,
+    pub unreadable: usize,
+}
+
+fn cleanup_allowed(path: &Path) -> bool {
+    if is_protected_system_path(path).is_some() {
+        return false;
+    }
+    !path.components().any(|part| {
+        let name = part.as_os_str().to_string_lossy();
+        ["windows", "program files", "program files (x86)", "programdata", "$recycle.bin",
+            "system volume information", ".git", ".svn", ".hg"].iter()
+            .any(|protected| name.eq_ignore_ascii_case(protected))
+    })
+}
+
+fn has_named_child(report: &ScanReport, id: u32, names: &[&str]) -> bool {
+    report.node_children(id).iter().any(|&child| {
+        names.iter().any(|name| report.node_name(child).eq_ignore_ascii_case(name))
+    })
+}
+
+fn cleanup_reason(report: &ScanReport, id: u32, kind: CleanupKind) -> Option<&'static str> {
+    let node = &report.nodes[id as usize];
+    let name = report.node_name(id);
+    let name = name.to_ascii_lowercase();
+    let parent = report.node_name(node.parent).to_ascii_lowercase();
+    if kind == CleanupKind::Developer {
+        if !node.is_dir {
+            return None;
+        }
+        return match name.as_str() {
+            "node_modules" => Some("Installed Node dependencies"),
+            ".gradle" if has_named_child(report, node.parent, &["gradlew", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"]) => Some("Gradle project cache"),
+            "caches" if parent == ".gradle" => Some("Gradle dependency cache"),
+            "target" if has_named_child(report, node.parent, &["Cargo.toml"]) => Some("Rust build artifacts"),
+            "build" if has_named_child(report, node.parent, &["build.gradle", "build.gradle.kts"]) => Some("Gradle build artifacts"),
+            ".next" if has_named_child(report, node.parent, &["package.json"]) => Some("Next.js build output"),
+            "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" => Some("Python cache"),
+            _ => None,
+        };
+    }
+    if node.is_dir {
+        return match name.as_str() {
+            "cache" | "code cache" | "gpucache" if parent == "default" || parent == "profile 1" || parent == "electron" => Some("Application cache"),
+            "crashdumps" if parent == "local" => Some("Crash dumps"),
+            "temp" if parent == "local" => Some("Temporary files"),
+            _ => None,
+        };
+    }
+    let ext = report.node_ext(id);
+    if ["tmp", "temp", "dmp", "mdmp"].iter().any(|e| ext.eq_ignore_ascii_case(e)) {
+        return Some(if ext.eq_ignore_ascii_case("dmp") || ext.eq_ignore_ascii_case("mdmp") { "Crash dump" } else { "Temporary file" });
+    }
+    if parent == "downloads" && (ext.eq_ignore_ascii_case("msi") || ext.eq_ignore_ascii_case("msix")
+        || (ext.eq_ignore_ascii_case("exe") && (name.contains("setup") || name.contains("install")))) {
+        return Some("Downloaded installer");
+    }
+    None
+}
+
+fn numbered_copy_base(name: &str) -> Option<String> {
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, Some(ext)),
+        _ => (name, None),
+    };
+    let stem = stem.strip_suffix(')')?;
+    let (base, count) = stem.rsplit_once(" (")?;
+    if base.is_empty() || count.is_empty() || !count.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(match extension {
+        Some(ext) => format!("{base}.{ext}"),
+        None => base.to_owned(),
+    }.to_ascii_lowercase())
+}
+
+pub fn is_empty_cleanup_directory(path: &Path) -> std::io::Result<bool> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Ok(false);
+        }
+    }
+    match std::fs::read_dir(path)?.next() {
+        None => Ok(true),
+        Some(Ok(_)) => Ok(false),
+        Some(Err(error)) => Err(error),
+    }
+}
+
+pub fn find_cleanup_candidates(
+    report: &ScanReport,
+    kind: CleanupKind,
+    min_bytes: u64,
+    min_days: u32,
+    cancelled: &AtomicBool,
+) -> Option<CleanupResult> {
+    let mut rows = Vec::new();
+    let mut unreadable = 0;
+    match kind {
+        CleanupKind::Suggestions | CleanupKind::Developer => {
+            // A selected directory includes its descendants, so never list both.
+            let mut stack = Vec::new();
+            stack.extend_from_slice(report.node_children(0));
+            while let Some(id) = stack.pop() {
+                if cancelled.load(Ordering::Relaxed) { return None; }
+                let node = &report.nodes[id as usize];
+                if node.parent == NO_PARENT || node.size < min_bytes { continue; }
+                if let Some(reason) = cleanup_reason(report, id, kind) {
+                    if cleanup_allowed(&report.node_path(id)) {
+                        rows.push(CleanupRow { id, reason: reason.into() });
+                        continue;
+                    }
+                }
+                if node.is_dir { stack.extend_from_slice(report.node_children(id)); }
+            }
+        }
+        CleanupKind::SimilarNames => {
+            // Index only parents that contain numbered copies, and inspect each parent once.
+            let mut parents: HashMap<u32, Vec<(u32, String)>> = HashMap::new();
+            for &id in &report.largest_files {
+                if cancelled.load(Ordering::Relaxed) { return None; }
+                let node = &report.nodes[id as usize];
+                if node.parent != NO_PARENT && node.size >= min_bytes {
+                    if let Some(base) = numbered_copy_base(report.node_name(id)) {
+                        parents.entry(node.parent).or_default().push((id, base));
+                    }
+                }
+            }
+            for (parent, copies) in parents {
+                if cancelled.load(Ordering::Relaxed) { return None; }
+                let originals: std::collections::HashSet<_> = report.node_children(parent).iter()
+                    .filter(|&&id| !report.nodes[id as usize].is_dir)
+                    .map(|&id| report.node_name(id).to_ascii_lowercase()).collect();
+                let mut counts = HashMap::new();
+                for (_, base) in &copies {
+                    *counts.entry(base.clone()).or_insert(0usize) += 1;
+                }
+                for (id, base) in copies {
+                    if (originals.contains(&base) || counts[&base] > 1) && cleanup_allowed(&report.node_path(id)) {
+                        rows.push(CleanupRow { id, reason: "Numbered copy; compare contents".into() });
+                    }
+                }
+            }
+        }
+        CleanupKind::OldFiles => {
+            let now = std::time::SystemTime::now();
+            for &id in &report.largest_files {
+                if cancelled.load(Ordering::Relaxed) { return None; }
+                let node = &report.nodes[id as usize];
+                if node.size < min_bytes { continue; }
+                if node.parent == NO_PARENT { continue; }
+                let path = report.node_path(id);
+                if !cleanup_allowed(&path) { continue; }
+                match std::fs::symlink_metadata(&path).and_then(|m| {
+                    if !m.is_file() || m.file_type().is_symlink() {
+                        return Err(std::io::Error::other("File changed"));
+                    }
+                    m.modified()
+                }) {
+                    Ok(modified) => {
+                        if let Ok(age) = now.duration_since(modified) {
+                            let days = age.as_secs() / 86400;
+                            if days >= min_days as u64 {
+                                rows.push(CleanupRow { id, reason: format!("Modified {days} days ago") });
+                            }
+                        }
+                    }
+                    Err(_) => unreadable += 1,
+                }
+            }
+        }
+        CleanupKind::EmptyFolders => {
+            for (id, node) in report.nodes.iter().enumerate().skip(1) {
+                if cancelled.load(Ordering::Relaxed) { return None; }
+                if !node.is_dir || node.parent == NO_PARENT || node.has_children() { continue; }
+                let path = report.node_path(id as u32);
+                if !cleanup_allowed(&path) { continue; }
+                match is_empty_cleanup_directory(&path) {
+                    Ok(true) => rows.push(CleanupRow { id: id as u32, reason: "Empty folder".into() }),
+                    Ok(false) => {},
+                    Err(_) => unreadable += 1,
+                }
+            }
+        }
+    }
+    rows.sort_unstable_by_key(|row| (std::cmp::Reverse(report.nodes[row.id as usize].size), row.id));
+    let bytes = rows.iter().map(|row| report.nodes[row.id as usize].size).sum();
+    Some(CleanupResult { rows, bytes, unreadable })
+}
+
+#[derive(Clone, Copy)]
+pub enum ScanPhase {
+    Enumerating,
+    ReadingMft,
+    BuildingTree,
+    Indexing,
+}
+
 pub struct ScanCounters {
+    phase: AtomicU32,
+    pub mft_records: AtomicU64,
+    pub mft_total: AtomicU64,
     pub files: AtomicU64,
     pub dirs: AtomicU64,
     pub bytes: AtomicU64,
@@ -151,12 +391,35 @@ pub struct ScanCounters {
 impl ScanCounters {
     pub fn new() -> Self {
         Self {
+            phase: AtomicU32::new(0),
+            mft_records: AtomicU64::new(0),
+            mft_total: AtomicU64::new(0),
             files: AtomicU64::new(0),
             dirs: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             cancel: AtomicBool::new(false),
             tree_ready_ms: AtomicU64::new(0),
             directory_walk_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn set_phase(&self, phase: ScanPhase) {
+        self.phase.store(phase as u32, Ordering::Relaxed);
+    }
+
+    pub fn phase(&self) -> ScanPhase {
+        match self.phase.load(Ordering::Relaxed) {
+            1 => ScanPhase::ReadingMft,
+            2 => ScanPhase::BuildingTree,
+            3 => ScanPhase::Indexing,
+            _ => ScanPhase::Enumerating,
+        }
+    }
+
+    fn record_files(&self, count: usize, bytes: u64) {
+        if count != 0 {
+            self.files.fetch_add(count as u64, Ordering::Relaxed);
+            self.bytes.fetch_add(bytes, Ordering::Relaxed);
         }
     }
 
@@ -223,16 +486,14 @@ pub fn is_protected_system_path(path: &Path) -> Option<&'static str> {
 #[inline]
 fn push_u16_to_string(dst: &mut String, slice: &[u16]) -> (u32, u16) {
     let off = dst.len().min(u32::MAX as usize) as u32;
-    if slice.iter().all(|&c| c < 0x80) {
+    let ascii_prefix = slice.iter().position(|&c| c >= 0x80).unwrap_or(slice.len());
+    if ascii_prefix != 0 {
         let vec = unsafe { dst.as_mut_vec() };
         vec.reserve(slice.len());
-        for &c in slice {
-            vec.push(c as u8);
-        }
-    } else {
-        for ch in std::char::decode_utf16(slice.iter().copied()) {
-            dst.push(ch.unwrap_or(char::REPLACEMENT_CHARACTER));
-        }
+        vec.extend(slice[..ascii_prefix].iter().map(|&c| c as u8));
+    }
+    for ch in std::char::decode_utf16(slice[ascii_prefix..].iter().copied()) {
+        dst.push(ch.unwrap_or(char::REPLACEMENT_CHARACTER));
     }
     let len = (dst.len().saturating_sub(off as usize)).min(u16::MAX as usize) as u16;
     (off, len)
@@ -432,8 +693,8 @@ mod win_fast {
     }
 
     thread_local! {
-        // 64 KB 8-byte aligned reusable buffer per worker thread for NtQueryDirectoryFile.
-        static NT_DIR_BUF: RefCell<Vec<u64>> = RefCell::new(vec![0u64; 8_192]);
+        // Reuse a 256 KiB aligned buffer so large directories need fewer kernel calls.
+        static NT_DIR_BUF: RefCell<Vec<u64>> = RefCell::new(vec![0u64; 32_768]);
     }
 
     pub fn to_wide(s: &str) -> Vec<u16> {
@@ -545,7 +806,7 @@ mod win_fast {
         bytes: u64,
     }
 
-    fn enum_dir_handle_nt_paths(handle: isize, dir_nt_wide: &[u16]) -> Result<NtDirEntries, ()> {
+    fn enum_dir_handle_nt_paths(handle: isize, dir_nt_wide: &[u16], counters: &ScanCounters) -> Result<NtDirEntries, ()> {
         let base_len = dir_nt_wide.len();
         let has_trailing_slash = dir_nt_wide.last().copied() == Some(b'\\' as u16);
         let extra = usize::from(!has_trailing_slash);
@@ -565,9 +826,13 @@ mod win_fast {
             let mut buf = cell.borrow_mut();
             let buf_bytes = buf.len() * std::mem::size_of::<u64>();
             let buf_ptr = buf.as_mut_ptr() as *mut u8;
+            let mut query_bytes = buf_bytes.min(32 * 1024);
             let mut first_call = true;
+            let mut reported_files = 0;
+            let mut reported_bytes = 0;
 
             loop {
+                if counters.is_cancelled() { break; }
                 let mut iosb = IoStatusBlock {
                     status: 0,
                     information: 0,
@@ -580,7 +845,7 @@ mod win_fast {
                         std::ptr::null_mut(),
                         &mut iosb,
                         buf_ptr as *mut std::ffi::c_void,
-                        buf_bytes as u32,
+                        query_bytes as u32,
                         FILE_DIRECTORY_INFORMATION_CLASS,
                         0,
                         std::ptr::null(),
@@ -600,6 +865,10 @@ mod win_fast {
                 first_call = false;
                 if iosb.information == 0 {
                     break;
+                }
+                // Small directories avoid large kernel buffers; grow for dense listings.
+                if iosb.information >= query_bytes / 2 {
+                    query_bytes = buf_bytes;
                 }
 
                 let mut off = 0usize;
@@ -656,7 +925,13 @@ mod win_fast {
                     }
                     off += info.next_entry_offset as usize;
                 }
+                if out.files.len() - reported_files >= 512 {
+                    counters.record_files(out.files.len() - reported_files, out.bytes - reported_bytes);
+                    reported_files = out.files.len();
+                    reported_bytes = out.bytes;
+                }
             }
+            counters.record_files(out.files.len() - reported_files, out.bytes - reported_bytes);
         });
 
         if failed_first {
@@ -746,12 +1021,6 @@ mod win_fast {
         }
 
         counters.dirs.fetch_add(1, Ordering::Relaxed);
-        if !entries.files.is_empty() {
-            counters
-                .files
-                .fetch_add(entries.files.len() as u64, Ordering::Relaxed);
-            counters.bytes.fetch_add(entries.bytes, Ordering::Relaxed);
-        }
 
         let subdirs: Vec<RawDirTree> = if entries.dirs.len() > 1 {
             entries
@@ -771,14 +1040,19 @@ mod win_fast {
         let count = subdirs.len() + entries.files.len();
         let sorted_children = if count >= 64 && count <= u32::MAX as usize {
             let mut children: Vec<u32> = (0..count as u32).collect();
-            children.sort_unstable_by_key(|&index| {
+            let key = |&index: &u32| {
                 let index = index as usize;
                 std::cmp::Reverse(if index < subdirs.len() {
                     subdirs[index].size
                 } else {
                     entries.files[index - subdirs.len()].size
                 })
-            });
+            };
+            if count >= 8192 {
+                children.par_sort_unstable_by_key(key);
+            } else {
+                children.sort_unstable_by_key(key);
+            }
             children
         } else {
             Vec::new()
@@ -810,7 +1084,7 @@ mod win_fast {
         let Some(guard) = nt_open_dir_handle(&dir_nt_wide) else {
             return RawDirTree::empty(name_off, name_len, 1);
         };
-        let entries_res = enum_dir_handle_nt_paths(guard.0, &dir_nt_wide);
+        let entries_res = enum_dir_handle_nt_paths(guard.0, &dir_nt_wide, counters);
         drop(guard);
         let Ok(entries) = entries_res else {
             return RawDirTree::empty(name_off, name_len, 1);
@@ -859,7 +1133,10 @@ mod win_fast {
         let mut first_suffix = [0u16; 260];
         let mut first_len = 0usize;
 
+        let mut reported_files = 0;
+        let mut reported_bytes = 0;
         loop {
+            if counters.is_cancelled() { break; }
             let fd = unsafe { data.assume_init_ref() };
             let mut len = 0usize;
             while len < fd.file_name.len() && fd.file_name[len] != 0 {
@@ -896,6 +1173,11 @@ mod win_fast {
                 }
             }
 
+            if files.len() - reported_files >= 256 {
+                counters.record_files(files.len() - reported_files, dir_bytes - reported_bytes);
+                reported_files = files.len();
+                reported_bytes = dir_bytes;
+            }
             if unsafe { FindNextFileW(handle, data.as_mut_ptr()) } == 0 {
                 break;
             }
@@ -912,10 +1194,7 @@ mod win_fast {
         }
 
         counters.dirs.fetch_add(1, Ordering::Relaxed);
-        if !files.is_empty() {
-            counters.files.fetch_add(files.len() as u64, Ordering::Relaxed);
-            counters.bytes.fetch_add(dir_bytes, Ordering::Relaxed);
-        }
+        counters.record_files(files.len() - reported_files, dir_bytes - reported_bytes);
 
         let subdirs: Vec<RawDirTree> = if dir_entries.len() > 1 {
             dir_entries
@@ -933,14 +1212,19 @@ mod win_fast {
         let count = subdirs.len() + files.len();
         let sorted_children = if count >= 64 && count <= u32::MAX as usize {
             let mut children: Vec<u32> = (0..count as u32).collect();
-            children.sort_unstable_by_key(|&index| {
+            let key = |&index: &u32| {
                 let index = index as usize;
                 std::cmp::Reverse(if index < subdirs.len() {
                     subdirs[index].size
                 } else {
                     files[index - subdirs.len()].size
                 })
-            });
+            };
+            if count >= 8192 {
+                children.par_sort_unstable_by_key(key);
+            } else {
+                children.sort_unstable_by_key(key);
+            }
             children
         } else {
             Vec::new()
@@ -967,7 +1251,7 @@ mod win_fast {
 
         if let Some(nt_root) = wide_to_nt_path(&wide_root) {
             if let Some(guard) = nt_open_dir_handle(&nt_root) {
-                let entries_res = enum_dir_handle_nt_paths(guard.0, &nt_root);
+                let entries_res = enum_dir_handle_nt_paths(guard.0, &nt_root, counters);
                 drop(guard);
                 if let Ok(entries) = entries_res {
                     return finish_nt_dir(nt_root, entries, 0, 0, counters);
@@ -981,6 +1265,7 @@ mod win_fast {
 
 #[cfg(windows)]
 mod ntfs_mft {
+    use rayon::prelude::ParallelSliceMut;
     use super::{win_fast::to_wide, FsNode, ScanCounters, NO_PARENT};
     use std::path::Path;
     use std::sync::atomic::Ordering;
@@ -1822,7 +2107,7 @@ mod ntfs_mft {
         let target_chunk = if super::ram_limit_mb() < 512 {
             1024 * 1024
         } else {
-            2 * 1024 * 1024
+            8 * 1024 * 1024
         };
         let chunk_max = ((target_chunk / cluster_size.max(1)).max(1)) * cluster_size;
         let sub_block = ((1024 * 1024) / cluster_size.max(1)).max(1) * cluster_size;
@@ -1886,15 +2171,33 @@ mod ntfs_mft {
             }
         }
 
+        // Merge consecutive live bitmap blocks into larger sequential reads.
+        let mut coalesced: Vec<MftReadSpec> = Vec::with_capacity(specs.len());
+        for spec in specs {
+            if let Some(last) = coalesced.last_mut() {
+                if last.disk_offset + last.to_read as u64 == spec.disk_offset
+                    && last.start_rec + (last.valid_len / rec_size) as u64 == spec.start_rec
+                    && last.valid_len == last.to_read
+                    && last.to_read + spec.to_read <= chunk_max
+                {
+                    last.valid_len += spec.valid_len;
+                    last.to_read += spec.to_read;
+                    continue;
+                }
+            }
+            coalesced.push(spec);
+        }
+        let specs = coalesced;
+        counters.mft_total.store(
+            specs.iter().map(|spec| (spec.valid_len / rec_size) as u64).sum(),
+            Ordering::Relaxed,
+        );
+        counters.set_phase(super::ScanPhase::ReadingMft);
         let total_records = (total_mft_bytes / rec_size as u64) as usize;
         let mut slots: Vec<MftSlot> = vec![MftSlot::EMPTY; total_records];
 
-        let num_workers = super::effective_worker_threads(false).clamp(2, 16);
-        let buf_count = if super::ram_limit_mb() < 512 {
-            num_workers + 2
-        } else {
-            num_workers + 4
-        };
+        let num_workers = super::effective_worker_threads(false).clamp(1, 16);
+        let buf_count = (num_workers + 2).min((super::ram_limit_mb() as usize * 1024 * 1024 / 8 / chunk_max).max(3));
         let buf_alloc_size = chunk_max + sector_size;
 
         let mut name_chunks: Vec<String> = Vec::with_capacity(num_workers + 1);
@@ -2034,6 +2337,7 @@ mod ntfs_mft {
                             }
                         }
 
+                        counters.mft_records.fetch_add((valid_len / rec_size) as u64, Ordering::Relaxed);
                         let _ = recycle_tx_w.send(buf);
 
                         if batch_files > 0 {
@@ -2083,6 +2387,7 @@ mod ntfs_mft {
             .directory_walk_ms
             .store(parse_started.elapsed().as_millis() as u64, Ordering::Relaxed);
 
+        counters.set_phase(super::ScanPhase::BuildingTree);
         for (base_rec, data_size) in ext_records {
             if let Some(slot) = slots.get_mut(base_rec as usize) {
                 if (slot.flags & 1) != 0 && (slot.flags & 2) == 0 && data_size > slot.size {
@@ -2098,6 +2403,7 @@ mod ntfs_mft {
 
         let n_slots = slots.len();
         for rec_id in 0..n_slots {
+            if rec_id % 16384 == 0 && counters.is_cancelled() { return None; }
             if rec_id == root_idx {
                 continue;
             }
@@ -2202,8 +2508,13 @@ mod ntfs_mft {
             }
 
             let nodes_ref = &nodes;
-            children_arena[c_start..c_start + written]
-                .sort_unstable_by(|&a, &b| nodes_ref[b as usize].size.cmp(&nodes_ref[a as usize].size));
+            let children = &mut children_arena[c_start..c_start + written];
+            let compare = |&a: &u32, &b: &u32| nodes_ref[b as usize].size.cmp(&nodes_ref[a as usize].size);
+            if written >= 8192 && super::cpu_limit_pct() >= 100 {
+                children.par_sort_unstable_by(compare);
+            } else {
+                children.sort_unstable_by(compare);
+            }
 
             let node = &mut nodes[id as usize];
             node.size = total_size;
@@ -2430,8 +2741,8 @@ fn flatten_raw_parallel(
     let mut skipped_total = raw.skipped;
     let root_subdirs = std::mem::take(&mut raw.subdirs);
     let root_files = std::mem::take(&mut raw.files);
-    let mut root_names = String::with_capacity(raw.dir_names.len() + root_name.len());
-    root_names.push_str(&raw.dir_names);
+    let mut root_names = std::mem::take(&mut raw.dir_names);
+    root_names.reserve(root_name.len());
     let root_n_off = root_names.len() as u32;
     root_names.push_str(root_name);
     let root_n_len = root_name.len().min(u16::MAX as usize) as u16;
@@ -2581,9 +2892,17 @@ fn flatten_raw_parallel(
         top_idx += 1;
     }
 
-    let nodes_ref = &nodes;
-    children_arena[0..top_count]
-        .sort_unstable_by(|&a, &b| nodes_ref[b as usize].size.cmp(&nodes_ref[a as usize].size));
+    if raw.sorted_children.len() == top_count {
+        let mut permutation = raw.sorted_children;
+        for slot in &mut permutation {
+            *slot = children_arena[*slot as usize];
+        }
+        children_arena[..top_count].copy_from_slice(&permutation);
+    } else {
+        let nodes_ref = &nodes;
+        children_arena[..top_count]
+            .sort_unstable_by(|&a, &b| nodes_ref[b as usize].size.cmp(&nodes_ref[a as usize].size));
+    }
     nodes[0].file_count = total_files;
     nodes[0].dir_count = total_dirs;
 
@@ -2643,7 +2962,13 @@ impl ExtBucket {
         }
     }
 
-    fn merge(&mut self, other: Self) {
+    fn merge(&mut self, mut other: Self) {
+        if self.fast.len() < other.fast.len() {
+            std::mem::swap(&mut self.fast, &mut other.fast);
+        }
+        if self.slow.len() < other.slow.len() {
+            std::mem::swap(&mut self.slow, &mut other.slow);
+        }
         for (k, (c, s)) in other.fast {
             let e = self.fast.entry(k).or_insert((0, 0));
             e.0 = e.0.saturating_add(c);
@@ -2684,8 +3009,9 @@ pub(crate) fn compute_extension_stats(
     };
 
     let merged = if file_ids.len() >= 8192 {
+        let chunk_size = (file_ids.len() / (rayon::current_num_threads() * 4).max(1)).max(16_384);
         file_ids
-            .par_chunks(16_384)
+            .par_chunks(chunk_size)
             .map(acc_chunk)
             .reduce(
                 || ExtBucket::with_capacity(128),
@@ -2738,6 +3064,7 @@ pub fn scan_path(root: &Path, counters: &ScanCounters) -> ScanReport {
             scan_engine = "NTFS $MFT";
             mft_res
         } else if !counters.is_cancelled() {
+            counters.set_phase(ScanPhase::Enumerating);
             counters.files.store(0, Ordering::Relaxed);
             counters.dirs.store(0, Ordering::Relaxed);
             counters.bytes.store(0, Ordering::Relaxed);
@@ -2751,7 +3078,12 @@ pub fn scan_path(root: &Path, counters: &ScanCounters) -> ScanReport {
             counters
                 .directory_walk_ms
                 .store(walk_started.elapsed().as_millis() as u64, Ordering::Relaxed);
-            flatten_raw_parallel(raw, &root_name)
+            counters.set_phase(ScanPhase::BuildingTree);
+            if counters.is_cancelled() {
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0)
+            } else {
+                run_in_cpu_pool(false, || flatten_raw_parallel(raw, &root_name))
+            }
         } else {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0)
         };
@@ -2778,6 +3110,7 @@ pub fn scan_path(root: &Path, counters: &ScanCounters) -> ScanReport {
     counters
         .tree_ready_ms
         .store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+    counters.set_phase(ScanPhase::Indexing);
     let (extensions, pairs) = run_in_cpu_pool(false, || {
         let extensions = || compute_extension_stats(&nodes, &name_chunks, &file_ids);
         let sorted_pairs = || {
@@ -2819,7 +3152,7 @@ pub fn scan_path(root: &Path, counters: &ScanCounters) -> ScanReport {
         skipped_entries,
         duration_ms: started.elapsed().as_millis() as u64,
         scan_engine,
-        cancelled: false,
+        cancelled: counters.is_cancelled(),
     }
 }
 
@@ -3451,7 +3784,7 @@ pub struct DeleteResult {
     pub errors: Vec<String>,
 }
 
-pub fn delete_targets(items: &[(PathBuf, u64, bool)], permanent: bool) -> DeleteResult {
+pub fn delete_targets(items: &[(PathBuf, u64, bool)], permanent: bool, empty_only: &std::collections::HashSet<PathBuf>) -> DeleteResult {
     let mut deleted_count = 0usize;
     let mut freed_bytes = 0u64;
     let mut deleted_paths = Vec::new();
@@ -3459,6 +3792,10 @@ pub fn delete_targets(items: &[(PathBuf, u64, bool)], permanent: bool) -> Delete
 
     if !permanent {
         for (path, size, _) in items {
+            if empty_only.contains(path) && !matches!(is_empty_cleanup_directory(path), Ok(true)) {
+                errors.push(format!("{}: folder is no longer empty or accessible", path.display()));
+                continue;
+            }
             match trash::delete(path) {
                 Ok(()) => {
                     deleted_count += 1;
@@ -3470,7 +3807,12 @@ pub fn delete_targets(items: &[(PathBuf, u64, bool)], permanent: bool) -> Delete
         }
     } else {
         for (path, size, is_dir) in items {
-            let res = if *is_dir {
+            let res = if empty_only.contains(path) {
+                match is_empty_cleanup_directory(path) {
+                    Ok(true) => std::fs::remove_dir(path),
+                    _ => Err(std::io::Error::other("Folder is no longer empty or accessible")),
+                }
+            } else if *is_dir {
                 std::fs::remove_dir_all(path)
             } else {
                 std::fs::remove_file(path)
@@ -3798,5 +4140,62 @@ pub fn effective_tree_row_cap() -> usize {
         2500
     } else {
         ((mb as usize * 2500) / 2048).clamp(350, 2500)
+    }
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+    use std::fs;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn cleanup_review_categories_and_empty_revalidation() -> std::io::Result<()> {
+        let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("quota-cleanup-test-{stamp}"));
+        fs::create_dir_all(root.join("project/target/nested"))?;
+        fs::create_dir_all(root.join("project/node_modules"))?;
+        fs::create_dir_all(root.join("Downloads"))?;
+        fs::create_dir_all(root.join("empty"))?;
+        fs::create_dir_all(root.join("not-empty"))?;
+        fs::create_dir_all(root.join("Windows"))?;
+        let result = (|| -> std::io::Result<()> {
+            fs::write(root.join("project/Cargo.toml"), b"project")?;
+            fs::write(root.join("project/target/nested/output.bin"), b"data")?;
+            fs::write(root.join("project/node_modules/library.js"), b"data")?;
+            fs::write(root.join("Downloads/setup.exe"), b"installer")?;
+            fs::write(root.join("Downloads/report.pdf"), b"first")?;
+            fs::write(root.join("Downloads/report (2).pdf"), b"second")?;
+            fs::write(root.join("Downloads/alone (3).pdf"), b"alone")?;
+            fs::write(root.join("old.txt"), b"old")?;
+            fs::OpenOptions::new().write(true).open(root.join("old.txt"))?.set_times(fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(400 * 86400)))?;
+            fs::write(root.join("not-empty/file"), b"")?;
+            fs::write(root.join("Windows/test.tmp"), b"protected")?;
+            let report = scan_path(&root, &ScanCounters::new());
+            let cancelled = AtomicBool::new(false);
+            let find = |kind| find_cleanup_candidates(&report, kind, 0, 365, &cancelled).unwrap();
+            let names = |result: &CleanupResult| result.rows.iter().map(|row| report.node_name(row.id)).collect::<Vec<_>>();
+            assert_eq!(names(&find(CleanupKind::Suggestions)), vec!["setup.exe"]);
+            let dev = find(CleanupKind::Developer);
+            assert_eq!(dev.rows.len(), 2);
+            assert!(names(&dev).contains(&"target"));
+            assert!(names(&dev).contains(&"node_modules"));
+            assert_eq!(dev.bytes, 8);
+            assert_eq!(names(&find(CleanupKind::OldFiles)), vec!["old.txt"]);
+            assert_eq!(names(&find(CleanupKind::SimilarNames)), vec!["report (2).pdf"]);
+            let empty = find(CleanupKind::EmptyFolders);
+            assert_eq!(names(&empty), vec!["empty"]);
+            let empty_path = root.join("empty");
+            fs::write(empty_path.join("new.txt"), b"keep")?;
+            let guarded = std::collections::HashSet::from([empty_path.clone()]);
+            let deletion = delete_targets(&[(empty_path.clone(), 0, true)], true, &guarded);
+            assert_eq!(deletion.deleted_count, 0);
+            assert!(empty_path.join("new.txt").exists());
+            cancelled.store(true, Ordering::Relaxed);
+            assert!(find_cleanup_candidates(&report, CleanupKind::Suggestions, 0, 365, &cancelled).is_none());
+            Ok(())
+        })();
+        fs::remove_dir_all(root)?;
+        result
     }
 }

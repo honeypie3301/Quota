@@ -63,6 +63,9 @@ fn main() {
             report.skipped_entries
         );
 
+        let walk = counters.directory_walk_ms.load(std::sync::atomic::Ordering::Relaxed);
+        let tree = counters.tree_ready_ms.load(std::sync::atomic::Ordering::Relaxed);
+        println!("Engine: {} | Enumeration: {walk} ms | Tree: {} ms | Indexes: {} ms", report.scan_engine, tree.saturating_sub(walk), report.duration_ms.saturating_sub(tree));
         println!("\nTop {} largest files:", cli.top);
         for &fid in report.largest_files.iter().take(cli.top) {
             let node = &report.nodes[fid as usize];
