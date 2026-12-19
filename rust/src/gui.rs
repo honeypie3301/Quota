@@ -1023,7 +1023,7 @@ impl QuotaApp {
                 break;
             }
         }
-        for name in ["segoeui.ttf", "arial.ttf"] {
+        for name in ["Geist-Regular.ttf", "Inter-Regular.ttf", "Aptos.ttf", "segoeui.ttf", "arial.ttf"] {
             let path = format!("{windir}\\Fonts\\{name}");
             if let Ok(bytes) = std::fs::read(&path) {
                 fonts
@@ -1037,7 +1037,7 @@ impl QuotaApp {
                 break;
             }
         }
-        for name in ["consola.ttf", "cour.ttf"] {
+        for name in ["GeistMono-Regular.ttf", "CascadiaMono.ttf", "consola.ttf", "cour.ttf"] {
             let path = format!("{windir}\\Fonts\\{name}");
             if let Ok(bytes) = std::fs::read(&path) {
                 fonts
@@ -1694,29 +1694,105 @@ impl QuotaApp {
     }
 
     fn search_field(ui: &mut egui::Ui, value: &mut String, width: f32, hint: &str) {
-        let response = ui.add_sized(
-            [width, 24.0],
-            egui::TextEdit::singleline(value)
-                .hint_text(hint)
-                .margin(egui::Margin {
-                    left: 5.0,
-                    right: 27.0,
-                    top: 4.0,
-                    bottom: 4.0,
-                }),
+        let total_w = width.max(60.0_f32);
+        let (full_rect, _) =
+            ui.allocate_exact_size(Vec2::new(total_w, 30.0_f32), Sense::hover());
+        let edit_id = ui.id().with(("search_edit", hint));
+        let has_focus = ui.memory(|m| m.has_focus(edit_id));
+        let is_hovered = ui.rect_contains_pointer(full_rect);
+
+        let bg_fill = if has_focus {
+            Color32::BLACK
+        } else if is_hovered {
+            Color32::from_rgb(10, 10, 10)
+        } else {
+            Color32::BLACK
+        };
+        let border_color = if has_focus {
+            Color32::WHITE
+        } else if is_hovered {
+            Color32::from_rgb(82, 82, 82)
+        } else {
+            Color32::from_rgb(38, 38, 38)
+        };
+        ui.painter()
+            .rect(full_rect, Rounding::ZERO, bg_fill, Stroke::new(1.0_f32, border_color));
+
+        let icon_color = if has_focus {
+            Color32::WHITE
+        } else if !value.is_empty() {
+            Color32::from_rgb(212, 212, 212)
+        } else if is_hovered {
+            Color32::from_rgb(163, 163, 163)
+        } else {
+            Color32::from_rgb(115, 115, 115)
+        };
+        let icon_center = Pos2::new(full_rect.left() + 13.0_f32, full_rect.center().y - 0.8_f32);
+        ui.painter()
+            .circle_stroke(icon_center, 4.0_f32, Stroke::new(1.25_f32, icon_color));
+        ui.painter().line_segment(
+            [
+                Pos2::new(icon_center.x + 2.9_f32, icon_center.y + 2.9_f32),
+                Pos2::new(icon_center.x + 5.7_f32, icon_center.y + 5.7_f32),
+            ],
+            Stroke::new(1.25_f32, icon_color),
         );
-        if !value.is_empty() {
-            let clear_rect = Rect::from_center_size(
-                Pos2::new(response.rect.right() - 13.0, response.rect.center().y),
-                Vec2::splat(22.0),
+
+        let right_pad = if value.is_empty() { 8.0_f32 } else { 29.0_f32 };
+        let input_rect = Rect::from_min_max(
+            Pos2::new(full_rect.left() + 28.0_f32, full_rect.top() + 1.0_f32),
+            Pos2::new(
+                (full_rect.right() - right_pad).max(full_rect.left() + 36.0_f32),
+                full_rect.bottom() - 1.0_f32,
+            ),
+        );
+        let mut input_ui = ui.new_child(egui::UiBuilder::new().max_rect(input_rect));
+        input_ui.set_clip_rect(input_rect);
+        let mut edit_resp = None;
+        input_ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(value)
+                    .id(edit_id)
+                    .frame(false)
+                    .font(egui::FontId::monospace(12.0_f32))
+                    .hint_text(egui::RichText::new(hint).color(Color32::from_rgb(82, 82, 82)))
+                    .text_color(Color32::WHITE)
+                    .margin(egui::Margin::ZERO)
+                    .desired_width(input_rect.width()),
             );
-            if ui
-                .put(clear_rect, egui::Button::new("×").frame(false))
-                .on_hover_text("Clear search")
-                .clicked()
-            {
+            edit_resp = Some(resp);
+        });
+
+        if !value.is_empty() {
+            let clear_rect = Rect::from_min_max(
+                Pos2::new(full_rect.right() - 29.0_f32, full_rect.top() + 1.0_f32),
+                Pos2::new(full_rect.right() - 1.0_f32, full_rect.bottom() - 1.0_f32),
+            );
+            let clear_resp = ui
+                .interact(clear_rect, edit_id.with("clear"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Clear search");
+            if clear_resp.hovered() {
+                ui.painter()
+                    .rect_filled(clear_rect, Rounding::ZERO, Color32::from_rgb(23, 23, 23));
+            }
+            let x_color = if clear_resp.hovered() {
+                Color32::WHITE
+            } else {
+                Color32::from_rgb(115, 115, 115)
+            };
+            let c = clear_rect.center();
+            let d = 3.5_f32;
+            let x_stroke = Stroke::new(1.3_f32, x_color);
+            ui.painter()
+                .line_segment([Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)], x_stroke);
+            ui.painter()
+                .line_segment([Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)], x_stroke);
+            if clear_resp.clicked() {
                 value.clear();
-                response.request_focus();
+                if let Some(resp) = edit_resp {
+                    resp.request_focus();
+                }
             }
         }
     }
@@ -3135,19 +3211,20 @@ impl eframe::App for QuotaApp {
                                 work_ui.new_child(egui::UiBuilder::new().max_rect(left_rect));
                             tree_ui.set_clip_rect(left_rect);
 
-                            tree_ui.add_space(4.0_f32);
+                            tree_ui.add_space(6.0_f32);
                             tree_ui.horizontal(|ui| {
-                                ui.add_space(10.0_f32);
-                                let width = (ui.available_width() - 10.0).max(0.0);
+                                ui.add_space(12.0_f32);
+                                let width = (ui.available_width() - 12.0).max(0.0);
                                 Self::search_field(ui, &mut self.search_filter, width, "Search tree & map...");
                             });
-                            tree_ui.add_space(4.0_f32);
+                            tree_ui.add_space(6.0_f32);
                             Self::draw_hline(&mut tree_ui, Color32::from_rgb(24, 24, 24));
                             self.refresh_search_cache(Some(ctx));
                             if !self.search_cache_query.is_empty() && self.search_pending.is_empty() {
+                                tree_ui.add_space(2.0_f32);
                                 tree_ui.horizontal(|ui| {
-                                    ui.add_space(10.0);
-                                    if Self::ui_button(ui, "Select All Matches", BtnStyle::Ghost, !self.busy && !self.search_match_ids.is_empty(), 22.0)
+                                    ui.add_space(12.0);
+                                    if Self::ui_button(ui, "Select All Matches", BtnStyle::Ghost, !self.busy && !self.search_match_ids.is_empty(), 24.0)
                                         .on_hover_text("Select matching files and folders, including folder contents").clicked()
                                     {
                                         let report = self.report.as_ref().unwrap();
@@ -3424,6 +3501,7 @@ impl eframe::App for QuotaApp {
                             let mut select_listed = false;
                             {
                                 let report_ref = self.report.as_ref().unwrap();
+                                work_ui.add_space(6.0);
                                 work_ui.horizontal(|ui| {
                                     ui.add_space(16.0);
                                     ui.label(
@@ -3431,13 +3509,19 @@ impl eframe::App for QuotaApp {
                                             .size(12.0)
                                             .color(Color32::from_rgb(163, 163, 163)),
                                     );
-                                    let width = ui.available_width().min(272.0);
-                                    Self::search_field(ui, &mut self.search_filter, width, "");
+                                    let width = (ui.available_width() - 130.0).clamp(120.0, 320.0);
+                                    Self::search_field(
+                                        ui,
+                                        &mut self.search_filter,
+                                        width,
+                                        "Filter by folder, filename, or .ext...",
+                                    );
                                     let ready = self.large_files_key.as_ref().is_some_and(|(gen, query)| *gen == self.report_gen && *query == self.search_filter.to_ascii_lowercase())
                                         && (self.large_files_rows.len() == 500 || self.large_files_cursor >= report_ref.largest_files.len());
-                                    select_listed = Self::ui_button(ui, "Select All (listed)", BtnStyle::Ghost, !self.busy && ready && !self.large_files_rows.is_empty(), 22.0)
+                                    select_listed = Self::ui_button(ui, "Select All (listed)", BtnStyle::Ghost, !self.busy && ready && !self.large_files_rows.is_empty(), 30.0)
                                         .on_hover_text("Select all files in this filtered list (up to 500)").clicked();
                                 });
+                                work_ui.add_space(6.0);
                                 Self::draw_hline(&mut work_ui, Color32::from_rgb(24, 24, 24));
                                 let needle = self.search_filter.to_ascii_lowercase();
                                 let key = (self.report_gen, needle);
@@ -3523,11 +3607,14 @@ impl eframe::App for QuotaApp {
                         ViewTab::Cleanup => {
                             let mut analyze = false;
                             let previous = (self.cleanup_kind, self.cleanup_min_mb, self.cleanup_min_days);
+                            work_ui.add_space(6.0);
                             work_ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().interact_size.y = 30.0;
                                 ui.add_space(16.0);
                                 ui.add_enabled_ui(!self.busy, |ui| {
                                     egui::ComboBox::from_id_salt("cleanup_kind")
                                         .selected_text(self.cleanup_kind.label())
+                                        .height(220.0)
                                         .show_ui(ui, |ui| {
                                             for kind in CleanupKind::ALL {
                                                 ui.selectable_value(&mut self.cleanup_kind, kind, kind.label());
@@ -3544,6 +3631,7 @@ impl eframe::App for QuotaApp {
                                     analyze = Self::ui_button(ui, "Find Candidates", BtnStyle::Outline, !self.busy, 30.0).clicked();
                                 });
                             });
+                            work_ui.add_space(6.0);
                             if previous != (self.cleanup_kind, self.cleanup_min_mb, self.cleanup_min_days) {
                                 self.cleanup_result = None;
                             }

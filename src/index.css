@@ -1,11 +1,17 @@
 @import "tailwindcss";
 
+@theme {
+  --font-sans: "Geist", "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, "Cascadia Mono", Consolas, "Courier New", monospace;
+}
+
 @layer base {
   :root,
   html,
   body {
     background-color: #000000;
     color: #ffffff;
+    font-family: var(--font-sans);
     margin: 0;
     padding: 0;
     color-scheme: dark;
@@ -63,7 +69,7 @@
 }
 
 .font-code {
-  font-family: ui-monospace, "Cascadia Mono", Consolas, "Courier New", monospace;
+  font-family: var(--font-mono);
 }
 
 .bg-quota-pattern {

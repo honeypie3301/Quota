@@ -3,8 +3,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import buildBatRaw from '../build_quota.bat?raw';
 import {
+  CLEANUP_KINDS,
+  PREVIEW_DRIVES,
   buildScanReport,
   deletePathsFromDirectoryHandle,
+  filterDuplicatesByExclusions,
+  findCleanupCandidates,
   formatBytes,
   generatePreviewVolume,
   getNodeRelPath,
@@ -13,6 +17,8 @@ import {
   readDirectoryHandle,
   readDroppedItems,
   readFileList,
+  type CleanupKind,
+  type CleanupResult,
   type FsNode,
   type ScanReport,
 } from './diskAnalyzer';
@@ -28,7 +34,7 @@ import {
 } from './treemapLayout';
 
 type ViewMode = 'landing' | 'app';
-type WorkspaceTab = 'treemap' | 'extensions' | 'large' | 'duplicates';
+type WorkspaceTab = 'treemap' | 'extensions' | 'large' | 'duplicates' | 'cleanup';
 type DeleteMode = 'recycle' | 'permanent';
 
 const SPLIT_STORAGE_KEY = 'quota_split_ratio';
@@ -36,6 +42,30 @@ const LOG_STORAGE_KEY = 'quota_show_log';
 const DISK_LIMIT_STORAGE_KEY = 'quota_disk_limit';
 const CPU_LIMIT_STORAGE_KEY = 'quota_cpu_limit';
 const RAM_LIMIT_STORAGE_KEY = 'quota_ram_limit';
+const LIVE_SCAN_STORAGE_KEY = 'quota_live_scan';
+const DUP_EXCLUSIONS_STORAGE_KEY = 'quota_duplicate_exclusions';
+
+function readSavedLiveScan(): boolean {
+  try {
+    return localStorage.getItem(LIVE_SCAN_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function readSavedDupExclusions(): string[] {
+  try {
+    const raw = localStorage.getItem(DUP_EXCLUSIONS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return [];
+}
 
 function readSavedDiskLimit(): number {
   try {
@@ -240,6 +270,18 @@ export default function App() {
   const [ramLimitMb, setRamLimitMb] = useState<number>(readSavedRamLimit);
   const [resourcesMenuOpen, setResourcesMenuOpen] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [exclusionsMenuOpen, setExclusionsMenuOpen] = useState(false);
+  const [newExclusionPath, setNewExclusionPath] = useState('');
+  const [liveScan, setLiveScan] = useState<boolean>(readSavedLiveScan);
+  const [duplicateExclusions, setDuplicateExclusions] = useState<string[]>(readSavedDupExclusions);
+  const [duplicatesChecked, setDuplicatesChecked] = useState(true);
+  const [activeDriveVariant, setActiveDriveVariant] = useState<number>(0);
+  const [cleanupKind, setCleanupKind] = useState<CleanupKind>('suggestions');
+  const [cleanupMinMb, setCleanupMinMb] = useState<number>(50);
+  const [cleanupMinDays, setCleanupMinDays] = useState<number>(90);
+  const [cleanupResult, setCleanupResult] = useState<CleanupResult | null>(null);
+  const [cleanupGen, setCleanupGen] = useState<number>(0);
+  const [reportGen, setReportGen] = useState<number>(1);
   const [showLog, setShowLog] = useState<boolean>(readSavedShowLog);
   const [logs, setLogs] = useState<string[]>(['Initializing preview volume...']);
 
@@ -284,6 +326,8 @@ export default function App() {
       setContextMenu(null);
       setPendingDeleteIds(null);
       setHoveredTile(null);
+      setReportGen((g) => g + 1);
+      setDuplicatesChecked(true);
       setLogs((prev) => [
         ...prev.slice(-80),
         `${sourceLabel} "${next.rootName}"`,
@@ -395,11 +439,28 @@ export default function App() {
   }, [ramLimitMb]);
 
   useEffect(() => {
-    if (!contextMenu && !exportMenuOpen && !resourcesMenuOpen) return;
+    try {
+      localStorage.setItem(LIVE_SCAN_STORAGE_KEY, liveScan ? 'true' : 'false');
+    } catch {
+      // ignore storage errors
+    }
+  }, [liveScan]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(DUP_EXCLUSIONS_STORAGE_KEY, JSON.stringify(duplicateExclusions));
+    } catch {
+      // ignore storage errors
+    }
+  }, [duplicateExclusions]);
+
+  useEffect(() => {
+    if (!contextMenu && !exportMenuOpen && !resourcesMenuOpen && !exclusionsMenuOpen) return;
     const close = () => {
       setContextMenu(null);
       setExportMenuOpen(false);
       setResourcesMenuOpen(false);
+      setExclusionsMenuOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') close();
@@ -410,7 +471,7 @@ export default function App() {
       window.removeEventListener('click', close);
       window.removeEventListener('keydown', onKey);
     };
-  }, [contextMenu, exportMenuOpen, resourcesMenuOpen]);
+  }, [contextMenu, exportMenuOpen, resourcesMenuOpen, exclusionsMenuOpen]);
 
   useEffect(() => {
     if (scrollTargetId === null) return;
@@ -528,7 +589,7 @@ export default function App() {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = '#000000';
     ctx.fillRect(0, 0, canvasSize.width, canvasSize.height);
-    ctx.font = '11px ui-monospace, Consolas, monospace';
+    ctx.font = '11px "Geist Mono", ui-monospace, Consolas, monospace';
 
     const searchActive = searchResult.query !== '';
     const hasFilter = extFilter !== null || searchActive;
@@ -845,16 +906,88 @@ export default function App() {
     });
   }, []);
 
-  const handleSelectDuplicateCopies = useCallback(() => {
+  const activeDuplicates = useMemo(() => {
+    if (!report || !duplicatesChecked) {
+      return { duplicates: [], totalWastedBytes: 0 };
+    }
+    return filterDuplicatesByExclusions(report, duplicateExclusions);
+  }, [duplicateExclusions, duplicatesChecked, report]);
+
+  const handleLoadPreviewDrive = useCallback(
+    async (variant: number) => {
+      setActiveDriveVariant(variant);
+      setIsBusy(true);
+      const vol = generatePreviewVolume(variant);
+      const res = await buildScanReport(vol.rootName, vol.files);
+      setIsBusy(false);
+      applyNewReport(res, 'Loaded preview drive', true);
+    },
+    [applyNewReport]
+  );
+
+  const handleRescan = useCallback(async () => {
+    if (!report || isBusy) return;
+    if (report.dirHandle) {
+      const controller = new AbortController();
+      scanAbortRef.current = controller;
+      setIsBusy(true);
+      try {
+        const { rootName, files } = await readDirectoryHandle(report.dirHandle, controller.signal);
+        const res = await buildScanReport(
+          rootName,
+          files,
+          report.dirHandle,
+          controller.signal,
+          () => diskLimitBpsRef.current,
+          () => cpuLimitPctRef.current
+        );
+        setIsBusy(false);
+        scanAbortRef.current = null;
+        applyNewReport(res, 'Rescanned directory');
+      } catch (err) {
+        setIsBusy(false);
+        scanAbortRef.current = null;
+        if (!(err instanceof DOMException && err.name === 'AbortError')) {
+          setLogs((prev) => [...prev.slice(-80), `Rescan error: ${String(err)}`]);
+        }
+      }
+      return;
+    }
+    await handleLoadPreviewDrive(activeDriveVariant);
+  }, [activeDriveVariant, applyNewReport, handleLoadPreviewDrive, isBusy, report]);
+
+  const handleFindDuplicates = useCallback(() => {
     if (!report) return;
+    setDuplicatesChecked(true);
+    const filtered = filterDuplicatesByExclusions(report, duplicateExclusions);
+    setLogs((prev) => [
+      ...prev.slice(-80),
+      filtered.duplicates.length > 0
+        ? `Duplicate check complete: ${filtered.duplicates.length} group${filtered.duplicates.length === 1 ? '' : 's'} (${formatBytes(filtered.totalWastedBytes)} reclaimable${duplicateExclusions.length > 0 ? `, ${duplicateExclusions.length} excluded folder${duplicateExclusions.length === 1 ? '' : 's'}` : ''})`
+        : 'Duplicate check complete: no matching duplicate files',
+    ]);
+  }, [duplicateExclusions, report]);
+
+  const handleFindCleanup = useCallback(() => {
+    if (!report) return;
+    const res = findCleanupCandidates(report, cleanupKind, cleanupMinMb, cleanupMinDays);
+    setCleanupResult(res);
+    setCleanupGen(reportGen);
+    setLogs((prev) => [
+      ...prev.slice(-80),
+      `Cleanup review (${CLEANUP_KINDS.find((k) => k.id === cleanupKind)?.label ?? cleanupKind}): ${res.rows.length} candidates (${formatBytes(res.bytes)} potential space)`,
+    ]);
+  }, [cleanupKind, cleanupMinDays, cleanupMinMb, report, reportGen]);
+
+  const handleSelectDuplicateCopies = useCallback(() => {
     const next = new Set<number>();
-    for (const g of report.duplicates) {
+    for (const g of activeDuplicates.duplicates) {
       for (let i = 1; i < g.nodeIds.length; i++) {
         next.add(g.nodeIds[i]);
       }
     }
     setSelectedIds(next);
-  }, [report]);
+  }, [activeDuplicates.duplicates]);
 
   const selectedBytes = useMemo(() => {
     if (!report) return 0;
@@ -899,6 +1032,7 @@ export default function App() {
           setZoomNodeId(0);
         }
         setHoveredTile(null);
+        setReportGen((g) => g + 1);
         setLogs((prev) => [
           ...prev.slice(-80),
           `Deleted ${deleted} item${deleted === 1 ? '' : 's'} from disk (${formatBytes(freedBytes)} freed)`,
@@ -916,6 +1050,7 @@ export default function App() {
         setZoomNodeId(0);
       }
       setHoveredTile(null);
+      setReportGen((g) => g + 1);
       const modeLabel =
         deleteMode === 'recycle' ? 'Recycle Bin mode in .exe' : 'Permanent mode in .exe';
       setLogs((prev) => [
@@ -1025,13 +1160,13 @@ export default function App() {
         return;
       }
 
-      if (report.duplicates.length === 0) return;
+      if (activeDuplicates.duplicates.length === 0) return;
       if (kind === 'dups-csv') {
         const lines = [
           'group_id,sha256_prefix,copies,size_bytes,size_human,wasted_bytes,wasted_human,role,path',
         ];
         let rowCount = 0;
-        report.duplicates.forEach((g, gidx) => {
+        activeDuplicates.duplicates.forEach((g, gidx) => {
           const szH = formatBytes(g.size);
           const wastedH = formatBytes(g.wastedBytes);
           g.nodeIds.forEach((nid, pidx) => {
@@ -1060,9 +1195,9 @@ export default function App() {
       } else {
         const payload = {
           root: report.rootName,
-          total_wasted_bytes: report.totalWastedBytes,
-          group_count: report.duplicates.length,
-          groups: report.duplicates.map((g, gidx) => ({
+          total_wasted_bytes: activeDuplicates.totalWastedBytes,
+          group_count: activeDuplicates.duplicates.length,
+          groups: activeDuplicates.duplicates.map((g, gidx) => ({
             group_id: gidx + 1,
             sha256: g.hashHex,
             size_bytes: g.size,
@@ -1076,11 +1211,11 @@ export default function App() {
         );
         setLogs((prev) => [
           ...prev.slice(-80),
-          `Exported ${report.duplicates.length} duplicate groups to quota_duplicates.json`,
+          `Exported ${activeDuplicates.duplicates.length} duplicate groups to quota_duplicates.json`,
         ]);
       }
     },
-    [extFilter, report, searchResult, zoomNodeId]
+    [activeDuplicates.duplicates, activeDuplicates.totalWastedBytes, extFilter, report, searchResult, zoomNodeId]
   );
 
   const visibleTreeRows = useMemo(() => {
@@ -1170,59 +1305,83 @@ export default function App() {
           isDragging ? 'border-white' : 'border-neutral-800'
         }`}
       >
-        <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-3 sm:px-5 py-2.5 sm:py-3 border-b border-neutral-800 shrink-0">
-          <span className="font-editorial text-2xl tracking-[-0.02em] text-white whitespace-nowrap shrink-0">
-            Quota
-          </span>
-
-          <div className="flex flex-wrap items-center gap-2 sm:gap-3">
-            <button
-              type="button"
-              onClick={handleBrowseFolder}
-              className="text-xs text-neutral-300 hover:text-white transition-colors duration-150 min-h-[34px] px-2 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-white"
-            >
-              Browse Folder
-            </button>
+        <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-3 sm:px-5 py-2 border-b border-neutral-800 shrink-0">
+          <div className="flex items-center gap-3 shrink-0">
+            <span className="font-editorial text-2xl leading-none tracking-[-0.02em] text-white whitespace-nowrap shrink-0">
+              Quota
+            </span>
             <button
               type="button"
               onClick={handleDownloadBat}
-              className="text-xs text-white border border-neutral-700 hover:border-white hover:bg-white hover:text-black transition-colors duration-150 min-h-[34px] px-3 sm:px-4 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-white"
+              className="h-8 inline-flex items-center leading-none text-[11px] text-neutral-400 hover:text-white transition-colors duration-150 px-1.5 cursor-pointer whitespace-nowrap shrink-0"
             >
               Download .bat
             </button>
             <button
               type="button"
               onClick={() => setView('landing')}
-              className="text-xs text-neutral-400 hover:text-white transition-colors duration-150 min-h-[34px] px-2 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-white"
+              className="h-8 inline-flex items-center leading-none text-[11px] text-neutral-500 hover:text-white transition-colors duration-150 px-1.5 cursor-pointer whitespace-nowrap shrink-0"
             >
               Website
             </button>
           </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {PREVIEW_DRIVES.map((drive) => {
+              const active = isPreview && activeDriveVariant === drive.variant;
+              return (
+                <button
+                  key={drive.root}
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => void handleLoadPreviewDrive(drive.variant)}
+                  className={`h-8 inline-flex items-center justify-center leading-none px-2.5 sm:px-3 text-xs border transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0 tabular-nums disabled:opacity-50 ${
+                    active
+                      ? 'border-white text-white bg-black'
+                      : 'border-neutral-800 text-neutral-300 hover:border-white hover:text-white'
+                  }`}
+                >
+                  {drive.root} ({formatBytes(drive.freeBytes)} free)
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              disabled={isBusy || !report}
+              onClick={() => void handleRescan()}
+              className="h-8 inline-flex items-center justify-center leading-none px-2.5 text-xs text-neutral-300 hover:text-white disabled:text-neutral-600 transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              Rescan
+            </button>
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => {
+                setLogs((prev) => [
+                  ...prev.slice(-80),
+                  'Admin (MFT): native NTFS $MFT elevation is available in the desktop quota.exe build',
+                ]);
+              }}
+              title="Relaunch Quota as Administrator for fast NTFS $MFT drive scans"
+              className="h-8 inline-flex items-center justify-center leading-none px-2.5 sm:px-3 text-xs border border-neutral-800 text-neutral-300 hover:border-white hover:text-white disabled:opacity-50 transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              Admin (MFT)
+            </button>
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={handleBrowseFolder}
+              className="h-8 inline-flex items-center justify-center leading-none px-3 sm:px-3.5 text-xs border border-neutral-700 text-white hover:border-white hover:bg-white hover:text-black disabled:opacity-50 transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-white"
+            >
+              Browse Folder
+            </button>
+          </div>
         </header>
 
-        <div className="px-3 sm:px-5 py-2.5 sm:py-3 border-b border-neutral-900 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2.5 sm:gap-3 shrink-0">
-          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-w-0">
-            <div className="flex items-baseline gap-2 min-w-0 max-w-full">
-              <span className="text-xs text-neutral-400 shrink-0">Target</span>
-              <span className="font-code text-xs text-white truncate">
-                {report ? report.rootName : 'No folder selected'}
-              </span>
-            </div>
-            <span className="text-xs text-neutral-500 whitespace-nowrap shrink-0">
-              Web Preview
-            </span>
-            <span className="font-code text-xs text-neutral-400 truncate hidden lg:inline">
-              {isDragging
-                ? 'Release folder to analyze disk usage'
-                : report
-                  ? `quota.exe "${report.rootName}" --top 25${tab === 'duplicates' ? ' --duplicates' : ''}`
-                  : 'Drop any drive or folder here'}
-            </span>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
+        <div className="px-3 sm:px-5 py-2 border-b border-neutral-900 flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full flex-1">
             <div
-              className="grid grid-cols-4 sm:inline-flex items-center border border-neutral-800 w-full sm:w-auto max-w-full"
+              className="grid grid-cols-5 sm:inline-flex items-stretch h-8 border border-neutral-800 w-full sm:w-auto max-w-full"
               role="tablist"
               aria-label="Analysis view"
             >
@@ -1241,9 +1400,10 @@ export default function App() {
                   },
                   {
                     id: 'duplicates',
-                    label: `Dupes (${report ? report.duplicates.length : 0})`,
-                    desktopLabel: `Duplicates (${report ? report.duplicates.length : 0})`,
+                    label: `Dupes (${activeDuplicates.duplicates.length})`,
+                    desktopLabel: `Duplicates (${activeDuplicates.duplicates.length})`,
                   },
+                  { id: 'cleanup', label: 'Cleanup' },
                 ] as const
               ).map((item) => (
                 <button
@@ -1252,13 +1412,13 @@ export default function App() {
                   role="tab"
                   aria-selected={tab === item.id}
                   onClick={() => setTab(item.id)}
-                  className={`min-h-[34px] px-1.5 sm:px-3.5 text-[11px] sm:text-xs tabular-nums transition-colors duration-150 cursor-pointer whitespace-nowrap truncate ${
+                  className={`h-full inline-flex items-center justify-center leading-none px-1.5 sm:px-3 text-[11px] sm:text-xs tabular-nums transition-colors duration-150 cursor-pointer whitespace-nowrap overflow-hidden ${
                     tab === item.id
                       ? 'bg-white text-black font-medium'
                       : 'bg-black text-neutral-400 hover:text-white'
                   }`}
                 >
-                  <span className="sm:hidden">{item.label}</span>
+                  <span className="sm:hidden truncate">{item.label}</span>
                   <span className="hidden sm:inline">
                     {'desktopLabel' in item ? item.desktopLabel : item.label}
                   </span>
@@ -1271,7 +1431,7 @@ export default function App() {
               onClick={() =>
                 setDeleteMode((prev) => (prev === 'recycle' ? 'permanent' : 'recycle'))
               }
-              className={`min-h-[34px] px-2.5 sm:px-3 text-xs border transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0 ${
+              className={`h-8 inline-flex items-center justify-center leading-none px-2.5 sm:px-3 text-xs border transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0 ${
                 deleteMode === 'permanent'
                   ? 'border-white text-white bg-black'
                   : 'border-neutral-800 text-neutral-400 hover:text-white'
@@ -1288,7 +1448,7 @@ export default function App() {
                   setResourcesMenuOpen((prev) => !prev);
                 }}
                 aria-expanded={resourcesMenuOpen}
-                className={`min-h-[34px] px-2.5 sm:px-3 text-xs border transition-colors duration-150 cursor-pointer whitespace-nowrap leading-none inline-flex items-center justify-center ${
+                className={`h-8 inline-flex items-center justify-center leading-none px-2.5 sm:px-3 text-xs border transition-colors duration-150 cursor-pointer whitespace-nowrap ${
                   diskLimitMbps < 1010 || cpuLimitPct < 100 || ramLimitMb < 2048
                     ? 'border-white text-white bg-black'
                     : 'border-neutral-800 text-neutral-300 hover:border-white hover:text-white'
@@ -1396,9 +1556,39 @@ export default function App() {
                     />
                   </label>
 
-                  <p className="text-[10px] text-neutral-500 leading-snug">
-                    Saved automatically for scans & hashing.
-                  </p>
+                  <label
+                    title="Watch for new file changes after a scan. Use Rescan to pick up changes made while live scanning was off."
+                    className="flex items-center gap-2 pt-0.5 text-xs text-neutral-300 cursor-pointer select-none"
+                  >
+                    <span className="relative inline-flex items-center justify-center h-3.5 w-3.5 shrink-0">
+                      <input
+                        type="checkbox"
+                        checked={liveScan}
+                        onChange={(e) => {
+                          setLiveScan(e.target.checked);
+                          setLogs((prev) => [
+                            ...prev.slice(-80),
+                            `Live scanning ${e.target.checked ? 'enabled' : 'disabled'} (native watcher runs in quota.exe)`,
+                          ]);
+                        }}
+                        className="peer appearance-none h-3.5 w-3.5 border border-neutral-600 bg-black checked:border-white hover:border-neutral-300 cursor-pointer"
+                      />
+                      <svg
+                        viewBox="0 0 12 12"
+                        fill="none"
+                        aria-hidden="true"
+                        className="pointer-events-none absolute h-2.5 w-2.5 text-white opacity-0 peer-checked:opacity-100"
+                      >
+                        <path
+                          d="M2 6.2L4.7 8.9L10 3.2"
+                          stroke="currentColor"
+                          strokeWidth="1.6"
+                          strokeLinecap="square"
+                        />
+                      </svg>
+                    </span>
+                    <span>Live scanning</span>
+                  </label>
                 </div>
               )}
             </div>
@@ -1409,10 +1599,11 @@ export default function App() {
                 disabled={!report || isBusy}
                 onClick={() => {
                   setResourcesMenuOpen(false);
+                  setExclusionsMenuOpen(false);
                   setExportMenuOpen((prev) => !prev);
                 }}
                 aria-expanded={exportMenuOpen}
-                className="min-h-[34px] px-2.5 sm:px-3 text-xs border border-neutral-800 text-neutral-300 hover:border-white hover:text-white disabled:text-neutral-600 disabled:border-neutral-900 transition-colors duration-150 cursor-pointer disabled:cursor-default whitespace-nowrap leading-none inline-flex items-center justify-center"
+                className="h-8 inline-flex items-center justify-center leading-none px-2.5 sm:px-3 text-xs border border-neutral-800 text-neutral-300 hover:border-white hover:text-white disabled:text-neutral-600 disabled:border-neutral-900 transition-colors duration-150 cursor-pointer disabled:cursor-default whitespace-nowrap"
               >
                 Export
               </button>
@@ -1438,7 +1629,7 @@ export default function App() {
                   <div className="my-1 border-t border-neutral-800" />
                   <button
                     type="button"
-                    disabled={report.duplicates.length === 0}
+                    disabled={activeDuplicates.duplicates.length === 0}
                     onClick={() => handleExport('dups-csv')}
                     className="w-full text-left px-3 py-1.5 text-neutral-200 hover:bg-neutral-900 hover:text-white disabled:text-neutral-600 disabled:hover:bg-transparent cursor-pointer disabled:cursor-default"
                   >
@@ -1446,7 +1637,7 @@ export default function App() {
                   </button>
                   <button
                     type="button"
-                    disabled={report.duplicates.length === 0}
+                    disabled={activeDuplicates.duplicates.length === 0}
                     onClick={() => handleExport('dups-json')}
                     className="w-full text-left px-3 py-1.5 text-neutral-200 hover:bg-neutral-900 hover:text-white disabled:text-neutral-600 disabled:hover:bg-transparent cursor-pointer disabled:cursor-default"
                   >
@@ -1456,30 +1647,125 @@ export default function App() {
               )}
             </div>
 
-            {tab === 'duplicates' && report && report.duplicates.length > 0 && (
-              <button
-                type="button"
-                onClick={handleSelectDuplicateCopies}
-                disabled={isBusy}
-                className="min-h-[34px] px-2.5 sm:px-3 text-xs border border-neutral-800 text-neutral-300 hover:border-white hover:text-white transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0"
-              >
-                Select Copies (Keep 1st)
-              </button>
+            {tab === 'duplicates' && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleFindDuplicates}
+                  disabled={!report || isBusy}
+                  className="h-8 inline-flex items-center justify-center leading-none px-2.5 sm:px-3 text-xs border border-neutral-800 text-neutral-300 hover:border-white hover:text-white disabled:text-neutral-600 disabled:border-neutral-900 transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  Find Duplicates
+                </button>
+                <div className="relative shrink-0" onClick={(e) => e.stopPropagation()}>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => {
+                      setResourcesMenuOpen(false);
+                      setExportMenuOpen(false);
+                      setExclusionsMenuOpen((prev) => !prev);
+                    }}
+                    aria-expanded={exclusionsMenuOpen}
+                    title="Skip these folders and their contents in future duplicate checks"
+                    className={`h-8 inline-flex items-center justify-center leading-none px-2.5 sm:px-3 text-xs border transition-colors duration-150 cursor-pointer whitespace-nowrap ${
+                      duplicateExclusions.length > 0
+                        ? 'border-white text-white bg-black'
+                        : 'border-neutral-800 text-neutral-300 hover:border-white hover:text-white'
+                    }`}
+                  >
+                    {duplicateExclusions.length > 0
+                      ? `Excluded (${duplicateExclusions.length})`
+                      : 'Exclude Folders'}
+                  </button>
+                  {exclusionsMenuOpen && (
+                    <div
+                      role="dialog"
+                      aria-label="Exclude Folders"
+                      className="absolute right-0 sm:left-0 sm:right-auto top-full mt-1 z-50 w-72 bg-black border border-neutral-700 p-2.5 space-y-2"
+                    >
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const trimmed = newExclusionPath.trim();
+                          if (!trimmed) return;
+                          if (!duplicateExclusions.includes(trimmed)) {
+                            setDuplicateExclusions((prev) => [...prev, trimmed]);
+                          }
+                          setNewExclusionPath('');
+                        }}
+                        className="flex items-center gap-1.5"
+                      >
+                        <input
+                          type="text"
+                          value={newExclusionPath}
+                          onChange={(e) => setNewExclusionPath(e.target.value)}
+                          placeholder="e.g. Users\Dev\Videos\Backups"
+                          className="flex-1 min-w-0 h-[30px] px-2.5 bg-black hover:bg-[#0A0A0A] border border-neutral-800 hover:border-neutral-600 focus:border-white font-code text-[11px] text-white placeholder:text-neutral-600 focus:outline-none transition-colors duration-150"
+                        />
+                        <button
+                          type="submit"
+                          className="h-[30px] inline-flex items-center justify-center leading-none px-2.5 text-[11px] border border-neutral-700 text-white hover:border-white cursor-pointer whitespace-nowrap shrink-0 transition-colors duration-150"
+                        >
+                          Add Folder…
+                        </button>
+                      </form>
+                      {duplicateExclusions.length === 0 ? (
+                        <p className="text-[11px] text-neutral-500 font-code px-0.5">
+                          No excluded folders.
+                        </p>
+                      ) : (
+                        <div className="max-h-40 overflow-y-auto divide-y divide-neutral-900">
+                          {duplicateExclusions.map((p, idx) => (
+                            <div
+                              key={`${p}-${idx}`}
+                              className="flex items-center justify-between gap-2 py-1 text-[11px] font-code"
+                            >
+                              <span className="text-neutral-300 truncate">{p}</span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setDuplicateExclusions((prev) => prev.filter((_, i) => i !== idx))
+                                }
+                                className="text-neutral-500 hover:text-white cursor-pointer shrink-0 leading-none"
+                              >
+                                Remove
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+                {activeDuplicates.duplicates.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleSelectDuplicateCopies}
+                    disabled={isBusy}
+                    className="h-8 inline-flex items-center justify-center leading-none px-2 text-xs text-neutral-400 hover:text-white transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    Select Copies (Keep 1st)
+                  </button>
+                )}
+              </>
             )}
 
-            <button
-              type="button"
-              onClick={() => setSelectedIds(new Set())}
-              disabled={selectedIds.size === 0 || isBusy}
-              className="min-h-[34px] px-2 text-xs text-neutral-400 hover:text-white disabled:text-neutral-700 transition-colors duration-150 cursor-pointer disabled:cursor-default whitespace-nowrap shrink-0"
-            >
-              Clear
-            </button>
+            {selectedIds.size > 0 && (
+              <button
+                type="button"
+                onClick={() => setSelectedIds(new Set())}
+                disabled={isBusy}
+                className="h-8 inline-flex items-center justify-center leading-none px-2 text-xs text-neutral-400 hover:text-white transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                Clear
+              </button>
+            )}
             <button
               type="button"
               onClick={handleDeleteSelected}
               disabled={selectedIds.size === 0 || isBusy}
-              className="min-h-[34px] px-3 sm:px-4 py-1.5 bg-white text-black text-xs font-medium tabular-nums transition-opacity duration-150 hover:opacity-90 disabled:bg-neutral-900 disabled:text-neutral-600 cursor-pointer disabled:cursor-default whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
+              className="h-8 inline-flex items-center justify-center leading-none px-3 sm:px-3.5 bg-white text-black text-xs font-medium tabular-nums transition-opacity duration-150 hover:opacity-90 disabled:bg-neutral-900 disabled:text-neutral-600 cursor-pointer disabled:cursor-default whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
             >
               {selectedIds.size > 0
                 ? `Delete Selected (${selectedIds.size} · ${formatBytes(selectedBytes)})`
@@ -1488,75 +1774,88 @@ export default function App() {
           </div>
         </div>
 
-        <div className="px-3 sm:px-5 py-2 border-b border-neutral-900 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-x-4 gap-y-1 text-[11px] sm:text-xs text-neutral-400 font-code tabular-nums shrink-0">
-          <div className="flex flex-wrap lg:flex-nowrap items-center gap-x-3 gap-y-1 min-w-0 lg:flex-1">
-            <span className="shrink-0">Files: {report ? report.totalFiles : 0}</span>
-            <span className="shrink-0">Folders: {report ? report.totalDirs : 0}</span>
-            <span className="shrink-0">Total: {report ? formatBytes(report.totalBytes) : '0 B'}</span>
-            <span className="shrink-0">Wasted: {report ? formatBytes(report.totalWastedBytes) : '0 B'}</span>
-            {activeNode && report && (
-              <span className="text-white truncate min-w-0 max-w-full lg:max-w-[32vw]">
-                Selected: {getNodeRelPath(report.nodes, activeNode.id) || activeNode.name} (
-                {formatBytes(activeNode.size)})
+        <div className="min-h-[30px] px-3 sm:px-5 py-1.5 border-b border-neutral-900 flex flex-col justify-center lg:flex-row lg:items-center lg:justify-between gap-x-4 gap-y-1.5 text-[11px] leading-4 text-neutral-400 font-code tabular-nums shrink-0">
+          <div className="flex flex-wrap lg:flex-nowrap items-center gap-x-2.5 gap-y-1 min-w-0 lg:flex-1">
+            {isBusy ? (
+              <span className="text-white leading-4">Scanning...</span>
+            ) : report ? (
+              <>
+                <span className="shrink-0 leading-4">Files: {report.totalFiles}</span>
+                <span aria-hidden="true" className="text-neutral-600 leading-4">·</span>
+                <span className="shrink-0 leading-4">Folders: {report.totalDirs}</span>
+                <span aria-hidden="true" className="text-neutral-600 leading-4">·</span>
+                <span className="shrink-0 leading-4">Total: {formatBytes(report.totalBytes)}</span>
+                <span aria-hidden="true" className="text-neutral-600 leading-4">·</span>
+                <span className="shrink-0 leading-4">Wasted: {formatBytes(activeDuplicates.totalWastedBytes)}</span>
+                <span aria-hidden="true" className="text-neutral-600 leading-4">·</span>
+                <span className="shrink-0 leading-4">Scan: {report.durationMs} ms</span>
+                <span aria-hidden="true" className="text-neutral-600 leading-4">·</span>
+                {activeNode ? (
+                  <span className="text-white leading-4 truncate min-w-0 max-w-full lg:max-w-[30vw]">
+                    Selected: {getNodeRelPath(report.nodes, activeNode.id) || activeNode.name} (
+                    {formatBytes(activeNode.size)})
+                  </span>
+                ) : (
+                  <span className="text-neutral-300 leading-4 truncate min-w-0 max-w-full lg:max-w-[30vw]">
+                    View: {getNodeRelPath(report.nodes, zoomNodeId) || report.rootName}
+                  </span>
+                )}
+              </>
+            ) : (
+              <span className="text-neutral-500 leading-4">
+                Idle — choose a drive or folder to start scanning.
               </span>
             )}
           </div>
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-            {isBusy && (
-              <button
-                type="button"
-                onClick={handleCancelScan}
-                className="text-white hover:underline cursor-pointer"
-              >
-                Cancel
-              </button>
-            )}
-            {extFilter !== null && (
-              <button
-                type="button"
-                onClick={() => setExtFilter(null)}
-                className="text-white hover:underline cursor-pointer"
-              >
-                Clear {extFilter ? `.${extFilter}` : '(no ext)'}
-              </button>
-            )}
-            {cam.zoom > 1.01 && (
-              <button
-                type="button"
-                onClick={() => setCam({ zoom: 1, panX: 0, panY: 0 })}
-                className="text-white hover:underline cursor-pointer"
-              >
-                Reset {cam.zoom >= 100 ? cam.zoom.toFixed(0) : cam.zoom.toFixed(1)}x
-              </button>
-            )}
-            {zoomNodeId !== 0 && report && (
-              <>
+          {(isBusy || extFilter !== null || cam.zoom > 1.01 || (zoomNodeId !== 0 && report)) && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 shrink-0">
+              {isBusy && (
                 <button
                   type="button"
-                  onClick={() => setZoomNodeId(report.nodes[zoomNodeId]?.parent ?? 0)}
-                  className="text-white hover:underline cursor-pointer"
+                  onClick={handleCancelScan}
+                  className="inline-flex items-center leading-4 text-white hover:underline cursor-pointer"
                 >
-                  Zoom Out
+                  Cancel
                 </button>
+              )}
+              {extFilter !== null && (
                 <button
                   type="button"
-                  onClick={() => setZoomNodeId(0)}
-                  className="text-neutral-300 hover:text-white cursor-pointer"
+                  onClick={() => setExtFilter(null)}
+                  className="inline-flex items-center leading-4 text-white hover:underline cursor-pointer"
                 >
-                  Root
+                  {extFilter ? `Clear .${extFilter}` : 'Clear Highlight (no ext)'}
                 </button>
-              </>
-            )}
-            <span>
-              {isBusy
-                ? 'Scanning...'
-                : report
-                  ? isPreview
-                    ? 'Web Preview · Sample drive (browser sandbox)'
-                    : 'Web Preview · Local folder (browser sandbox)'
-                  : 'Web Preview · Idle'}
-            </span>
-          </div>
+              )}
+              {cam.zoom > 1.01 && (
+                <button
+                  type="button"
+                  onClick={() => setCam({ zoom: 1, panX: 0, panY: 0 })}
+                  className="inline-flex items-center leading-4 text-white hover:underline cursor-pointer"
+                >
+                  Reset {cam.zoom >= 100 ? cam.zoom.toFixed(0) : cam.zoom.toFixed(1)}x
+                </button>
+              )}
+              {zoomNodeId !== 0 && report && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setZoomNodeId(report.nodes[zoomNodeId]?.parent ?? 0)}
+                    className="inline-flex items-center leading-4 text-white hover:underline cursor-pointer"
+                  >
+                    Zoom Out
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setZoomNodeId(0)}
+                    className="inline-flex items-center leading-4 text-neutral-300 hover:text-white cursor-pointer"
+                  >
+                    Root
+                  </button>
+                </>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="flex-1 min-h-[480px] md:min-h-0 md:overflow-hidden flex flex-col">
@@ -1580,26 +1879,72 @@ export default function App() {
                 className="w-full md:w-[var(--tree-pane-w)] h-56 sm:h-64 md:h-full overflow-y-auto flex flex-col shrink-0"
                 style={{ '--tree-pane-w': `${splitRatio * 100}%` } as React.CSSProperties}
               >
-                <div className="sticky top-0 z-10 bg-black px-3 py-1.5 border-b border-neutral-900 flex items-center gap-2 shrink-0">
-                  <input
-                    type="text"
-                    value={searchFilter}
-                    onChange={(e) => setSearchFilter(e.target.value)}
-                    placeholder="Search tree & map..."
-                    aria-label="Search tree and treemap"
-                    className="flex-1 min-w-0 h-7 px-2 bg-black border border-neutral-800 focus:border-white font-code text-xs text-white placeholder:text-neutral-600 focus:outline-none"
-                  />
-                  {searchFilter && (
+                <div className="sticky top-0 z-10 bg-black px-3 py-1.5 border-b border-neutral-900 shrink-0">
+                  <div className="group relative flex items-center h-[30px] w-full bg-black hover:bg-[#0A0A0A] border border-neutral-800 hover:border-neutral-600 focus-within:border-white focus-within:bg-black transition-colors duration-150">
+                    <svg
+                      viewBox="0 0 16 16"
+                      fill="none"
+                      aria-hidden="true"
+                      className={`pointer-events-none ml-2.5 h-3.5 w-3.5 shrink-0 transition-colors duration-150 ${
+                        searchFilter
+                          ? 'text-neutral-200'
+                          : 'text-neutral-500 group-hover:text-neutral-400 group-focus-within:text-white'
+                      }`}
+                    >
+                      <circle cx="7" cy="7" r="4.5" stroke="currentColor" strokeWidth="1.3" />
+                      <path d="M10.5 10.5L13.5 13.5" stroke="currentColor" strokeWidth="1.3" strokeLinecap="square" />
+                    </svg>
+                    <input
+                      type="text"
+                      value={searchFilter}
+                      onChange={(e) => setSearchFilter(e.target.value)}
+                      placeholder="Search tree & map..."
+                      aria-label="Search tree and treemap"
+                      className="flex-1 min-w-0 h-full px-2 bg-transparent font-code text-xs text-white placeholder:text-neutral-600 focus:outline-none"
+                    />
+                    {searchFilter && (
+                      <button
+                        type="button"
+                        onClick={() => setSearchFilter('')}
+                        aria-label="Clear search"
+                        className="h-full w-7 inline-flex items-center justify-center text-neutral-500 hover:text-white hover:bg-neutral-900 transition-colors duration-150 cursor-pointer shrink-0"
+                      >
+                        <svg viewBox="0 0 12 12" fill="none" aria-hidden="true" className="h-2.5 w-2.5">
+                          <path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="square" />
+                        </svg>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {searchResult.query && searchResult.matchIds.size > 0 && (
+                  <div className="px-3 py-1 border-b border-neutral-900 shrink-0">
                     <button
                       type="button"
-                      onClick={() => setSearchFilter('')}
-                      aria-label="Clear search"
-                      className="h-7 px-2 text-xs text-neutral-400 hover:text-white cursor-pointer"
+                      disabled={isBusy}
+                      onClick={() => {
+                        const next = new Set(selectedIds);
+                        for (const id of searchResult.matchIds) {
+                          let p = report.nodes[id]?.parent ?? null;
+                          let covered = false;
+                          while (p !== null) {
+                            if (searchResult.matchIds.has(p)) {
+                              covered = true;
+                              break;
+                            }
+                            p = report.nodes[p]?.parent ?? null;
+                          }
+                          if (!covered) next.add(id);
+                        }
+                        setSelectedIds(next);
+                      }}
+                      title="Select matching files and folders, including folder contents"
+                      className="h-6 inline-flex items-center leading-none text-[11px] text-neutral-300 hover:text-white cursor-pointer"
                     >
-                      ×
+                      Select All Matches
                     </button>
-                  )}
-                </div>
+                  </div>
+                )}
 
                 <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-neutral-900/60">
                   {searchResult.query && visibleTreeRows.length === 0 ? (
@@ -1673,12 +2018,12 @@ export default function App() {
                               <button
                                 type="button"
                                 onClick={() => toggleExpandDir(id)}
-                                className="font-code text-[11px] text-neutral-400 hover:text-white cursor-pointer shrink-0"
+                                className="w-5 inline-flex items-center justify-center leading-none font-code text-[11px] text-neutral-400 hover:text-white cursor-pointer shrink-0"
                               >
                                 {isExpanded ? '[-]' : '[+]'}
                               </button>
                             ) : (
-                              <span className="w-4 shrink-0" />
+                              <span className="w-5 shrink-0" />
                             )}
 
                             <button
@@ -1912,14 +2257,14 @@ export default function App() {
                         </span>
                       </div>
 
-                      <div className="flex items-center gap-3 shrink-0">
+                      <div className="flex items-center gap-2 shrink-0">
                         <button
                           type="button"
                           onClick={() => {
                             setExtFilter(isHl ? null : st.ext);
                             setTab('treemap');
                           }}
-                          className={`min-h-[28px] px-2 text-xs transition-colors duration-150 cursor-pointer ${
+                          className={`h-7 inline-flex items-center justify-center leading-none px-2.5 text-xs transition-colors duration-150 cursor-pointer ${
                             isHl
                               ? 'border border-white bg-white text-black font-medium'
                               : 'text-neutral-400 hover:text-white'
@@ -1936,9 +2281,9 @@ export default function App() {
                             }
                             setSelectedIds(next);
                           }}
-                          className="min-h-[28px] px-2 text-xs text-neutral-400 hover:text-white transition-colors duration-150 cursor-pointer"
+                          className="h-7 inline-flex items-center justify-center leading-none px-2.5 text-xs text-neutral-400 hover:text-white transition-colors duration-150 cursor-pointer"
                         >
-                          Select
+                          Select All
                         </button>
                       </div>
                     </div>
@@ -1948,17 +2293,58 @@ export default function App() {
             </div>
           ) : tab === 'large' ? (
             <div className="flex-1 min-h-[380px] md:min-h-0 flex flex-col">
-              <div className="px-3 sm:px-5 py-2 border-b border-neutral-900 flex items-center gap-2 sm:gap-3 shrink-0">
-                <span className="text-xs text-neutral-400 whitespace-nowrap shrink-0">
-                  Filter Path
+              <div className="px-3 sm:px-5 py-1.5 border-b border-neutral-900 flex items-center gap-2.5 shrink-0">
+                <span className="text-xs leading-none text-neutral-400 whitespace-nowrap shrink-0">
+                  Filter path:
                 </span>
-                <input
-                  type="text"
-                  value={searchFilter}
-                  onChange={(e) => setSearchFilter(e.target.value)}
-                  placeholder="Filter by folder, filename, or .ext..."
-                  className="flex-1 min-w-0 h-8 px-3 bg-black border border-neutral-800 focus:border-white font-code text-xs text-white placeholder:text-neutral-600 focus:outline-none"
-                />
+                <div className="group relative flex items-center flex-1 min-w-0 max-w-xs h-[30px] bg-black hover:bg-[#0A0A0A] border border-neutral-800 hover:border-neutral-600 focus-within:border-white focus-within:bg-black transition-colors duration-150">
+                  <svg
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    aria-hidden="true"
+                    className={`pointer-events-none ml-2.5 h-3.5 w-3.5 shrink-0 transition-colors duration-150 ${
+                      searchFilter
+                        ? 'text-neutral-200'
+                        : 'text-neutral-500 group-hover:text-neutral-400 group-focus-within:text-white'
+                    }`}
+                  >
+                    <circle cx="7" cy="7" r="4.5" stroke="currentColor" strokeWidth="1.3" />
+                    <path d="M10.5 10.5L13.5 13.5" stroke="currentColor" strokeWidth="1.3" strokeLinecap="square" />
+                  </svg>
+                  <input
+                    type="text"
+                    value={searchFilter}
+                    onChange={(e) => setSearchFilter(e.target.value)}
+                    placeholder="Filter by folder, filename, or .ext..."
+                    aria-label="Filter large files by path"
+                    className="flex-1 min-w-0 h-full px-2 bg-transparent font-code text-xs text-white placeholder:text-neutral-600 focus:outline-none"
+                  />
+                  {searchFilter && (
+                    <button
+                      type="button"
+                      onClick={() => setSearchFilter('')}
+                      aria-label="Clear filter"
+                      className="h-full w-7 inline-flex items-center justify-center text-neutral-500 hover:text-white hover:bg-neutral-900 transition-colors duration-150 cursor-pointer shrink-0"
+                    >
+                      <svg viewBox="0 0 12 12" fill="none" aria-hidden="true" className="h-2.5 w-2.5">
+                        <path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="square" />
+                      </svg>
+                    </button>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  disabled={isBusy || filteredLargeFiles.length === 0}
+                  onClick={() => {
+                    const next = new Set(selectedIds);
+                    for (const fid of filteredLargeFiles) next.add(fid);
+                    setSelectedIds(next);
+                  }}
+                  title="Select all files in this filtered list (up to 500)"
+                  className="h-[30px] inline-flex items-center justify-center leading-none px-1.5 text-xs text-neutral-400 hover:text-white disabled:text-neutral-700 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  Select All (listed)
+                </button>
               </div>
               <div className="flex-1 overflow-y-auto divide-y divide-neutral-900">
                 {filteredLargeFiles.length === 0 ? (
@@ -1974,6 +2360,11 @@ export default function App() {
                     return (
                       <label
                         key={fid}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          setActiveNodeId(fid);
+                          setContextMenu({ x: e.clientX, y: e.clientY, nodeId: fid });
+                        }}
                         className="flex items-center justify-between gap-3 sm:gap-4 px-3 sm:px-5 py-2 hover:bg-neutral-950 transition-colors duration-100 cursor-pointer"
                       >
                         <div className="flex items-center gap-3 sm:gap-4 min-w-0">
@@ -1998,7 +2389,7 @@ export default function App() {
                               />
                             </svg>
                           </span>
-                          <span className="font-code text-xs text-white w-16 sm:w-20 shrink-0 tabular-nums">
+                          <span className="font-code text-xs text-white w-16 sm:w-20 shrink-0 text-right tabular-nums">
                             {formatBytes(node.size)}
                           </span>
                           <span className="font-code text-xs text-neutral-200 truncate">
@@ -2014,21 +2405,181 @@ export default function App() {
                 )}
               </div>
             </div>
+          ) : tab === 'cleanup' ? (
+            <div className="flex-1 min-h-[380px] md:min-h-0 flex flex-col">
+              <div className="px-3 sm:px-5 py-1.5 border-b border-neutral-900 flex flex-wrap items-center gap-2.5 shrink-0">
+                <select
+                  value={cleanupKind}
+                  disabled={isBusy}
+                  onChange={(e) => {
+                    setCleanupKind(e.target.value as CleanupKind);
+                    setCleanupResult(null);
+                  }}
+                  aria-label="Cleanup category"
+                  className="h-[30px] px-2.5 bg-black hover:bg-[#0A0A0A] border border-neutral-800 hover:border-neutral-600 focus:border-white text-xs text-white focus:outline-none cursor-pointer transition-colors duration-150"
+                >
+                  {CLEANUP_KINDS.map((k) => (
+                    <option key={k.id} value={k.id}>
+                      {k.label}
+                    </option>
+                  ))}
+                </select>
+
+                {cleanupKind !== 'empty' && (
+                  <label className="inline-flex items-center gap-1.5 text-xs leading-none text-neutral-400">
+                    <span>Min MB</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={1048576}
+                      value={cleanupMinMb}
+                      disabled={isBusy}
+                      onChange={(e) => {
+                        setCleanupMinMb(Math.max(0, Number.parseInt(e.target.value || '0', 10)));
+                        setCleanupResult(null);
+                      }}
+                      className="w-20 h-[30px] px-2 bg-black hover:bg-[#0A0A0A] border border-neutral-800 hover:border-neutral-600 focus:border-white font-code text-xs text-white tabular-nums focus:outline-none transition-colors duration-150"
+                    />
+                  </label>
+                )}
+
+                {cleanupKind === 'old' && (
+                  <label className="inline-flex items-center gap-1.5 text-xs leading-none text-neutral-400">
+                    <span>Min days</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={36500}
+                      value={cleanupMinDays}
+                      disabled={isBusy}
+                      onChange={(e) => {
+                        setCleanupMinDays(Math.max(1, Number.parseInt(e.target.value || '1', 10)));
+                        setCleanupResult(null);
+                      }}
+                      className="w-20 h-[30px] px-2 bg-black hover:bg-[#0A0A0A] border border-neutral-800 hover:border-neutral-600 focus:border-white font-code text-xs text-white tabular-nums focus:outline-none transition-colors duration-150"
+                    />
+                  </label>
+                )}
+
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={handleFindCleanup}
+                  className="h-[30px] inline-flex items-center justify-center leading-none px-3 text-xs border border-neutral-800 text-neutral-200 hover:border-white hover:text-white disabled:opacity-50 transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  Find Candidates
+                </button>
+              </div>
+
+              {cleanupResult ? (
+                <>
+                  <div className="px-3 sm:px-5 py-1.5 border-b border-neutral-900 flex flex-wrap items-center justify-between gap-2 text-xs font-code text-neutral-400 tabular-nums shrink-0">
+                    <span>
+                      {cleanupResult.rows.length} candidates · {formatBytes(cleanupResult.bytes)}{' '}
+                      potential space · {cleanupResult.unreadable} unreadable
+                    </span>
+                    <div className="flex items-center gap-3">
+                      {cleanupGen !== reportGen && (
+                        <span className="text-neutral-500">Scan changed · refresh candidates</span>
+                      )}
+                      <button
+                        type="button"
+                        disabled={isBusy || cleanupResult.rows.length === 0}
+                        onClick={() => {
+                          const next = new Set(selectedIds);
+                          for (const row of cleanupResult.rows) next.add(row.id);
+                          setSelectedIds(next);
+                        }}
+                        className="text-neutral-300 hover:text-white disabled:text-neutral-700 cursor-pointer"
+                      >
+                        Select All
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex-1 overflow-y-auto divide-y divide-neutral-900">
+                    {cleanupResult.rows.length === 0 ? (
+                      <div className="h-full min-h-[240px] px-6 flex items-center justify-center text-sm text-neutral-400">
+                        No candidates match these filters.
+                      </div>
+                    ) : (
+                      cleanupResult.rows.map((row) => {
+                        const node = report.nodes[row.id];
+                        if (!node) return null;
+                        const rel = getNodeRelPath(report.nodes, row.id);
+                        const checked = selectedIds.has(row.id);
+                        return (
+                          <label
+                            key={row.id}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              setActiveNodeId(row.id);
+                              setContextMenu({ x: e.clientX, y: e.clientY, nodeId: row.id });
+                            }}
+                            className="flex items-center justify-between gap-3 sm:gap-4 px-3 sm:px-5 py-2 hover:bg-neutral-950 transition-colors duration-100 cursor-pointer"
+                          >
+                            <div className="flex items-center gap-3 sm:gap-4 min-w-0">
+                              <span className="relative inline-flex items-center justify-center h-4 w-4 shrink-0">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => toggleSelectId(row.id)}
+                                  className="peer appearance-none h-4 w-4 border border-neutral-600 bg-black checked:border-white hover:border-neutral-300 cursor-pointer"
+                                />
+                                <svg
+                                  viewBox="0 0 12 12"
+                                  fill="none"
+                                  aria-hidden="true"
+                                  className="pointer-events-none absolute h-2.5 w-2.5 text-white opacity-0 peer-checked:opacity-100"
+                                >
+                                  <path
+                                    d="M2 6.2L4.7 8.9L10 3.2"
+                                    stroke="currentColor"
+                                    strokeWidth="1.6"
+                                    strokeLinecap="square"
+                                  />
+                                </svg>
+                              </span>
+                              <span className="font-code text-xs text-white w-16 sm:w-20 shrink-0 text-right tabular-nums">
+                                {formatBytes(node.size)}
+                              </span>
+                              <span className="font-code text-xs text-neutral-200 truncate">
+                                {rel}
+                              </span>
+                            </div>
+                            <span className="text-xs text-neutral-400 whitespace-nowrap shrink-0 hidden sm:inline">
+                              {row.reason}
+                            </span>
+                          </label>
+                        );
+                      })
+                    )}
+                  </div>
+                </>
+              ) : (
+                <div className="flex-1 min-h-[240px] px-6 flex items-center justify-center text-sm text-neutral-400 text-center">
+                  Choose a category and Find Candidates to review possible cleanup items.
+                </div>
+              )}
+            </div>
           ) : (
             <div className="flex-1 min-h-[380px] md:min-h-0 overflow-y-auto divide-y divide-neutral-900">
-              {report.duplicates.length === 0 ? (
+              {!duplicatesChecked ? (
                 <div className="h-full min-h-[240px] px-6 flex items-center justify-center text-sm text-neutral-400">
-                  No duplicate files found in this directory.
+                  Click &quot;Find Duplicates&quot; above to check this scan.
+                </div>
+              ) : activeDuplicates.duplicates.length === 0 ? (
+                <div className="h-full min-h-[240px] px-6 flex items-center justify-center text-sm text-neutral-400">
+                  No duplicate files matched the current threshold.
                 </div>
               ) : (
-                report.duplicates.map((group) => (
+                activeDuplicates.duplicates.map((group) => (
                   <div key={group.id} className="px-3 sm:px-5 py-3 space-y-2">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-code tabular-nums">
                       <span className="text-white">
-                        {group.nodeIds.length} copies · {formatBytes(group.size)} each ·{' '}
+                        {group.nodeIds.length} copies x {formatBytes(group.size)} ={' '}
                         {formatBytes(group.wastedBytes)} wasted
                       </span>
-                      <span className="text-neutral-500 break-all">sha256:{group.hashHex}</span>
+                      <span className="text-neutral-500 break-all">[sha256:{group.hashHex}]</span>
                     </div>
                     <div className="space-y-1 pl-2">
                       {group.nodeIds.map((nid, idx) => {
@@ -2037,6 +2588,11 @@ export default function App() {
                         return (
                           <label
                             key={nid}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              setActiveNodeId(nid);
+                              setContextMenu({ x: e.clientX, y: e.clientY, nodeId: nid });
+                            }}
                             className="flex items-center justify-between gap-3 py-1 hover:bg-neutral-950 cursor-pointer"
                           >
                             <div className="flex items-center gap-3 min-w-0">
@@ -2117,13 +2673,26 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
+                setLogs((prev) => [
+                  ...prev.slice(-80),
+                  `Open in Explorer (available in desktop quota.exe): ${relPath}`,
+                ]);
+                setContextMenu(null);
+              }}
+              className="w-full text-left px-3 py-1.5 text-neutral-200 hover:bg-neutral-900 hover:text-white cursor-pointer"
+            >
+              Open in Explorer
+            </button>
+            <button
+              type="button"
+              onClick={() => {
                 navigator.clipboard?.writeText(relPath).catch(() => {});
                 setLogs((prev) => [...prev.slice(-80), `Copied path: ${relPath}`]);
                 setContextMenu(null);
               }}
               className="w-full text-left px-3 py-1.5 text-neutral-200 hover:bg-neutral-900 hover:text-white cursor-pointer"
             >
-              Copy Path
+              Copy Full Path
             </button>
             <button
               type="button"
@@ -2152,6 +2721,18 @@ export default function App() {
                 className="w-full text-left px-3 py-1.5 text-neutral-200 hover:bg-neutral-900 hover:text-white cursor-pointer"
               >
                 Highlight .{node.ext} Files
+              </button>
+            )}
+            {extFilter !== null && (
+              <button
+                type="button"
+                onClick={() => {
+                  setExtFilter(null);
+                  setContextMenu(null);
+                }}
+                className="w-full text-left px-3 py-1.5 text-neutral-200 hover:bg-neutral-900 hover:text-white cursor-pointer"
+              >
+                Clear Extension Highlight
               </button>
             )}
             {node.parent !== null && (
@@ -2187,7 +2768,7 @@ export default function App() {
             <div className="w-full max-w-md bg-black border border-white p-5 space-y-4">
               <div className="space-y-1">
                 <h2 className="text-sm font-medium text-white uppercase tracking-[0.08em]">
-                  {warnings.length > 0 ? 'System File Warning' : 'Confirm Deletion'}
+                  {warnings.length > 0 ? 'SYSTEM FILE WARNING' : 'Confirm Deletion'}
                 </h2>
                 <p className="font-code text-xs text-neutral-300 tabular-nums">
                   {pendingDeleteIds.length} item{pendingDeleteIds.length === 1 ? '' : 's'} (
@@ -2214,7 +2795,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setPendingDeleteIds(null)}
-                  className="min-h-[34px] px-3 text-xs border border-neutral-800 text-neutral-300 hover:border-white hover:text-white cursor-pointer"
+                  className="h-8 inline-flex items-center justify-center leading-none px-3 text-xs border border-neutral-800 text-neutral-300 hover:border-white hover:text-white cursor-pointer"
                 >
                   Cancel
                 </button>
@@ -2224,7 +2805,7 @@ export default function App() {
                     onClick={() => {
                       setPendingDeleteIds(safeIds);
                     }}
-                    className="min-h-[34px] px-3 text-xs border border-neutral-700 text-white hover:border-white cursor-pointer"
+                    className="h-8 inline-flex items-center justify-center leading-none px-3 text-xs border border-neutral-700 text-white hover:border-white cursor-pointer"
                   >
                     Exclude System Paths
                   </button>
@@ -2236,7 +2817,7 @@ export default function App() {
                     setPendingDeleteIds(null);
                     void executeDeleteIds(ids);
                   }}
-                  className="min-h-[34px] px-4 text-xs bg-white text-black font-medium hover:opacity-90 cursor-pointer"
+                  className="h-8 inline-flex items-center justify-center leading-none px-4 text-xs bg-white text-black font-medium hover:opacity-90 cursor-pointer"
                 >
                   Confirm Delete
                 </button>

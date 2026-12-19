@@ -63,7 +63,7 @@ if "!REPO_MODE!"=="1" if exist "%BUILD_DIR%\Cargo.toml" if exist "%BUILD_DIR%\sr
 echo [1/4] Syncing and regenerating Rust workspace in "%BUILD_DIR%"...
 set "QUOTA_BAT=%~f0"
 set "QUOTA_DEST=%BUILD_DIR%"
-powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand JABFAHIAcgBvAHIAQQBjAHQAaQBvAG4AUAByAGUAZgBlAHIAZQBuAGMAZQAgAD0AIAAnAFMAdABvAHAAJwAKACQAYgBhAHQAUABhAHQAaAAgAD0AIAAkAGUAbgB2ADoAUQBVAE8AVABBAF8AQgBBAFQACgAkAGQAZQBzAHQAIAA9ACAAJABlAG4AdgA6AFEAVQBPAFQAQQBfAEQARQBTAFQACgAkAGIAYQB0ACAAPQAgAFsAUwB5AHMAdABlAG0ALgBJAE8ALgBGAGkAbABlAF0AOgA6AFIAZQBhAGQAQQBsAGwAVABlAHgAdAAoACQAYgBhAHQAUABhAHQAaAAsACAAWwBTAHkAcwB0AGUAbQAuAFQAZQB4AHQALgBFAG4AYwBvAGQAaQBuAGcAXQA6ADoAVQBUAEYAOAApAC4AUgBlAHAAbABhAGMAZQAoACIAYAByAGAAbgAiACwAIAAiAGAAbgAiACkACgAkAHUAdABmADgAIAA9ACAAWwBTAHkAcwB0AGUAbQAuAFQAZQB4AHQALgBVAFQARgA4AEUAbgBjAG8AZABpAG4AZwBdADoAOgBuAGUAdwAoACQAZgBhAGwAcwBlACkACgAkAHMAaABhACAAPQAgAFsAUwB5AHMAdABlAG0ALgBTAGUAYwB1AHIAaQB0AHkALgBDAHIAeQBwAHQAbwBnAHIAYQBwAGgAeQAuAFMASABBADIANQA2AF0AOgA6AEMAcgBlAGEAdABlACgAKQAKACQAYwBoAGEAbgBnAGUAZAAgAD0AIAAwAAoAZgB1AG4AYwB0AGkAbwBuACAAUwB5AG4AYwAtAEIAeQB0AGUAcwAoAFsAcwB0AHIAaQBuAGcAXQAkAHIAZQBsACwAIABbAGIAeQB0AGUAWwBdAF0AJAB3AGEAbgB0AEIAeQB0AGUAcwApACAAewAKACAAIAAkAHQAYQByAGcAZQB0ACAAPQAgAFsAUwB5AHMAdABlAG0ALgBJAE8ALgBQAGEAdABoAF0AOgA6AEMAbwBtAGIAaQBuAGUAKAAkAGQAZQBzAHQALAAgACQAcgBlAGwALgBSAGUAcABsAGEAYwBlACgAJwAvACcALAAgACcAXAAnACkAKQAKACAAIAAkAGQAaQByACAAPQAgAFsAUwB5AHMAdABlAG0ALgBJAE8ALgBQAGEAdABoAF0AOgA6AEcAZQB0AEQAaQByAGUAYwB0AG8AcgB5AE4AYQBtAGUAKAAkAHQAYQByAGcAZQB0ACkACgAgACAAaQBmACAAKAAtAG4AbwB0ACAAWwBTAHkAcwB0AGUAbQAuAEkATwAuAEQAaQByAGUAYwB0AG8AcgB5AF0AOgA6AEUAeABpAHMAdABzACgAJABkAGkAcgApACkAIAB7ACAAWwBTAHkAcwB0AGUAbQAuAEkATwAuAEQAaQByAGUAYwB0AG8AcgB5AF0AOgA6AEMAcgBlAGEAdABlAEQAaQByAGUAYwB0AG8AcgB5ACgAJABkAGkAcgApACAAfAAgAE8AdQB0AC0ATgB1AGwAbAAgAH0ACgAgACAAJABuAGUAZQBkACAAPQAgACQAdAByAHUAZQAKACAAIABpAGYAIAAoAFsAUwB5AHMAdABlAG0ALgBJAE8ALgBGAGkAbABlAF0AOgA6AEUAeABpAHMAdABzACgAJAB0AGEAcgBnAGUAdAApACkAIAB7AAoAIAAgACAAIAAkAGMAdQByAEIAeQB0AGUAcwAgAD0AIABbAFMAeQBzAHQAZQBtAC4ASQBPAC4ARgBpAGwAZQBdADoAOgBSAGUAYQBkAEEAbABsAEIAeQB0AGUAcwAoACQAdABhAHIAZwBlAHQAKQAKACAAIAAgACAAaQBmACAAKAAkAGMAdQByAEIAeQB0AGUAcwAuAEwAZQBuAGcAdABoACAALQBlAHEAIAAkAHcAYQBuAHQAQgB5AHQAZQBzAC4ATABlAG4AZwB0AGgAKQAgAHsACgAgACAAIAAgACAAIAAkAGgAMQAgAD0AIABbAFMAeQBzAHQAZQBtAC4AQgBpAHQAQwBvAG4AdgBlAHIAdABlAHIAXQA6ADoAVABvAFMAdAByAGkAbgBnACgAJABzAGgAYQAuAEMAbwBtAHAAdQB0AGUASABhAHMAaAAoACQAYwB1AHIAQgB5AHQAZQBzACkAKQAKACAAIAAgACAAIAAgACQAaAAyACAAPQAgAFsAUwB5AHMAdABlAG0ALgBCAGkAdABDAG8AbgB2AGUAcgB0AGUAcgBdADoAOgBUAG8AUwB0AHIAaQBuAGcAKAAkAHMAaABhAC4AQwBvAG0AcAB1AHQAZQBIAGEAcwBoACgAJAB3AGEAbgB0AEIAeQB0AGUAcwApACkACgAgACAAIAAgACAAIABpAGYAIAAoACQAaAAxACAALQBlAHEAIAAkAGgAMgApACAAewAgACQAbgBlAGUAZAAgAD0AIAAkAGYAYQBsAHMAZQAgAH0ACgAgACAAIAAgAH0ACgAgACAAfQAKACAAIABpAGYAIAAoACQAbgBlAGUAZAApACAAewAKACAAIAAgACAAWwBTAHkAcwB0AGUAbQAuAEkATwAuAEYAaQBsAGUAXQA6ADoAVwByAGkAdABlAEEAbABsAEIAeQB0AGUAcwAoACQAdABhAHIAZwBlAHQALAAgACQAdwBhAG4AdABCAHkAdABlAHMAKQAKACAAIAAgACAAVwByAGkAdABlAC0ASABvAHMAdAAgACgAJwAgACAAIAAgACAAIABTAHkAbgBjAGUAZAAgACcAIAArACAAJAByAGUAbAApAAoAIAAgACAAIAAkAHMAYwByAGkAcAB0ADoAYwBoAGEAbgBnAGUAZAArACsACgAgACAAfQAKAH0ACgAkAHAAMQAgAD0AIAAnACMAIwAjAF8AXwBRAFUATwBUAEEAXwAnACAAKwAgACcARgBJAEwARQBfAEIARQBHAEkATgA6ACcACgAkAHAAMgAgAD0AIAAnACMAIwAjAF8AXwBRAFUATwBUAEEAXwAnACAAKwAgACcARgBJAEwARQBfAEUATgBEADoAJwAKACQAaQAgAD0AIAAwAAoAdwBoAGkAbABlACAAKAAoACQAcwAgAD0AIAAkAGIAYQB0AC4ASQBuAGQAZQB4AE8AZgAoACQAcAAxACwAIAAkAGkAKQApACAALQBnAGUAIAAwACkAIAB7AAoAIAAgACQAbgBsACAAPQAgACQAYgBhAHQALgBJAG4AZABlAHgATwBmACgAIgBgAG4AIgAsACAAJABzACkACgAgACAAaQBmACAAKAAkAG4AbAAgAC0AbAB0ACAAMAApACAAewAgAGIAcgBlAGEAawAgAH0ACgAgACAAJAByAGUAbAAgAD0AIAAkAGIAYQB0AC4AUwB1AGIAcwB0AHIAaQBuAGcAKAAkAHMAIAArACAAJABwADEALgBMAGUAbgBnAHQAaAAsACAAJABuAGwAIAAtACAAJABzACAALQAgACQAcAAxAC4ATABlAG4AZwB0AGgAKQAuAFQAcgBpAG0AKAApAAoAIAAgACQAZQAgAD0AIAAkAGIAYQB0AC4ASQBuAGQAZQB4AE8AZgAoACQAcAAyACAAKwAgACQAcgBlAGwALAAgACQAbgBsACkACgAgACAAaQBmACAAKAAkAGUAIAAtAGwAdAAgADAAKQAgAHsAIAB0AGgAcgBvAHcAIAAoACcATQBpAHMAcwBpAG4AZwAgAGUAbgBkACAAbQBhAHIAawBlAHIAIABmAG8AcgAgACcAIAArACAAJAByAGUAbAApACAAfQAKACAAIAAkAGIAbwBkAHkAIAA9ACAAJABiAGEAdAAuAFMAdQBiAHMAdAByAGkAbgBnACgAJABuAGwAIAArACAAMQAsACAAJABlACAALQAgACQAbgBsACAALQAgADEAKQAuAFQAcgBpAG0ARQBuAGQAKAAiAGAAcgAiACwAIAAiAGAAbgAiACkAIAArACAAIgBgAG4AIgAKACAAIABTAHkAbgBjAC0AQgB5AHQAZQBzACAAJAByAGUAbAAgACQAdQB0AGYAOAAuAEcAZQB0AEIAeQB0AGUAcwAoACQAYgBvAGQAeQApAAoAIAAgACQAaQAgAD0AIAAkAGUAIAArACAAKAAkAHAAMgAgACsAIAAkAHIAZQBsACkALgBMAGUAbgBnAHQAaAAKAH0ACgAkAGIAMQAgAD0AIAAnACMAIwAjAF8AXwBRAFUATwBUAEEAXwAnACAAKwAgACcAQgA2ADQAXwBCAEUARwBJAE4AOgAnAAoAJABiADIAIAA9ACAAJwAjACMAIwBfAF8AUQBVAE8AVABBAF8AJwAgACsAIAAnAEIANgA0AF8ARQBOAEQAOgAnAAoAJABpACAAPQAgADAACgB3AGgAaQBsAGUAIAAoACgAJABzACAAPQAgACQAYgBhAHQALgBJAG4AZABlAHgATwBmACgAJABiADEALAAgACQAaQApACkAIAAtAGcAZQAgADAAKQAgAHsACgAgACAAJABuAGwAIAA9ACAAJABiAGEAdAAuAEkAbgBkAGUAeABPAGYAKAAiAGAAbgAiACwAIAAkAHMAKQAKACAAIABpAGYAIAAoACQAbgBsACAALQBsAHQAIAAwACkAIAB7ACAAYgByAGUAYQBrACAAfQAKACAAIAAkAHIAZQBsACAAPQAgACQAYgBhAHQALgBTAHUAYgBzAHQAcgBpAG4AZwAoACQAcwAgACsAIAAkAGIAMQAuAEwAZQBuAGcAdABoACwAIAAkAG4AbAAgAC0AIAAkAHMAIAAtACAAJABiADEALgBMAGUAbgBnAHQAaAApAC4AVAByAGkAbQAoACkACgAgACAAJABlACAAPQAgACQAYgBhAHQALgBJAG4AZABlAHgATwBmACgAJABiADIAIAArACAAJAByAGUAbAAsACAAJABuAGwAKQAKACAAIABpAGYAIAAoACQAZQAgAC0AbAB0ACAAMAApACAAewAgAHQAaAByAG8AdwAgACgAJwBNAGkAcwBzAGkAbgBnACAAZQBuAGQAIABtAGEAcgBrAGUAcgAgAGYAbwByACAAJwAgACsAIAAkAHIAZQBsACkAIAB9AAoAIAAgACQAYgA2ADQAIAA9ACAAKAAkAGIAYQB0AC4AUwB1AGIAcwB0AHIAaQBuAGcAKAAkAG4AbAAgACsAIAAxACwAIAAkAGUAIAAtACAAJABuAGwAIAAtACAAMQApACAALQByAGUAcABsAGEAYwBlACAAJwBcAHMAJwAsACAAJwAnACkACgAgACAAUwB5AG4AYwAtAEIAeQB0AGUAcwAgACQAcgBlAGwAIAAoAFsAUwB5AHMAdABlAG0ALgBDAG8AbgB2AGUAcgB0AF0AOgA6AEYAcgBvAG0AQgBhAHMAZQA2ADQAUwB0AHIAaQBuAGcAKAAkAGIANgA0ACkAKQAKACAAIAAkAGkAIAA9ACAAJABlACAAKwAgACgAJABiADIAIAArACAAJAByAGUAbAApAC4ATABlAG4AZwB0AGgACgB9AAoAaQBmACAAKAAkAGMAaABhAG4AZwBlAGQAIAAtAGcAdAAgADAAKQAgAHsACgAgACAAJABzAHQAYQBsAGUARQB4AGUAIAA9ACAAWwBTAHkAcwB0AGUAbQAuAEkATwAuAFAAYQB0AGgAXQA6ADoAQwBvAG0AYgBpAG4AZQAoACQAZABlAHMAdAAsACAAJwB0AGEAcgBnAGUAdABcAHIAZQBsAGUAYQBzAGUAXABxAHUAbwB0AGEALgBlAHgAZQAnACkACgAgACAAaQBmACAAKABbAFMAeQBzAHQAZQBtAC4ASQBPAC4ARgBpAGwAZQBdADoAOgBFAHgAaQBzAHQAcwAoACQAcwB0AGEAbABlAEUAeABlACkAKQAgAHsAIABbAFMAeQBzAHQAZQBtAC4ASQBPAC4ARgBpAGwAZQBdADoAOgBEAGUAbABlAHQAZQAoACQAcwB0AGEAbABlAEUAeABlACkAIAB9AAoAfQAKAFcAcgBpAHQAZQAtAEgAbwBzAHQAIAAoACcAIAAgACAAIAAgACAAVgBlAHIAaQBmAGkAZQBkACAAcwBvAHUAcgBjAGUAIAB0AHIAZQBlACAAKAAnACAAKwAgACQAYwBoAGEAbgBnAGUAZAAgACsAIAAnACAAdQBwAGQAYQB0AGUAZAApAC4AJwApAA==
+powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand JABFAHIAcgBvAHIAQQBjAHQAaQBvAG4AUAByAGUAZgBlAHIAZQBuAGMAZQAgAD0AIAAnAFMAdABvAHAAJwAKACQAYgBhAHQAUABhAHQAaAAgAD0AIAAkAGUAbgB2ADoAUQBVAE8AVABBAF8AQgBBAFQACgAkAGQAZQBzAHQAIAA9ACAAJABlAG4AdgA6AFEAVQBPAFQAQQBfAEQARQBTAFQACgAkAGIAYQB0ACAAPQAgAFsAUwB5AHMAdABlAG0ALgBJAE8ALgBGAGkAbABlAF0AOgA6AFIAZQBhAGQAQQBsAGwAVABlAHgAdAAoACQAYgBhAHQAUABhAHQAaAAsACAAWwBTAHkAcwB0AGUAbQAuAFQAZQB4AHQALgBFAG4AYwBvAGQAaQBuAGcAXQA6ADoAVQBUAEYAOAApAC4AUgBlAHAAbABhAGMAZQAoACIAYAByAGAAbgAiACwAIAAiAGAAbgAiACkACgAkAHUAdABmADgAIAA9ACAAWwBTAHkAcwB0AGUAbQAuAFQAZQB4AHQALgBVAFQARgA4AEUAbgBjAG8AZABpAG4AZwBdADoAOgBuAGUAdwAoACQAZgBhAGwAcwBlACkACgAkAHMAaABhACAAPQAgAFsAUwB5AHMAdABlAG0ALgBTAGUAYwB1AHIAaQB0AHkALgBDAHIAeQBwAHQAbwBnAHIAYQBwAGgAeQAuAFMASABBADIANQA2AF0AOgA6AEMAcgBlAGEAdABlACgAKQAKACQAYwBoAGEAbgBnAGUAZAAgAD0AIAAwAAoAZgB1AG4AYwB0AGkAbwBuACAAUwB5AG4AYwAtAEIAeQB0AGUAcwAoAFsAcwB0AHIAaQBuAGcAXQAkAHIAZQBsACwAIABbAGIAeQB0AGUAWwBdAF0AJAB3AGEAbgB0AEIAeQB0AGUAcwApACAAewAKACAAIAAkAHQAYQByAGcAZQB0ACAAPQAgAFsAUwB5AHMAdABlAG0ALgBJAE8ALgBQAGEAdABoAF0AOgA6AEMAbwBtAGIAaQBuAGUAKAAkAGQAZQBzAHQALAAgACQAcgBlAGwALgBSAGUAcABsAGEAYwBlACgAJwAvACcALAAgACcAXAAnACkAKQAKACAAIAAkAGQAaQByACAAPQAgAFsAUwB5AHMAdABlAG0ALgBJAE8ALgBQAGEAdABoAF0AOgA6AEcAZQB0AEQAaQByAGUAYwB0AG8AcgB5AE4AYQBtAGUAKAAkAHQAYQByAGcAZQB0ACkACgAgACAAaQBmACAAKAAtAG4AbwB0ACAAWwBTAHkAcwB0AGUAbQAuAEkATwAuAEQAaQByAGUAYwB0AG8AcgB5AF0AOgA6AEUAeABpAHMAdABzACgAJABkAGkAcgApACkAIAB7ACAAWwBTAHkAcwB0AGUAbQAuAEkATwAuAEQAaQByAGUAYwB0AG8AcgB5AF0AOgA6AEMAcgBlAGEAdABlAEQAaQByAGUAYwB0AG8AcgB5ACgAJABkAGkAcgApACAAfAAgAE8AdQB0AC0ATgB1AGwAbAAgAH0ACgAgACAAJABuAGUAZQBkACAAPQAgACQAdAByAHUAZQAKACAAIABpAGYAIAAoAFsAUwB5AHMAdABlAG0ALgBJAE8ALgBGAGkAbABlAF0AOgA6AEUAeABpAHMAdABzACgAJAB0AGEAcgBnAGUAdAApACkAIAB7AAoAIAAgACAAIAAkAGMAdQByAEIAeQB0AGUAcwAgAD0AIABbAFMAeQBzAHQAZQBtAC4ASQBPAC4ARgBpAGwAZQBdADoAOgBSAGUAYQBkAEEAbABsAEIAeQB0AGUAcwAoACQAdABhAHIAZwBlAHQAKQAKACAAIAAgACAAaQBmACAAKAAkAGMAdQByAEIAeQB0AGUAcwAuAEwAZQBuAGcAdABoACAALQBlAHEAIAAkAHcAYQBuAHQAQgB5AHQAZQBzAC4ATABlAG4AZwB0AGgAKQAgAHsACgAgACAAIAAgACAAIAAkAGgAMQAgAD0AIABbAFMAeQBzAHQAZQBtAC4AQgBpAHQAQwBvAG4AdgBlAHIAdABlAHIAXQA6ADoAVABvAFMAdAByAGkAbgBnACgAJABzAGgAYQAuAEMAbwBtAHAAdQB0AGUASABhAHMAaAAoACQAYwB1AHIAQgB5AHQAZQBzACkAKQAKACAAIAAgACAAIAAgACQAaAAyACAAPQAgAFsAUwB5AHMAdABlAG0ALgBCAGkAdABDAG8AbgB2AGUAcgB0AGUAcgBdADoAOgBUAG8AUwB0AHIAaQBuAGcAKAAkAHMAaABhAC4AQwBvAG0AcAB1AHQAZQBIAGEAcwBoACgAJAB3AGEAbgB0AEIAeQB0AGUAcwApACkACgAgACAAIAAgACAAIABpAGYAIAAoACQAaAAxACAALQBlAHEAIAAkAGgAMgApACAAewAgACQAbgBlAGUAZAAgAD0AIAAkAGYAYQBsAHMAZQAgAH0ACgAgACAAIAAgAH0ACgAgACAAfQAKACAAIABpAGYAIAAoACQAbgBlAGUAZAApACAAewAKACAAIAAgACAAWwBTAHkAcwB0AGUAbQAuAEkATwAuAEYAaQBsAGUAXQA6ADoAVwByAGkAdABlAEEAbABsAEIAeQB0AGUAcwAoACQAdABhAHIAZwBlAHQALAAgACQAdwBhAG4AdABCAHkAdABlAHMAKQAKACAAIAAgACAAVwByAGkAdABlAC0ASABvAHMAdAAgACgAJwAgACAAIAAgACAAIABTAHkAbgBjAGUAZAAgACcAIAArACAAJAByAGUAbAApAAoAIAAgACAAIAAkAHMAYwByAGkAcAB0ADoAYwBoAGEAbgBnAGUAZAArACsACgAgACAAfQAKAH0ACgAkAHAAMQAgAD0AIAAnACMAIwAjAF8AXwBRAFUATwBUAEEAXwAnACAAKwAgACcARgBJAEwARQBfAEIARQBHAEkATgA6ACcACgAkAHAAMgAgAD0AIAAnACMAIwAjAF8AXwBRAFUATwBUAEEAXwAnACAAKwAgACcARgBJAEwARQBfAEUATgBEADoAJwAKACQAaQAgAD0AIAAwAAoAdwBoAGkAbABlACAAKAAoACQAcwAgAD0AIAAkAGIAYQB0AC4ASQBuAGQAZQB4AE8AZgAoACQAcAAxACwAIAAkAGkAKQApACAALQBnAGUAIAAwACkAIAB7AAoAIAAgACQAbgBsACAAPQAgACQAYgBhAHQALgBJAG4AZABlAHgATwBmACgAIgBgAG4AIgAsACAAJABzACkACgAgACAAaQBmACAAKAAkAG4AbAAgAC0AbAB0ACAAMAApACAAewAgAGIAcgBlAGEAawAgAH0ACgAgACAAJAByAGUAbAAgAD0AIAAkAGIAYQB0AC4AUwB1AGIAcwB0AHIAaQBuAGcAKAAkAHMAIAArACAAJABwADEALgBMAGUAbgBnAHQAaAAsACAAJABuAGwAIAAtACAAJABzACAALQAgACQAcAAxAC4ATABlAG4AZwB0AGgAKQAuAFQAcgBpAG0AKAApAAoAIAAgACQAZQAgAD0AIAAkAGIAYQB0AC4ASQBuAGQAZQB4AE8AZgAoACQAcAAyACAAKwAgACQAcgBlAGwALAAgACQAbgBsACkACgAgACAAaQBmACAAKAAkAGUAIAAtAGwAdAAgADAAKQAgAHsAIAB0AGgAcgBvAHcAIAAoACcATQBpAHMAcwBpAG4AZwAgAGUAbgBkACAAbQBhAHIAawBlAHIAIABmAG8AcgAgACcAIAArACAAJAByAGUAbAApACAAfQAKACAAIAAkAGIAbwBkAHkAIAA9ACAAJABiAGEAdAAuAFMAdQBiAHMAdAByAGkAbgBnACgAJABuAGwAIAArACAAMQAsACAAJABlACAALQAgACQAbgBsACAALQAgADEAKQAuAFQAcgBpAG0ARQBuAGQAKAAiAGAAcgAiACwAIAAiAGAAbgAiACkAIAArACAAIgBgAG4AIgAKACAAIABTAHkAbgBjAC0AQgB5AHQAZQBzACAAJAByAGUAbAAgACQAdQB0AGYAOAAuAEcAZQB0AEIAeQB0AGUAcwAoACQAYgBvAGQAeQApAAoAIAAgACQAaQAgAD0AIAAkAGUAIAArACAAKAAkAHAAMgAgACsAIAAkAHIAZQBsACkALgBMAGUAbgBnAHQAaAAKAH0ACgAkAGIAMQAgAD0AIAAnACMAIwAjAF8AXwBRAFUATwBUAEEAXwAnACAAKwAgACcAQgA2ADQAXwBCAEUARwBJAE4AOgAnAAoAJABiADIAIAA9ACAAJwAjACMAIwBfAF8AUQBVAE8AVABBAF8AJwAgACsAIAAnAEIANgA0AF8ARQBOAEQAOgAnAAoAJABpACAAPQAgADAACgB3AGgAaQBsAGUAIAAoACgAJABzACAAPQAgACQAYgBhAHQALgBJAG4AZABlAHgATwBmACgAJABiADEALAAgACQAaQApACkAIAAtAGcAZQAgADAAKQAgAHsACgAgACAAJABuAGwAIAA9ACAAJABiAGEAdAAuAEkAbgBkAGUAeABPAGYAKAAiAGAAbgAiACwAIAAkAHMAKQAKACAAIABpAGYAIAAoACQAbgBsACAALQBsAHQAIAAwACkAIAB7ACAAYgByAGUAYQBrACAAfQAKACAAIAAkAHIAZQBsACAAPQAgACQAYgBhAHQALgBTAHUAYgBzAHQAcgBpAG4AZwAoACQAcwAgACsAIAAkAGIAMQAuAEwAZQBuAGcAdABoACwAIAAkAG4AbAAgAC0AIAAkAHMAIAAtACAAJABiADEALgBMAGUAbgBnAHQAaAApAC4AVAByAGkAbQAoACkACgAgACAAJABlACAAPQAgACQAYgBhAHQALgBJAG4AZABlAHgATwBmACgAJABiADIAIAArACAAJAByAGUAbAAsACAAJABuAGwAKQAKACAAIABpAGYAIAAoACQAZQAgAC0AbAB0ACAAMAApACAAewAgAHQAaAByAG8AdwAgACgAJwBNAGkAcwBzAGkAbgBnACAAZQBuAGQAIABtAGEAcgBrAGUAcgAgAGYAbwByACAAJwAgACsAIAAkAHIAZQBsACkAIAB9AAoAIAAgACQAYgA2ADQAIAA9ACAAKAAkAGIAYQB0AC4AUwB1AGIAcwB0AHIAaQBuAGcAKAAkAG4AbAAgACsAIAAxACwAIAAkAGUAIAAtACAAJABuAGwAIAAtACAAMQApACAALQByAGUAcABsAGEAYwBlACAAJwBcAHMAJwAsACAAJwAnACkACgAgACAAUwB5AG4AYwAtAEIAeQB0AGUAcwAgACQAcgBlAGwAIAAoAFsAUwB5AHMAdABlAG0ALgBDAG8AbgB2AGUAcgB0AF0AOgA6AEYAcgBvAG0AQgBhAHMAZQA2ADQAUwB0AHIAaQBuAGcAKAAkAGIANgA0ACkAKQAKACAAIAAkAGkAIAA9ACAAJABlACAAKwAgACgAJABiADIAIAArACAAJAByAGUAbAApAC4ATABlAG4AZwB0AGgACgB9AAoAVwByAGkAdABlAC0ASABvAHMAdAAgACgAJwAgACAAIAAgACAAIABWAGUAcgBpAGYAaQBlAGQAIABzAG8AdQByAGMAZQAgAHQAcgBlAGUAIAAoACcAIAArACAAJABjAGgAYQBuAGcAZQBkACAAKwAgACcAIAB1AHAAZABhAHQAZQBkACkALgAnACkA
 if errorlevel 1 (
     echo [ERROR] Failed to extract embedded Rust sources.
     goto :fail
@@ -160,20 +160,18 @@ if not defined HAS_VC (
 echo [4/4] Building Quota release binary (quota.exe)...
 set "CARGO_INCREMENTAL=0"
 pushd "%BUILD_DIR%" || goto :fail
-REM Rebuild Quota even if Cargo considers an older executable up to date.
-if exist "target\release\." (
-    cargo clean --release --package quota --offline
-    if errorlevel 1 cargo clean --release --package quota
-    if errorlevel 1 (
-        popd
-        echo [ERROR] Could not clear Quota's previous release artifacts.
-        goto :fail
-    )
+REM Use Cargo fingerprints and cached dependencies. A running EXE may lock the normal output.
+set "TARGET_DIR=%BUILD_DIR%\target"
+set "QUOTA_RELEASE_EXE=%TARGET_DIR%\release\quota.exe"
+powershell -NoProfile -Command "if (Test-Path -LiteralPath $env:QUOTA_RELEASE_EXE) { try { $stream = [IO.File]::Open($env:QUOTA_RELEASE_EXE, 'Open', 'ReadWrite', 'None'); $stream.Dispose() } catch { exit 1 } }"
+if errorlevel 1 (
+    echo       Previous release executable is locked. Using a separate build output...
+    set "TARGET_DIR=%BUILD_DIR%\target\quota-builder"
 )
-cargo build --release
+cargo build --release --target-dir "!TARGET_DIR!"
 if errorlevel 1 (
     echo       Online build failed, retrying with offline Cargo cache...
-    cargo build --release --offline
+    cargo build --release --offline --target-dir "!TARGET_DIR!"
     if errorlevel 1 (
         popd
         echo.
@@ -183,7 +181,7 @@ if errorlevel 1 (
 )
 popd
 
-set "RELEASE_EXE=%BUILD_DIR%\target\release\quota.exe"
+set "RELEASE_EXE=%TARGET_DIR%\release\quota.exe"
 if not exist "%RELEASE_EXE%" (
     echo [ERROR] Build finished but "%RELEASE_EXE%" was not found.
     goto :fail
@@ -197,12 +195,11 @@ if not exist "%OUT_DIR%" mkdir "%OUT_DIR%" >nul 2>&1
 set "OUT_EXE=%OUT_DIR%\quota.exe"
 copy /Y "%RELEASE_EXE%" "%OUT_EXE%" >nul 2>&1
 if errorlevel 1 (
-    echo       Closing running quota.exe so "%OUT_EXE%" can be updated...
-    taskkill /IM quota.exe /F >nul 2>&1
-    ping -n 2 127.0.0.1 >nul
-    copy /Y "%RELEASE_EXE%" "%OUT_EXE%" >nul
+    echo       Existing quota.exe could not be replaced. Saving the new build separately...
+    set "OUT_EXE=%OUT_DIR%\quota-new.exe"
+    copy /Y "%RELEASE_EXE%" "!OUT_EXE!" >nul 2>&1
     if errorlevel 1 (
-        echo [ERROR] Could not overwrite "%OUT_EXE%". Close any running quota.exe and try again.
+        echo [ERROR] Could not copy the new executable. The build remains at "%RELEASE_EXE%".
         goto :fail
     )
 )
@@ -6670,7 +6667,7 @@ impl QuotaApp {
                 break;
             }
         }
-        for name in ["segoeui.ttf", "arial.ttf"] {
+        for name in ["Geist-Regular.ttf", "Inter-Regular.ttf", "Aptos.ttf", "segoeui.ttf", "arial.ttf"] {
             let path = format!("{windir}\\Fonts\\{name}");
             if let Ok(bytes) = std::fs::read(&path) {
                 fonts
@@ -6684,7 +6681,7 @@ impl QuotaApp {
                 break;
             }
         }
-        for name in ["consola.ttf", "cour.ttf"] {
+        for name in ["GeistMono-Regular.ttf", "CascadiaMono.ttf", "consola.ttf", "cour.ttf"] {
             let path = format!("{windir}\\Fonts\\{name}");
             if let Ok(bytes) = std::fs::read(&path) {
                 fonts
@@ -7341,29 +7338,105 @@ impl QuotaApp {
     }
 
     fn search_field(ui: &mut egui::Ui, value: &mut String, width: f32, hint: &str) {
-        let response = ui.add_sized(
-            [width, 24.0],
-            egui::TextEdit::singleline(value)
-                .hint_text(hint)
-                .margin(egui::Margin {
-                    left: 5.0,
-                    right: 27.0,
-                    top: 4.0,
-                    bottom: 4.0,
-                }),
+        let total_w = width.max(60.0_f32);
+        let (full_rect, _) =
+            ui.allocate_exact_size(Vec2::new(total_w, 30.0_f32), Sense::hover());
+        let edit_id = ui.id().with(("search_edit", hint));
+        let has_focus = ui.memory(|m| m.has_focus(edit_id));
+        let is_hovered = ui.rect_contains_pointer(full_rect);
+
+        let bg_fill = if has_focus {
+            Color32::BLACK
+        } else if is_hovered {
+            Color32::from_rgb(10, 10, 10)
+        } else {
+            Color32::BLACK
+        };
+        let border_color = if has_focus {
+            Color32::WHITE
+        } else if is_hovered {
+            Color32::from_rgb(82, 82, 82)
+        } else {
+            Color32::from_rgb(38, 38, 38)
+        };
+        ui.painter()
+            .rect(full_rect, Rounding::ZERO, bg_fill, Stroke::new(1.0_f32, border_color));
+
+        let icon_color = if has_focus {
+            Color32::WHITE
+        } else if !value.is_empty() {
+            Color32::from_rgb(212, 212, 212)
+        } else if is_hovered {
+            Color32::from_rgb(163, 163, 163)
+        } else {
+            Color32::from_rgb(115, 115, 115)
+        };
+        let icon_center = Pos2::new(full_rect.left() + 13.0_f32, full_rect.center().y - 0.8_f32);
+        ui.painter()
+            .circle_stroke(icon_center, 4.0_f32, Stroke::new(1.25_f32, icon_color));
+        ui.painter().line_segment(
+            [
+                Pos2::new(icon_center.x + 2.9_f32, icon_center.y + 2.9_f32),
+                Pos2::new(icon_center.x + 5.7_f32, icon_center.y + 5.7_f32),
+            ],
+            Stroke::new(1.25_f32, icon_color),
         );
-        if !value.is_empty() {
-            let clear_rect = Rect::from_center_size(
-                Pos2::new(response.rect.right() - 13.0, response.rect.center().y),
-                Vec2::splat(22.0),
+
+        let right_pad = if value.is_empty() { 8.0_f32 } else { 29.0_f32 };
+        let input_rect = Rect::from_min_max(
+            Pos2::new(full_rect.left() + 28.0_f32, full_rect.top() + 1.0_f32),
+            Pos2::new(
+                (full_rect.right() - right_pad).max(full_rect.left() + 36.0_f32),
+                full_rect.bottom() - 1.0_f32,
+            ),
+        );
+        let mut input_ui = ui.new_child(egui::UiBuilder::new().max_rect(input_rect));
+        input_ui.set_clip_rect(input_rect);
+        let mut edit_resp = None;
+        input_ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(value)
+                    .id(edit_id)
+                    .frame(false)
+                    .font(egui::FontId::monospace(12.0_f32))
+                    .hint_text(egui::RichText::new(hint).color(Color32::from_rgb(82, 82, 82)))
+                    .text_color(Color32::WHITE)
+                    .margin(egui::Margin::ZERO)
+                    .desired_width(input_rect.width()),
             );
-            if ui
-                .put(clear_rect, egui::Button::new("×").frame(false))
-                .on_hover_text("Clear search")
-                .clicked()
-            {
+            edit_resp = Some(resp);
+        });
+
+        if !value.is_empty() {
+            let clear_rect = Rect::from_min_max(
+                Pos2::new(full_rect.right() - 29.0_f32, full_rect.top() + 1.0_f32),
+                Pos2::new(full_rect.right() - 1.0_f32, full_rect.bottom() - 1.0_f32),
+            );
+            let clear_resp = ui
+                .interact(clear_rect, edit_id.with("clear"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Clear search");
+            if clear_resp.hovered() {
+                ui.painter()
+                    .rect_filled(clear_rect, Rounding::ZERO, Color32::from_rgb(23, 23, 23));
+            }
+            let x_color = if clear_resp.hovered() {
+                Color32::WHITE
+            } else {
+                Color32::from_rgb(115, 115, 115)
+            };
+            let c = clear_rect.center();
+            let d = 3.5_f32;
+            let x_stroke = Stroke::new(1.3_f32, x_color);
+            ui.painter()
+                .line_segment([Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)], x_stroke);
+            ui.painter()
+                .line_segment([Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)], x_stroke);
+            if clear_resp.clicked() {
                 value.clear();
-                response.request_focus();
+                if let Some(resp) = edit_resp {
+                    resp.request_focus();
+                }
             }
         }
     }
@@ -8782,19 +8855,20 @@ impl eframe::App for QuotaApp {
                                 work_ui.new_child(egui::UiBuilder::new().max_rect(left_rect));
                             tree_ui.set_clip_rect(left_rect);
 
-                            tree_ui.add_space(4.0_f32);
+                            tree_ui.add_space(6.0_f32);
                             tree_ui.horizontal(|ui| {
-                                ui.add_space(10.0_f32);
-                                let width = (ui.available_width() - 10.0).max(0.0);
+                                ui.add_space(12.0_f32);
+                                let width = (ui.available_width() - 12.0).max(0.0);
                                 Self::search_field(ui, &mut self.search_filter, width, "Search tree & map...");
                             });
-                            tree_ui.add_space(4.0_f32);
+                            tree_ui.add_space(6.0_f32);
                             Self::draw_hline(&mut tree_ui, Color32::from_rgb(24, 24, 24));
                             self.refresh_search_cache(Some(ctx));
                             if !self.search_cache_query.is_empty() && self.search_pending.is_empty() {
+                                tree_ui.add_space(2.0_f32);
                                 tree_ui.horizontal(|ui| {
-                                    ui.add_space(10.0);
-                                    if Self::ui_button(ui, "Select All Matches", BtnStyle::Ghost, !self.busy && !self.search_match_ids.is_empty(), 22.0)
+                                    ui.add_space(12.0);
+                                    if Self::ui_button(ui, "Select All Matches", BtnStyle::Ghost, !self.busy && !self.search_match_ids.is_empty(), 24.0)
                                         .on_hover_text("Select matching files and folders, including folder contents").clicked()
                                     {
                                         let report = self.report.as_ref().unwrap();
@@ -9071,6 +9145,7 @@ impl eframe::App for QuotaApp {
                             let mut select_listed = false;
                             {
                                 let report_ref = self.report.as_ref().unwrap();
+                                work_ui.add_space(6.0);
                                 work_ui.horizontal(|ui| {
                                     ui.add_space(16.0);
                                     ui.label(
@@ -9078,13 +9153,19 @@ impl eframe::App for QuotaApp {
                                             .size(12.0)
                                             .color(Color32::from_rgb(163, 163, 163)),
                                     );
-                                    let width = ui.available_width().min(272.0);
-                                    Self::search_field(ui, &mut self.search_filter, width, "");
+                                    let width = (ui.available_width() - 130.0).clamp(120.0, 320.0);
+                                    Self::search_field(
+                                        ui,
+                                        &mut self.search_filter,
+                                        width,
+                                        "Filter by folder, filename, or .ext...",
+                                    );
                                     let ready = self.large_files_key.as_ref().is_some_and(|(gen, query)| *gen == self.report_gen && *query == self.search_filter.to_ascii_lowercase())
                                         && (self.large_files_rows.len() == 500 || self.large_files_cursor >= report_ref.largest_files.len());
-                                    select_listed = Self::ui_button(ui, "Select All (listed)", BtnStyle::Ghost, !self.busy && ready && !self.large_files_rows.is_empty(), 22.0)
+                                    select_listed = Self::ui_button(ui, "Select All (listed)", BtnStyle::Ghost, !self.busy && ready && !self.large_files_rows.is_empty(), 30.0)
                                         .on_hover_text("Select all files in this filtered list (up to 500)").clicked();
                                 });
+                                work_ui.add_space(6.0);
                                 Self::draw_hline(&mut work_ui, Color32::from_rgb(24, 24, 24));
                                 let needle = self.search_filter.to_ascii_lowercase();
                                 let key = (self.report_gen, needle);
@@ -9170,11 +9251,14 @@ impl eframe::App for QuotaApp {
                         ViewTab::Cleanup => {
                             let mut analyze = false;
                             let previous = (self.cleanup_kind, self.cleanup_min_mb, self.cleanup_min_days);
+                            work_ui.add_space(6.0);
                             work_ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().interact_size.y = 30.0;
                                 ui.add_space(16.0);
                                 ui.add_enabled_ui(!self.busy, |ui| {
                                     egui::ComboBox::from_id_salt("cleanup_kind")
                                         .selected_text(self.cleanup_kind.label())
+                                        .height(220.0)
                                         .show_ui(ui, |ui| {
                                             for kind in CleanupKind::ALL {
                                                 ui.selectable_value(&mut self.cleanup_kind, kind, kind.label());
@@ -9191,6 +9275,7 @@ impl eframe::App for QuotaApp {
                                     analyze = Self::ui_button(ui, "Find Candidates", BtnStyle::Outline, !self.busy, 30.0).clicked();
                                 });
                             });
+                            work_ui.add_space(6.0);
                             if previous != (self.cleanup_kind, self.cleanup_min_mb, self.cleanup_min_days) {
                                 self.cleanup_result = None;
                             }

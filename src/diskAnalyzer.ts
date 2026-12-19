@@ -9,6 +9,7 @@ export interface FsNode {
   ext: string;
   children: number[];
   hashHint?: string;
+  lastModifiedMs?: number;
 }
 
 export interface DuplicateGroup {
@@ -24,6 +25,52 @@ export interface ExtensionStat {
   fileCount: number;
   totalBytes: number;
 }
+
+export type CleanupKind = 'suggestions' | 'developer' | 'old' | 'similar' | 'empty';
+
+export const CLEANUP_KINDS: ReadonlyArray<{ id: CleanupKind; label: string }> = [
+  { id: 'suggestions', label: 'Cleanup suggestions' },
+  { id: 'developer', label: 'Developer cleanup' },
+  { id: 'old', label: 'Old files' },
+  { id: 'similar', label: 'Similar filenames' },
+  { id: 'empty', label: 'Empty folders' },
+];
+
+export interface CleanupRow {
+  id: number;
+  reason: string;
+}
+
+export interface CleanupResult {
+  rows: CleanupRow[];
+  bytes: number;
+  unreadable: number;
+}
+
+export interface PreviewDrive {
+  variant: number;
+  root: string;
+  rootName: string;
+  freeBytes: number;
+  totalBytes: number;
+}
+
+export const PREVIEW_DRIVES: ReadonlyArray<PreviewDrive> = [
+  {
+    variant: 0,
+    root: 'C:\\',
+    rootName: 'C:\\ (Local Disk)',
+    freeBytes: Math.round(186 * 1024 * 1024 * 1024),
+    totalBytes: Math.round(512 * 1024 * 1024 * 1024),
+  },
+  {
+    variant: 1,
+    root: 'D:\\',
+    rootName: 'D:\\ (Media & Builds)',
+    freeBytes: Math.round(412 * 1024 * 1024 * 1024),
+    totalBytes: Math.round(1024 * 1024 * 1024 * 1024),
+  },
+];
 
 export interface ScanReport {
   rootName: string;
@@ -44,6 +91,7 @@ export interface VirtualFileEntry {
   size: number;
   file?: File;
   hashHint?: string;
+  lastModifiedMs?: number;
 }
 
 export function formatBytes(bytes: number): string {
@@ -223,6 +271,7 @@ export async function buildScanReport(
         ext: getExtension(f.relPath),
         children: [],
         hashHint: f.hashHint,
+        lastModifiedMs: f.lastModifiedMs ?? f.file?.lastModified,
       });
       if (f.file) {
         fileRefs.set(fid, f.file);
@@ -369,6 +418,7 @@ export function pruneNodesFromReport(report: ScanReport, deletedIds: Set<number>
       relPath: getNodeRelPath(report.nodes, fid),
       size: report.nodes[fid].size,
       hashHint: report.nodes[fid].hashHint,
+      lastModifiedMs: report.nodes[fid].lastModifiedMs,
     });
   }
 
@@ -378,7 +428,7 @@ export function pruneNodesFromReport(report: ScanReport, deletedIds: Set<number>
 
   interface DirBuild {
     name: string;
-    files: Array<{ name: string; size: number; ext: string; hashHint?: string }>;
+    files: Array<{ name: string; size: number; ext: string; hashHint?: string; lastModifiedMs?: number }>;
     subdirs: Map<string, DirBuild>;
   }
 
@@ -396,7 +446,13 @@ export function pruneNodesFromReport(report: ScanReport, deletedIds: Set<number>
       cur = sub;
     }
     const name = parts[parts.length - 1];
-    cur.files.push({ name, size: entry.size, ext: getExtension(name), hashHint: entry.hashHint });
+    cur.files.push({
+      name,
+      size: entry.size,
+      ext: getExtension(name),
+      hashHint: entry.hashHint,
+      lastModifiedMs: entry.lastModifiedMs,
+    });
   }
 
   const flatten = (dir: DirBuild, parent: number | null): number => {
@@ -438,6 +494,7 @@ export function pruneNodesFromReport(report: ScanReport, deletedIds: Set<number>
         ext: f.ext,
         children: [],
         hashHint: f.hashHint,
+        lastModifiedMs: f.lastModifiedMs,
       });
       totalSize += f.size;
       totalFiles += 1;
@@ -515,7 +572,7 @@ export async function readDirectoryHandle(
       const rel = prefix ? `${prefix}/${name}` : name;
       if (child.kind === 'file') {
         const file = await (child as FileSystemFileHandle).getFile();
-        files.push({ relPath: rel, size: file.size, file });
+        files.push({ relPath: rel, size: file.size, file, lastModifiedMs: file.lastModified });
       } else if (child.kind === 'directory') {
         if (name === '.git') continue;
         await walk(child as FileSystemDirectoryHandle, rel);
@@ -537,7 +594,7 @@ export async function readFileList(
     const parts = rel.split('/');
     if (i === 0 && parts.length > 1) rootName = parts[0];
     const trimmed = parts.length > 1 ? parts.slice(1).join('/') : rel;
-    files.push({ relPath: trimmed, size: file.size, file });
+    files.push({ relPath: trimmed, size: file.size, file, lastModifiedMs: file.lastModified });
   }
   return { rootName, files };
 }
@@ -557,6 +614,7 @@ export async function readDroppedItems(
               relPath: prefix ? `${prefix}/${entry.name}` : entry.name,
               size: file.size,
               file,
+              lastModifiedMs: file.lastModified,
             });
             resolve();
           },
@@ -795,4 +853,211 @@ export function generatePreviewVolume(variant = 0): {
     },
   ];
   return volumes[variant % volumes.length];
+}
+
+function hasNamedChild(nodes: FsNode[], dirId: number, names: string[]): boolean {
+  const dir = nodes[dirId];
+  if (!dir) return false;
+  return dir.children.some((cid) => {
+    const child = nodes[cid];
+    if (!child) return false;
+    const lower = child.name.toLowerCase();
+    return names.some((n) => lower === n);
+  });
+}
+
+function isCleanupAllowed(relPath: string): boolean {
+  if (isProtectedSystemPath(relPath)) return false;
+  const parts = relPath.split(/[\\/]+/).filter(Boolean);
+  const blocked = new Set([
+    'windows',
+    'program files',
+    'program files (x86)',
+    'programdata',
+    '$recycle.bin',
+    'system volume information',
+    '.git',
+    '.svn',
+    '.hg',
+  ]);
+  return !parts.some((p) => blocked.has(p.toLowerCase()));
+}
+
+function numberedCopyBase(name: string): string | null {
+  const dot = name.lastIndexOf('.');
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot + 1) : '';
+  if (!stem.endsWith(')')) return null;
+  const inner = stem.slice(0, -1);
+  const open = inner.lastIndexOf(' (');
+  if (open <= 0) return null;
+  const base = inner.slice(0, open);
+  const count = inner.slice(open + 2);
+  if (!base || !count || !/^\d+$/.test(count)) return null;
+  return (ext ? `${base}.${ext}` : base).toLowerCase();
+}
+
+export function findCleanupCandidates(
+  report: ScanReport,
+  kind: CleanupKind,
+  minMb: number,
+  minDays: number
+): CleanupResult {
+  const nodes = report.nodes;
+  const minBytes = Math.max(0, minMb) * 1024 * 1024;
+  const cutoffMs = Date.now() - Math.max(1, minDays) * 86_400_000;
+  const rows: CleanupRow[] = [];
+  let bytes = 0;
+
+  if (kind === 'empty') {
+    for (let id = 1; id < nodes.length; id++) {
+      const n = nodes[id];
+      if (!n || !n.isDir || n.children.length > 0) continue;
+      const rel = getNodeRelPath(nodes, id);
+      if (!isCleanupAllowed(rel)) continue;
+      rows.push({ id, reason: 'Empty folder' });
+    }
+    return { rows, bytes: 0, unreadable: 0 };
+  }
+
+  if (kind === 'similar') {
+    const byDir = new Map<string, number[]>();
+    for (const fid of report.largestFiles) {
+      const n = nodes[fid];
+      if (!n || n.parent === null || n.size < minBytes) continue;
+      const rel = getNodeRelPath(nodes, fid);
+      if (!isCleanupAllowed(rel)) continue;
+      const lowerName = n.name.toLowerCase();
+      const base = numberedCopyBase(n.name) ?? lowerName;
+      const key = `${n.parent}:${base}`;
+      const arr = byDir.get(key) || [];
+      arr.push(fid);
+      byDir.set(key, arr);
+    }
+    for (const ids of byDir.values()) {
+      if (ids.length < 2) continue;
+      ids.sort((a, b) => nodes[a].name.length - nodes[b].name.length);
+      for (let i = 1; i < ids.length; i++) {
+        const fid = ids[i];
+        rows.push({ id: fid, reason: 'Numbered copy / similar name' });
+        bytes += nodes[fid].size;
+      }
+    }
+    rows.sort((a, b) => nodes[b.id].size - nodes[a.id].size);
+    return { rows, bytes, unreadable: 0 };
+  }
+
+  if (kind === 'old') {
+    for (const fid of report.largestFiles) {
+      const n = nodes[fid];
+      if (!n || n.parent === null || n.size < minBytes) continue;
+      const rel = getNodeRelPath(nodes, fid);
+      if (!isCleanupAllowed(rel)) continue;
+      const mtime = n.lastModifiedMs;
+      if (mtime !== undefined) {
+        if (mtime > cutoffMs) continue;
+        const ageDays = Math.floor((Date.now() - mtime) / 86_400_000);
+        rows.push({ id: fid, reason: `Last modified ${ageDays}d ago` });
+        bytes += n.size;
+      } else if (n.ext === 'tmp' || n.ext === 'dmp' || n.ext === 'iso' || n.ext === 'log' || n.ext === 'zip' || n.ext === '7z') {
+        rows.push({ id: fid, reason: `Older than ${minDays}d (preview estimate)` });
+        bytes += n.size;
+      }
+    }
+    return { rows, bytes, unreadable: 0 };
+  }
+
+  const covered = new Set<number>();
+  const isCovered = (id: number): boolean => {
+    let p = nodes[id]?.parent ?? null;
+    while (p !== null) {
+      if (covered.has(p)) return true;
+      p = nodes[p]?.parent ?? null;
+    }
+    return false;
+  };
+
+  for (let id = 1; id < nodes.length; id++) {
+    const n = nodes[id];
+    if (!n || n.parent === null || isCovered(id)) continue;
+    const rel = getNodeRelPath(nodes, id);
+    if (!isCleanupAllowed(rel)) continue;
+    if (n.size < minBytes) continue;
+    const name = n.name.toLowerCase();
+    const parentName = nodes[n.parent]?.name.toLowerCase() ?? '';
+    let reason: string | null = null;
+
+    if (kind === 'developer') {
+      if (!n.isDir) continue;
+      if (name === 'node_modules') reason = 'Installed Node dependencies';
+      else if (
+        name === '.gradle' &&
+        hasNamedChild(nodes, n.parent, ['gradlew', 'build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts'])
+      ) {
+        reason = 'Gradle project cache';
+      } else if (name === 'caches' && parentName === '.gradle') reason = 'Gradle dependency cache';
+      else if (name === 'target' && hasNamedChild(nodes, n.parent, ['cargo.toml'])) reason = 'Rust build artifacts';
+      else if (name === 'target' && rel.toLowerCase().includes('projects\\quota\\target')) reason = 'Rust build artifacts';
+      else if (name === 'build' && hasNamedChild(nodes, n.parent, ['build.gradle', 'build.gradle.kts'])) reason = 'Gradle build artifacts';
+      else if (name === '.next' && hasNamedChild(nodes, n.parent, ['package.json'])) reason = 'Next.js build output';
+      else if (name === '__pycache__' || name === '.pytest_cache' || name === '.mypy_cache' || name === '.ruff_cache') reason = 'Python cache';
+    } else {
+      if (n.isDir) {
+        if ((name === 'cache' || name === 'code cache' || name === 'gpucache') && (parentName === 'default' || parentName === 'profile 1' || parentName === 'electron' || parentName === 'discord')) {
+          reason = 'Application cache';
+        } else if (name === 'crashdumps' && parentName === 'local') {
+          reason = 'Crash dumps';
+        } else if (name === 'temp' && parentName === 'local') {
+          reason = 'Temporary files';
+        }
+      } else {
+        if (n.ext === 'dmp' || n.ext === 'mdmp') reason = 'Crash dump';
+        else if (n.ext === 'tmp' || n.ext === 'temp') reason = 'Temporary file';
+        else if (
+          rel.toLowerCase().includes('downloads') &&
+          (n.ext === 'msi' || n.ext === 'msix' || (n.ext === 'exe' && (name.includes('setup') || name.includes('install'))))
+        ) {
+          reason = 'Downloaded installer';
+        }
+      }
+    }
+
+    if (reason) {
+      rows.push({ id, reason });
+      bytes += n.size;
+      if (n.isDir) covered.add(id);
+    }
+  }
+
+  rows.sort((a, b) => nodes[b.id].size - nodes[a.id].size);
+  return { rows, bytes, unreadable: 0 };
+}
+
+export function filterDuplicatesByExclusions(
+  report: ScanReport,
+  excludedFolders: string[]
+): { duplicates: DuplicateGroup[]; totalWastedBytes: number } {
+  const normEx = excludedFolders
+    .map((p) => p.replace(/\//g, '\\').toLowerCase().replace(/\\+$/, ''))
+    .filter(Boolean);
+  if (normEx.length === 0) {
+    return { duplicates: report.duplicates, totalWastedBytes: report.totalWastedBytes };
+  }
+  const isExcluded = (rel: string): boolean => {
+    const r = rel.replace(/\//g, '\\').toLowerCase();
+    const rootNorm = report.rootName.replace(/\//g, '\\').toLowerCase().replace(/\\+$/, '');
+    const withRoot = `${rootNorm}\\${r}`;
+    return normEx.some((ex) => r === ex || r.startsWith(`${ex}\\`) || withRoot === ex || withRoot.startsWith(`${ex}\\`));
+  };
+  const duplicates: DuplicateGroup[] = [];
+  let totalWastedBytes = 0;
+  for (const g of report.duplicates) {
+    const kept = g.nodeIds.filter((nid) => !isExcluded(getNodeRelPath(report.nodes, nid)));
+    if (kept.length < 2) continue;
+    const wasted = g.size * (kept.length - 1);
+    totalWastedBytes += wasted;
+    duplicates.push({ ...g, nodeIds: kept, wastedBytes: wasted });
+  }
+  duplicates.sort((a, b) => b.wastedBytes - a.wastedBytes);
+  return { duplicates, totalWastedBytes };
 }
