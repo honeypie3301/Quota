@@ -46,6 +46,8 @@ enum ExportAction {
     TreemapJson,
     DuplicatesCsv,
     DuplicatesJson,
+    CleanupCsv,
+    CleanupJson,
 }
 
 enum WorkerMsg {
@@ -194,6 +196,20 @@ fn explorer_log(path: &Path) -> String {
     match reveal_in_explorer(path) {
         Ok(()) => format!("Opened in Explorer: {}", path.display()),
         Err(err) => format!("Could not open {}: {err}", path.display()),
+    }
+}
+
+const PROTECTED_TEXT: Color32 = Color32::from_rgb(255, 115, 115);
+
+fn protected_node_reason(report: &ScanReport, id: u32) -> Option<&'static str> {
+    is_protected_system_path(&report.node_path(id)).filter(|reason| *reason != "Drive root directory")
+}
+
+fn system_text_color(report: &ScanReport, id: u32, normal: Color32) -> Color32 {
+    if protected_node_reason(report, id).is_some() {
+        PROTECTED_TEXT
+    } else {
+        normal
     }
 }
 
@@ -664,6 +680,65 @@ fn write_duplicates_json(
     Ok(dup.groups.len())
 }
 
+fn cleanup_csv_cell(value: &str) -> String {
+    if value.starts_with(['=', '+', '-', '@', '\t', '\r', '\n']) {
+        csv_escape(&format!("'{value}"))
+    } else {
+        csv_escape(value)
+    }
+}
+
+fn write_cleanup_export(
+    path: &Path,
+    report: &ScanReport,
+    cleanup: &CleanupResult,
+    kind: CleanupKind,
+    selected: &HashSet<u32>,
+    stale: bool,
+    json: bool,
+) -> Result<usize, String> {
+    use std::io::{BufWriter, Write};
+
+    let rows: Vec<_> = cleanup.rows.iter().filter(|row| {
+        report.nodes.get(row.id as usize).is_some_and(|node| node.parent != NO_PARENT)
+    }).collect();
+    let file = std::fs::File::create(path).map_err(|err| err.to_string())?;
+    let mut writer = BufWriter::new(file);
+    let root = report.root.display().to_string();
+    let total: u64 = rows.iter().map(|row| report.nodes[row.id as usize].size).sum();
+    let result = (|| -> std::io::Result<()> {
+        if json {
+            writeln!(writer,
+                "{{\n  \"root\": \"{}\",\n  \"category\": \"{}\",\n  \"candidate_count\": {},\n  \"potential_bytes\": {},\n  \"unreadable\": {},\n  \"stale\": {},\n  \"items\": [",
+                json_escape(&root), json_escape(kind.label()), rows.len(), total, cleanup.unreadable, stale)?;
+        } else {
+            writeln!(writer, "root,category,path,type,size_bytes,size_human,reason,selected,stale")?;
+        }
+        for (index, row) in rows.iter().enumerate() {
+            let node = &report.nodes[row.id as usize];
+            let rel = report.node_rel_path(row.id);
+            let item_type = if node.is_dir { "dir" } else { "file" };
+            let checked = selected.contains(&row.id);
+            if json {
+                let comma = if index + 1 < rows.len() { "," } else { "" };
+                writeln!(writer,
+                    "    {{\"path\":\"{}\",\"type\":\"{}\",\"size_bytes\":{},\"size_human\":\"{}\",\"reason\":\"{}\",\"selected\":{}}}{}",
+                    json_escape(&rel), item_type, node.size, json_escape(&format_bytes(node.size)),
+                    json_escape(&row.reason), checked, comma)?;
+            } else {
+                writeln!(writer, "{},{},{},{},{},{},{},{},{}",
+                    cleanup_csv_cell(&root), csv_escape(kind.label()), cleanup_csv_cell(&rel),
+                    item_type, node.size, csv_escape(&format_bytes(node.size)),
+                    cleanup_csv_cell(&row.reason), checked, stale)?;
+            }
+        }
+        if json { writeln!(writer, "  ]\n}}")?; }
+        writer.flush()
+    })();
+    result.map_err(|err| err.to_string())?;
+    Ok(rows.len())
+}
+
 impl QuotaApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_scan: Option<PathBuf>) -> Self {
         let has_serif = Self::configure_fonts(&cc.egui_ctx);
@@ -849,6 +924,26 @@ impl QuotaApp {
                             save_path.display()
                         )),
                         Err(e) => self.push_log(format!("Export error: {e}")),
+                    }
+                }
+            }
+            ExportAction::CleanupCsv | ExportAction::CleanupJson => {
+                let (Some(report), Some(cleanup)) = (&self.report, &self.cleanup_result) else {
+                    return;
+                };
+                let json = matches!(action, ExportAction::CleanupJson);
+                let (extension, label) = if json { ("json", "JSON") } else { ("csv", "CSV") };
+                if let Some(save_path) = rfd::FileDialog::new()
+                    .set_file_name(format!("quota_cleanup.{extension}"))
+                    .add_filter(label, &[extension])
+                    .save_file()
+                {
+                    match write_cleanup_export(
+                        &save_path, report, cleanup, self.cleanup_kind, &self.selected_nodes,
+                        self.cleanup_gen != self.report_gen, json,
+                    ) {
+                        Ok(n) => self.push_log(format!("Exported {n} cleanup candidates to {}", save_path.display())),
+                        Err(err) => self.push_log(format!("Export error: {err}")),
                     }
                 }
             }
@@ -2197,18 +2292,12 @@ impl QuotaApp {
                     continue;
                 }
 
-                let protected = if tile.node_id == 0 {
-                    false
-                } else {
-                    self.protected_tiles
-                        .entry(tile.node_id)
-                        .or_insert_with(|| {
-                            is_protected_system_path(&report_ref.node_path(tile.node_id))
-                        })
-                        .is_some()
-                };
+                let protected = self.protected_tiles
+                    .entry(tile.node_id)
+                    .or_insert_with(|| protected_node_reason(report_ref, tile.node_id))
+                    .is_some();
                 let base_color = if protected {
-                    PROTECTED_COLOR
+                    lerp_color32(PROTECTED_COLOR, Color32::BLACK, 0.55)
                 } else {
                     tile.color
                 };
@@ -2268,7 +2357,9 @@ impl QuotaApp {
                 if label_rect.width() >= 28.0 && label_rect.height() >= 16.0 {
                     let node = &report_ref.nodes[tile.node_id as usize];
                     let font = egui::FontId::monospace(10.5);
-                    let fg = if is_match {
+                    let fg = if protected {
+                        PROTECTED_TEXT
+                    } else if is_match {
                         Color32::WHITE
                     } else {
                         Color32::from_white_alpha(95)
@@ -2302,7 +2393,7 @@ impl QuotaApp {
                     };
                     paint_line(primary, label_rect.min, fg);
                     if two_lines {
-                        let size_color = Color32::from_white_alpha(if is_match { 195 } else { 70 });
+                        let size_color = if protected { PROTECTED_TEXT } else { Color32::from_white_alpha(if is_match { 195 } else { 70 }) };
                         paint_line(
                             format_bytes(size_val),
                             label_rect.min + Vec2::new(0.0, 14.0),
@@ -2324,15 +2415,16 @@ impl QuotaApp {
 
         let mut clicked_node: Option<(u32, bool)> = None;
         let mut hover_summary: Option<String> = None;
+        let mut hovered_protected = false;
         if let Some(tile_idx) = hovered_tile_idx {
             let tile = &self.cached_tiles[tile_idx];
             let nid = tile.node_id;
             let report_ref = self.report.as_ref().unwrap();
             let node = &report_ref.nodes[nid as usize];
             let rel = report_ref.node_rel_path(nid);
-            let cat = if let Some(reason) = (nid != 0)
-                .then(|| self.protected_tiles.get(&nid).copied().flatten())
-                .flatten()
+            let protection = protected_node_reason(report_ref, nid);
+            hovered_protected = protection.is_some();
+            let cat = if let Some(reason) = protection
             {
                 reason
             } else if node.is_dir {
@@ -2461,7 +2553,9 @@ impl QuotaApp {
             let hint_text = hover_summary
                 .as_deref()
                 .unwrap_or("Click tile to select · Scroll to zoom · Drag to pan · Double-click folder");
-            let hint_fg = if hover_summary.is_some() {
+            let hint_fg = if hovered_protected {
+                PROTECTED_TEXT
+            } else if hover_summary.is_some() {
                 Color32::from_rgb(228, 228, 228)
             } else {
                 Color32::from_rgb(150, 150, 150)
@@ -2904,6 +2998,7 @@ impl eframe::App for QuotaApp {
                         .dup_report
                         .as_ref()
                         .is_some_and(|d| !d.groups.is_empty());
+                    let has_cleanup = !self.busy && self.cleanup_result.is_some();
                     egui::popup_below_widget(
                         ui,
                         export_popup_id,
@@ -2933,6 +3028,15 @@ impl eframe::App for QuotaApp {
                                 .clicked()
                             {
                                 export_action = Some(ExportAction::DuplicatesJson);
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                            ui.separator();
+                            if ui.add_enabled(has_cleanup, egui::Button::new("Cleanup as CSV")).clicked() {
+                                export_action = Some(ExportAction::CleanupCsv);
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                            if ui.add_enabled(has_cleanup, egui::Button::new("Cleanup as JSON")).clicked() {
+                                export_action = Some(ExportAction::CleanupJson);
                                 ui.memory_mut(|m| m.close_popup());
                             }
                         },
@@ -3119,7 +3223,7 @@ impl eframe::App for QuotaApp {
                         });
                         (format!("{prefix}Files: {}  ·  Folders: {}  ·  Total: {}{}  ·  Scan: {} ms  ·  {}",
                             report.total_files, report.total_dirs, format_bytes(report.total_bytes),
-                            wasted, report.duration_ms, active_text), Color32::from_rgb(180, 180, 180))
+                            wasted, report.duration_ms, active_text), system_text_color(report, self.active_node.unwrap_or(self.zoom_node_id), Color32::from_rgb(180, 180, 180)))
                     } else {
                         ("Idle — choose a drive or folder to start scanning.".to_string(), Color32::from_rgb(115, 115, 115))
                     };
@@ -3353,7 +3457,9 @@ impl eframe::App for QuotaApp {
                                                 } else {
                                                     ui.allocate_exact_size(Vec2::new(26.0, ROW_HEIGHT), Sense::hover());
                                                 }
-                                                let label_color = if is_hit || is_active {
+                                                let label_color = if protected_node_reason(report_ref, nid).is_some() {
+                                                    PROTECTED_TEXT
+                                                } else if is_hit || is_active {
                                                     Color32::WHITE
                                                 } else if searching {
                                                     Color32::from_rgb(135, 135, 135)
@@ -3579,7 +3685,7 @@ impl eframe::App for QuotaApp {
                                                     egui::RichText::new(rel)
                                                         .monospace()
                                                         .size(12.0)
-                                                        .color(Color32::from_rgb(212, 212, 212)),
+                                                        .color(system_text_color(report_ref, fid, Color32::from_rgb(212, 212, 212))),
                                                 )
                                                 .truncate()
                                                 .sense(Sense::click()),
@@ -3641,7 +3747,11 @@ impl eframe::App for QuotaApp {
                             Self::draw_hline(&mut work_ui, Color32::from_rgb(24, 24, 24));
                             if let Some(result) = &self.cleanup_result {
                                 let report = self.report.as_ref().unwrap();
-                                work_ui.horizontal(|ui| {
+                                work_ui.allocate_ui_with_layout(
+                                    Vec2::new(work_ui.available_width(), 26.0),
+                                    egui::Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                    ui.set_min_height(26.0);
                                     ui.add_space(16.0);
                                     ui.label(egui::RichText::new(format!(
                                         "{} candidates · {} potential space · {} unreadable",
@@ -3684,7 +3794,7 @@ impl eframe::App for QuotaApp {
                                             let response = Self::label_with_trailing(ui,
                                                 egui::RichText::new(&row.reason).size(11.5).color(Color32::from_rgb(140, 140, 140)),
                                                 egui::FontId::proportional(11.5),
-                                                egui::Label::new(egui::RichText::new(report.node_rel_path(id)).monospace().size(12.0).color(Color32::from_rgb(212, 212, 212))).truncate().sense(Sense::click()),
+                                                egui::Label::new(egui::RichText::new(report.node_rel_path(id)).monospace().size(12.0).color(system_text_color(report, id, Color32::from_rgb(212, 212, 212)))).truncate().sense(Sense::click()),
                                             );
                                             response.context_menu(|ui| {
                                                 let full = report.node_path(id);
@@ -3779,7 +3889,7 @@ impl eframe::App for QuotaApp {
                                                             egui::RichText::new(rel)
                                                                 .monospace()
                                                                 .size(11.5)
-                                                                .color(Color32::from_rgb(180, 180, 180)),
+                                                                .color(system_text_color(report_ref, nid, Color32::from_rgb(180, 180, 180))),
                                                         )
                                                         .truncate()
                                                         .sense(Sense::click()),
@@ -3891,7 +4001,7 @@ impl eframe::App for QuotaApp {
                     ui.label(
                         egui::RichText::new(heading)
                             .size(16.0)
-                            .color(Color32::WHITE)
+                            .color(if pending.protected_warnings.is_empty() { Color32::WHITE } else { PROTECTED_TEXT })
                             .strong(),
                     );
                     ui.add_space(8.0);
@@ -3927,7 +4037,7 @@ impl eframe::App for QuotaApp {
                                 egui::RichText::new(format!("• {path}  [{reason}]"))
                                     .monospace()
                                     .size(11.0)
-                                    .color(Color32::from_rgb(180, 180, 180)),
+                                    .color(PROTECTED_TEXT),
                             );
                         }
                     }
@@ -4044,4 +4154,46 @@ fn paint_gradient_rect(
     ];
     mesh.indices = vec![0, 1, 3, 0, 3, 2, 2, 3, 5, 2, 5, 4];
     painter.add(egui::Shape::mesh(mesh));
+}
+
+#[cfg(test)]
+mod cleanup_export_tests {
+    use super::*;
+
+    #[test]
+    fn exports_cleanup_candidates_and_selection() -> Result<(), String> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("quota-cleanup-export-{stamp}"));
+        std::fs::create_dir_all(&root).map_err(|err| err.to_string())?;
+        let result = (|| -> Result<(), String> {
+            std::fs::write(root.join("logs, test.log"), b"log").map_err(|err| err.to_string())?;
+            std::fs::write(root.join("=SUM.log"), b"abc").map_err(|err| err.to_string())?;
+            let report = scan_path(&root, &ScanCounters::new());
+            let mut cleanup = find_cleanup_candidates(
+                &report, CleanupKind::Logs, 0, 1, &AtomicBool::new(false),
+            ).unwrap();
+            assert_eq!(cleanup.rows.len(), 2);
+            let id = cleanup.rows.iter().find(|row| report.node_name(row.id) == "logs, test.log").unwrap().id;
+            cleanup.rows.iter_mut().find(|row| row.id == id).unwrap().reason = "Log, \"review\"".into();
+            let selected = HashSet::from([id]);
+            let csv = root.join("cleanup.csv");
+            let json = root.join("cleanup.json");
+            assert_eq!(write_cleanup_export(&csv, &report, &cleanup, CleanupKind::Logs, &selected, false, false)?, 2);
+            assert_eq!(write_cleanup_export(&json, &report, &cleanup, CleanupKind::Logs, &selected, true, true)?, 2);
+            let csv_text = std::fs::read_to_string(csv).map_err(|err| err.to_string())?;
+            let json_text = std::fs::read_to_string(json).map_err(|err| err.to_string())?;
+            assert!(csv_text.contains("\"logs, test.log\""));
+            assert!(csv_text.contains("'=SUM.log"));
+            assert!(csv_text.contains("\"Log, \"\"review\"\"\",true,false"));
+            assert!(json_text.contains("\"candidate_count\": 2"));
+            assert!(json_text.contains("\"potential_bytes\": 6"));
+            assert!(json_text.contains("\"stale\": true"));
+            assert!(json_text.contains("\"selected\":true"));
+            assert!(json_text.contains("\"path\":\"=SUM.log\""));
+            Ok(())
+        })();
+        std::fs::remove_dir_all(root).map_err(|err| err.to_string())?;
+        result
+    }
 }

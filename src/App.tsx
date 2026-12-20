@@ -12,7 +12,7 @@ import {
   formatBytes,
   generatePreviewVolume,
   getNodeRelPath,
-  isProtectedSystemPath,
+  getProtectedNodeReason,
   pruneNodesFromReport,
   readDirectoryHandle,
   readDroppedItems,
@@ -142,6 +142,11 @@ function csvEscape(val: string | number): string {
     return `"${s.replace(/"/g, '""')}"`;
   }
   return s;
+}
+
+function cleanupCsvCell(value: string | number | boolean): string {
+  const text = String(value);
+  return csvEscape(/^[=+@\-\t\r\n]/.test(text) ? "'" + text : text);
 }
 
 function triggerDownload(blob: Blob, filename: string) {
@@ -315,6 +320,7 @@ export default function App() {
   const applyNewReport = useCallback(
     (next: ScanReport, sourceLabel: string, preview = false) => {
       setReport(next);
+      setCleanupResult(null);
       setIsPreview(preview);
       setZoomNodeId(0);
       setCam({ zoom: 1, panX: 0, panY: 0 });
@@ -551,9 +557,8 @@ export default function App() {
   const protectedNodeMap = useMemo(() => {
     const map = new Map<number, string | null>();
     if (!report) return map;
-    for (let i = 1; i < report.nodes.length; i++) {
-      const rel = getNodeRelPath(report.nodes, i);
-      const reason = isProtectedSystemPath(rel);
+    for (let i = 0; i < report.nodes.length; i++) {
+      const reason = getProtectedNodeReason(report, i);
       if (reason) map.set(i, reason);
     }
     return map;
@@ -624,8 +629,8 @@ export default function App() {
       const bh = Math.max(0, tile.h - seam * 2);
       if (bw < 0.5 || bh < 0.5) continue;
 
-      const isProtected = tile.nodeId !== 0 && protectedNodeMap.has(tile.nodeId);
-      const baseColor = isProtected ? PROTECTED_COLOR : tile.color;
+      const isProtected = protectedNodeMap.has(tile.nodeId);
+      const baseColor = isProtected ? darkenHex(PROTECTED_COLOR, 0.45) : tile.color;
       const fillColor = tile.isAggregate ? darkenHex(baseColor, 0.74) : baseColor;
 
       ctx.save();
@@ -675,6 +680,7 @@ export default function App() {
       if (innerW >= 28 && innerH >= 16) {
         const node = report.nodes[tile.nodeId];
         if (node) {
+          if (isProtected) ctx.globalAlpha = 1;
           const nameLine = tile.isAggregate
             ? `${node.name} (+${tile.hiddenCount} items)`
             : node.name;
@@ -683,12 +689,12 @@ export default function App() {
           if (innerH >= 30) {
             const fittedName = fitCanvasText(ctx, nameLine, innerW);
             if (fittedName) {
-              ctx.fillStyle = '#ffffff';
+              ctx.fillStyle = isProtected ? '#ff7373' : '#ffffff';
               ctx.fillText(fittedName, vx1 + 6, vy1 + 15);
 
               const fittedSize = fitCanvasText(ctx, sizeStr, innerW);
               if (fittedSize) {
-                ctx.fillStyle = 'rgba(255,255,255,0.78)';
+                ctx.fillStyle = isProtected ? '#ff7373' : 'rgba(255,255,255,0.78)';
                 ctx.fillText(fittedSize, vx1 + 6, vy1 + 29);
               }
             }
@@ -697,7 +703,7 @@ export default function App() {
               fitCanvasText(ctx, `${nameLine} (${sizeStr})`, innerW) ||
               fitCanvasText(ctx, nameLine, innerW);
             if (fitted) {
-              ctx.fillStyle = '#ffffff';
+              ctx.fillStyle = isProtected ? '#ff7373' : '#ffffff';
               ctx.fillText(fitted, vx1 + 6, vy1 + 14);
             }
           }
@@ -1026,6 +1032,7 @@ export default function App() {
         const updated = deletedIds.size > 0 ? pruneNodesFromReport(report, deletedIds) : report;
         setIsBusy(false);
         setReport(updated);
+        setCleanupResult(null);
         setSelectedIds(new Set());
         setActiveNodeId(null);
         if (!updated.nodes[zoomNodeId]) {
@@ -1044,6 +1051,7 @@ export default function App() {
       const idSet = new Set(ids);
       const updated = pruneNodesFromReport(report, idSet);
       setReport(updated);
+      setCleanupResult(null);
       setSelectedIds(new Set());
       setActiveNodeId(null);
       if (!updated.nodes[zoomNodeId]) {
@@ -1076,10 +1084,47 @@ export default function App() {
   }, []);
 
   const handleExport = useCallback(
-    (kind: 'treemap-csv' | 'treemap-json' | 'dups-csv' | 'dups-json') => {
+    (kind: 'treemap-csv' | 'treemap-json' | 'dups-csv' | 'dups-json' | 'cleanup-csv' | 'cleanup-json') => {
       if (!report) return;
       setExportMenuOpen(false);
       const nodes = report.nodes;
+
+      if (kind === 'cleanup-csv' || kind === 'cleanup-json') {
+        if (!cleanupResult || cleanupGen !== reportGen) return;
+        const category = CLEANUP_KINDS.find((entry) => entry.id === cleanupKind)?.label ?? cleanupKind;
+        const items = cleanupResult.rows.flatMap((row) => {
+          const node = nodes[row.id];
+          if (!node || node.parent === null) return [];
+          return [{
+            path: getNodeRelPath(nodes, row.id),
+            type: node.isDir ? 'dir' : 'file',
+            size_bytes: node.size,
+            size_human: formatBytes(node.size),
+            reason: row.reason,
+            selected: selectedIds.has(row.id),
+          }];
+        });
+        const root = report.rootName;
+        const filename = kind === 'cleanup-json' ? 'quota_cleanup.json' : 'quota_cleanup.csv';
+        if (kind === 'cleanup-json') {
+          const payload = {
+            root, category, candidate_count: items.length,
+            potential_bytes: items.reduce((sum, item) => sum + item.size_bytes, 0),
+            unreadable: cleanupResult.unreadable, stale: false, items,
+          };
+          triggerDownload(new Blob([JSON.stringify(payload, null, 2) + '\n'], { type: 'application/json;charset=utf-8' }), filename);
+        } else {
+          const lines = ['root,category,path,type,size_bytes,size_human,reason,selected,stale'];
+          for (const item of items) {
+            lines.push([root, category, item.path, item.type, item.size_bytes, item.size_human,
+              item.reason, item.selected, false].map(cleanupCsvCell).join(','));
+          }
+          triggerDownload(new Blob([lines.join('\n') + '\n'], { type: 'text/csv;charset=utf-8' }), filename);
+        }
+        setLogs((prev) => [...prev.slice(-80), 'Exported ' + items.length + ' cleanup candidates to ' + filename]);
+        return;
+      }
+
       const zoomNode = nodes[zoomNodeId] ?? nodes[0];
       const zoomTotal = Math.max(1, zoomNode?.size ?? 1);
 
@@ -1215,7 +1260,7 @@ export default function App() {
         ]);
       }
     },
-    [activeDuplicates.duplicates, activeDuplicates.totalWastedBytes, extFilter, report, searchResult, zoomNodeId]
+    [activeDuplicates.duplicates, activeDuplicates.totalWastedBytes, cleanupGen, cleanupKind, cleanupResult, extFilter, report, reportGen, searchResult, selectedIds, zoomNodeId]
   );
 
   const visibleTreeRows = useMemo(() => {
@@ -1643,6 +1688,23 @@ export default function App() {
                   >
                     Duplicates as JSON
                   </button>
+                  <div className="my-1 border-t border-neutral-800" />
+                  <button
+                    type="button"
+                    disabled={!cleanupResult || cleanupGen !== reportGen || isBusy}
+                    onClick={() => handleExport('cleanup-csv')}
+                    className="w-full text-left px-3 py-1.5 text-neutral-200 hover:bg-neutral-900 hover:text-white disabled:text-neutral-600 disabled:hover:bg-transparent cursor-pointer disabled:cursor-default"
+                  >
+                    Cleanup as CSV
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!cleanupResult || cleanupGen !== reportGen || isBusy}
+                    onClick={() => handleExport('cleanup-json')}
+                    className="w-full text-left px-3 py-1.5 text-neutral-200 hover:bg-neutral-900 hover:text-white disabled:text-neutral-600 disabled:hover:bg-transparent cursor-pointer disabled:cursor-default"
+                  >
+                    Cleanup as JSON
+                  </button>
                 </div>
               )}
             </div>
@@ -1791,12 +1853,12 @@ export default function App() {
                 <span className="shrink-0 leading-4">Scan: {report.durationMs} ms</span>
                 <span aria-hidden="true" className="text-neutral-600 leading-4">·</span>
                 {activeNode ? (
-                  <span className="text-white leading-4 truncate min-w-0 max-w-full lg:max-w-[30vw]">
+                  <span className={`leading-4 truncate min-w-0 max-w-full lg:max-w-[30vw] ${protectedNodeMap.has(activeNode.id) ? "text-red-400" : "text-white"}`}>
                     Selected: {getNodeRelPath(report.nodes, activeNode.id) || activeNode.name} (
                     {formatBytes(activeNode.size)})
                   </span>
                 ) : (
-                  <span className="text-neutral-300 leading-4 truncate min-w-0 max-w-full lg:max-w-[30vw]">
+                  <span className={`leading-4 truncate min-w-0 max-w-full lg:max-w-[30vw] ${protectedNodeMap.has(zoomNodeId) ? "text-red-400" : "text-neutral-300"}`}>
                     View: {getNodeRelPath(report.nodes, zoomNodeId) || report.rootName}
                   </span>
                 )}
@@ -2045,7 +2107,9 @@ export default function App() {
                                   : node.name
                               }
                               className={`text-left text-xs truncate cursor-pointer ${
-                                isHit || isActive
+                                protectedNodeMap.has(id)
+                                  ? "text-red-400 font-medium"
+                                  : isHit || isActive
                                   ? 'text-white font-medium'
                                   : searchResult.query
                                     ? 'text-neutral-500'
@@ -2197,7 +2261,7 @@ export default function App() {
                 </div>
 
                 <div className="px-3 py-1.5 border-t border-neutral-900 flex flex-col gap-1 text-[11px] font-code text-neutral-400 shrink-0">
-                  <span className="block truncate whitespace-nowrap text-neutral-200 min-w-0 h-4 leading-4">
+                  <span className={`block truncate whitespace-nowrap min-w-0 h-4 leading-4 ${hoveredNode && protectedNodeMap.has(hoveredNode.id) ? "text-red-400" : "text-neutral-200"}`}>
                     {hoveredNode && hoveredTile
                       ? (() => {
                           const rel = getNodeRelPath(report.nodes, hoveredNode.id) || hoveredNode.name;
@@ -2392,7 +2456,7 @@ export default function App() {
                           <span className="font-code text-xs text-white w-16 sm:w-20 shrink-0 text-right tabular-nums">
                             {formatBytes(node.size)}
                           </span>
-                          <span className="font-code text-xs text-neutral-200 truncate">
+                          <span className={`font-code text-xs truncate ${protectedNodeMap.has(fid) ? "text-red-400" : "text-neutral-200"}`}>
                             {rel}
                           </span>
                         </div>
@@ -2490,7 +2554,7 @@ export default function App() {
                           for (const row of cleanupResult.rows) next.add(row.id);
                           setSelectedIds(next);
                         }}
-                        className="text-neutral-300 hover:text-white disabled:text-neutral-700 cursor-pointer"
+                        className="h-6 inline-flex items-center justify-center leading-none font-sans text-xs px-2 text-neutral-300 hover:text-white disabled:text-neutral-700 cursor-pointer"
                       >
                         Select All
                       </button>
@@ -2542,7 +2606,7 @@ export default function App() {
                               <span className="font-code text-xs text-white w-16 sm:w-20 shrink-0 text-right tabular-nums">
                                 {formatBytes(node.size)}
                               </span>
-                              <span className="font-code text-xs text-neutral-200 truncate">
+                              <span className={`font-code text-xs truncate ${protectedNodeMap.has(row.id) ? "text-red-400" : "text-neutral-200"}`}>
                                 {rel}
                               </span>
                             </div>
@@ -2617,7 +2681,7 @@ export default function App() {
                                   />
                                 </svg>
                               </span>
-                              <span className="font-code text-xs text-neutral-300 truncate">
+                              <span className={`font-code text-xs truncate ${protectedNodeMap.has(nid) ? "text-red-400" : "text-neutral-300"}`}>
                                 {rel}
                               </span>
                             </div>
@@ -2759,7 +2823,7 @@ export default function App() {
           if (!n) continue;
           total += n.size;
           const rel = getNodeRelPath(report.nodes, id) || n.name;
-          const reason = isProtectedSystemPath(rel);
+          const reason = getProtectedNodeReason(report, id);
           if (reason) warnings.push({ id, rel, reason });
         }
         const safeIds = pendingDeleteIds.filter((id) => !warnings.some((w) => w.id === id));
@@ -2767,7 +2831,7 @@ export default function App() {
           <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
             <div className="w-full max-w-md bg-black border border-white p-5 space-y-4">
               <div className="space-y-1">
-                <h2 className="text-sm font-medium text-white uppercase tracking-[0.08em]">
+                <h2 className={`text-sm font-medium uppercase tracking-[0.08em] ${warnings.length > 0 ? "text-red-400" : "text-white"}`}>
                   {warnings.length > 0 ? 'SYSTEM FILE WARNING' : 'Confirm Deletion'}
                 </h2>
                 <p className="font-code text-xs text-neutral-300 tabular-nums">
@@ -2781,7 +2845,7 @@ export default function App() {
                   <p className="text-xs text-white">
                     Protected OS directories/files detected:
                   </p>
-                  <div className="max-h-28 overflow-y-auto space-y-1 font-code text-[11px] text-neutral-400">
+                  <div className="max-h-28 overflow-y-auto space-y-1 font-code text-[11px] text-red-400">
                     {warnings.map((w) => (
                       <div key={w.id} className="truncate">
                         {w.rel} [{w.reason}]

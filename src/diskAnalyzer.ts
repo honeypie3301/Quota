@@ -26,11 +26,15 @@ export interface ExtensionStat {
   totalBytes: number;
 }
 
-export type CleanupKind = 'suggestions' | 'developer' | 'old' | 'similar' | 'empty';
+export type CleanupKind = 'suggestions' | 'developer' | 'old' | 'similar' | 'empty' | 'downloads' | 'backups' | 'caches' | 'logs';
 
 export const CLEANUP_KINDS: ReadonlyArray<{ id: CleanupKind; label: string }> = [
   { id: 'suggestions', label: 'Cleanup suggestions' },
   { id: 'developer', label: 'Developer cleanup' },
+  { id: 'downloads', label: 'Downloads & installers' },
+  { id: 'backups', label: 'Backups & archives' },
+  { id: 'caches', label: 'App & game caches' },
+  { id: 'logs', label: 'Logs & reports' },
   { id: 'old', label: 'Old files' },
   { id: 'similar', label: 'Similar filenames' },
   { id: 'empty', label: 'Empty folders' },
@@ -142,13 +146,19 @@ export function isProtectedSystemPath(relPath: string): string | null {
     ['\\windows\\syswow64', 'Windows SysWOW64 directory'],
     ['\\windows\\winsxs', 'Windows WinSxS component store'],
     ['\\windows\\boot', 'Windows Boot files'],
+    ['\\windows\\servicing', 'Windows Servicing store'],
+    ['\\windows\\softwaredistribution', 'Windows Update files'],
     ['\\program files\\windowsapps', 'WindowsApps system directory'],
     ['\\system volume information', 'System Volume Information'],
     ['\\$recycle.bin', 'System Recycle Bin folder'],
     ['\\boot\\bcd', 'Boot Configuration Data'],
   ];
+  const top = norm.replace(/^[a-z]:\\/, '').replace(/^\\+/, '').split('\\')[0];
+  if (['windows', 'boot', 'efi', 'recovery', 'system volume information', '$recycle.bin', '$extend', '$winreagent', 'config.msi'].includes(top)) {
+    return 'Protected Windows system directory';
+  }
   for (const [seg, reason] of protectedSegs) {
-    if (withSlash.includes(seg)) return reason;
+    if (withSlash === seg || withSlash.endsWith(seg) || withSlash.includes(seg + '\\')) return reason;
   }
   const base = norm.split('\\').pop() || '';
   if (
@@ -158,14 +168,19 @@ export function isProtectedSystemPath(relPath: string): string | null {
     base === 'bootmgr' ||
     base === 'bootnxt' ||
     base === 'ntldr' ||
-    base === '$mft'
+    ['$mft', '$mftmirr', '$logfile', '$bitmap', '$boot', '$badclus', '$secure', '$upcase', '$volume', '$attrdef', '$extend', 'dumpstack.log.tmp', 'dumpstack.log'].includes(base)
   ) {
     return 'Critical Windows system file';
   }
-  if (norm === 'windows' || norm === 'program files') {
+  if (['windows', 'program files', 'program files (x86)', 'programdata'].includes(norm.replace(/^[a-z]:\\/, ''))) {
     return 'Windows system directory';
   }
   return null;
+}
+
+export function getProtectedNodeReason(report: ScanReport, id: number): string | null {
+  const rel = getNodeRelPath(report.nodes, id);
+  return isProtectedSystemPath(rel) || isProtectedSystemPath(report.rootName + '/' + rel);
 }
 
 export function computeExtensionStats(nodes: FsNode[], fileIds: number[]): ExtensionStat[] {
@@ -795,6 +810,7 @@ export function generatePreviewVolume(variant = 0): {
         { relPath: 'Users/Dev/Projects/quota/target/release/quota.exe', size: Math.round(12.8 * MB), hashHint: 'prj_q_01' },
         { relPath: 'Users/Dev/Projects/quota/target/release/deps/libegui.rlib', size: Math.round(1.4 * GB), hashHint: '1122aabbccddeeff' },
         { relPath: 'Users/Dev/Projects/quota/target/debug/quota.pdb', size: Math.round(3.1 * GB), hashHint: '2233445566778899' },
+        { relPath: 'Users/Dev/Projects/quota/Cargo.toml', size: 1024, hashHint: 'prj_q_manifest' },
         { relPath: 'Users/Dev/Projects/quota/src/gui.rs', size: Math.round(160 * KB), hashHint: 'prj_q_src1' },
         { relPath: 'Users/Dev/Projects/quota/src/treemap.rs', size: Math.round(28 * KB), hashHint: 'prj_q_src2' },
         { relPath: 'Users/Dev/Projects/quota/src/scanner.rs', size: Math.round(85 * KB), hashHint: 'prj_q_src3' },
@@ -802,6 +818,7 @@ export function generatePreviewVolume(variant = 0): {
         { relPath: 'Users/Dev/Projects/render-engine/assets/hdr_sky_8k.psd', size: Math.round(2.8 * GB), hashHint: '3344556677889900' },
         { relPath: 'Users/Dev/Projects/render-engine/assets/renders_pack.zip', size: Math.round(4.6 * GB), hashHint: '445566778899aabb' },
         { relPath: 'Users/Dev/Projects/render-engine/build/shader_cache.wasm', size: Math.round(640 * MB), hashHint: 'prj_re_01' },
+        { relPath: 'Users/Dev/Projects/render-engine/CMakeLists.txt', size: 1024, hashHint: 'prj_re_manifest' },
         { relPath: 'Users/Dev/Projects/render-engine/src/pipeline.cpp', size: Math.round(420 * KB), hashHint: 'prj_re_02' },
 
         // Pictures / Audio / Docs
@@ -852,7 +869,11 @@ export function generatePreviewVolume(variant = 0): {
       ],
     },
   ];
-  return volumes[variant % volumes.length];
+  const volume = volumes[variant % volumes.length];
+  const now = Date.now();
+  return { ...volume, files: volume.files.map((file, index) => ({
+    ...file, lastModifiedMs: now - (index % 7 + 1) * 90 * 86_400_000,
+  })) };
 }
 
 function hasNamedChild(nodes: FsNode[], dirId: number, names: string[]): boolean {
@@ -866,7 +887,7 @@ function hasNamedChild(nodes: FsNode[], dirId: number, names: string[]): boolean
   });
 }
 
-function isCleanupAllowed(relPath: string): boolean {
+function isCleanupAllowed(relPath: string, allowInstallCache = false): boolean {
   if (isProtectedSystemPath(relPath)) return false;
   const parts = relPath.split(/[\\/]+/).filter(Boolean);
   const blocked = new Set([
@@ -880,7 +901,21 @@ function isCleanupAllowed(relPath: string): boolean {
     '.svn',
     '.hg',
   ]);
-  return !parts.some((p) => blocked.has(p.toLowerCase()));
+  return !parts.some((p) => {
+    const name = p.toLowerCase();
+    return blocked.has(name) && !(allowInstallCache && ["program files", "program files (x86)"].includes(name));
+  });
+}
+
+function ancestorNamed(nodes: FsNode[], id: number, name: string): boolean {
+  let current: number | null = id;
+  while (current !== null) {
+    const node: FsNode | undefined = nodes[current];
+    if (!node) break;
+    if (node.name.toLowerCase() === name.toLowerCase()) return true;
+    current = node.parent;
+  }
+  return false;
 }
 
 function numberedCopyBase(name: string): string | null {
@@ -908,13 +943,14 @@ export function findCleanupCandidates(
   const cutoffMs = Date.now() - Math.max(1, minDays) * 86_400_000;
   const rows: CleanupRow[] = [];
   let bytes = 0;
+  let unreadable = 0;
 
   if (kind === 'empty') {
     for (let id = 1; id < nodes.length; id++) {
       const n = nodes[id];
       if (!n || !n.isDir || n.children.length > 0) continue;
       const rel = getNodeRelPath(nodes, id);
-      if (!isCleanupAllowed(rel)) continue;
+      if (!isCleanupAllowed(report.rootName + "/" + rel) || isProtectedSystemPath(rel)) continue;
       rows.push({ id, reason: 'Empty folder' });
     }
     return { rows, bytes: 0, unreadable: 0 };
@@ -926,7 +962,7 @@ export function findCleanupCandidates(
       const n = nodes[fid];
       if (!n || n.parent === null || n.size < minBytes) continue;
       const rel = getNodeRelPath(nodes, fid);
-      if (!isCleanupAllowed(rel)) continue;
+      if (!isCleanupAllowed(report.rootName + "/" + rel) || isProtectedSystemPath(rel)) continue;
       const lowerName = n.name.toLowerCase();
       const base = numberedCopyBase(n.name) ?? lowerName;
       const key = `${n.parent}:${base}`;
@@ -952,19 +988,18 @@ export function findCleanupCandidates(
       const n = nodes[fid];
       if (!n || n.parent === null || n.size < minBytes) continue;
       const rel = getNodeRelPath(nodes, fid);
-      if (!isCleanupAllowed(rel)) continue;
+      if (!isCleanupAllowed(report.rootName + "/" + rel) || isProtectedSystemPath(rel)) continue;
       const mtime = n.lastModifiedMs;
       if (mtime !== undefined) {
         if (mtime > cutoffMs) continue;
         const ageDays = Math.floor((Date.now() - mtime) / 86_400_000);
         rows.push({ id: fid, reason: `Last modified ${ageDays}d ago` });
         bytes += n.size;
-      } else if (n.ext === 'tmp' || n.ext === 'dmp' || n.ext === 'iso' || n.ext === 'log' || n.ext === 'zip' || n.ext === '7z') {
-        rows.push({ id: fid, reason: `Older than ${minDays}d (preview estimate)` });
-        bytes += n.size;
+      } else {
+        unreadable++;
       }
     }
-    return { rows, bytes, unreadable: 0 };
+    return { rows, bytes, unreadable };
   }
 
   const covered = new Set<number>();
@@ -981,7 +1016,9 @@ export function findCleanupCandidates(
     const n = nodes[id];
     if (!n || n.parent === null || isCovered(id)) continue;
     const rel = getNodeRelPath(nodes, id);
-    if (!isCleanupAllowed(rel)) continue;
+    const steamCache = kind === "caches" && n.isDir && nodes[n.parent]?.name.toLowerCase() === "steamapps"
+      && ancestorNamed(nodes, n.parent, "Steam") && ["shadercache", "downloading"].includes(n.name.toLowerCase());
+    if (!isCleanupAllowed(report.rootName + "/" + rel, steamCache) || isProtectedSystemPath(rel)) continue;
     if (n.size < minBytes) continue;
     const name = n.name.toLowerCase();
     const parentName = nodes[n.parent]?.name.toLowerCase() ?? '';
@@ -997,10 +1034,27 @@ export function findCleanupCandidates(
         reason = 'Gradle project cache';
       } else if (name === 'caches' && parentName === '.gradle') reason = 'Gradle dependency cache';
       else if (name === 'target' && hasNamedChild(nodes, n.parent, ['cargo.toml'])) reason = 'Rust build artifacts';
-      else if (name === 'target' && rel.toLowerCase().includes('projects\\quota\\target')) reason = 'Rust build artifacts';
+      else if (name === 'target' && hasNamedChild(nodes, n.parent, ['pom.xml'])) reason = 'Maven build output';
+      else if (['dist', '.turbo', '.nuxt', '.svelte-kit'].includes(name) && hasNamedChild(nodes, n.parent, ['package.json'])) reason = 'JavaScript build output';
+      else if (name === '_cacache' && ['.npm', 'npm-cache'].includes(parentName)) reason = 'npm package cache';
+      else if (name === 'cache' && parentName === 'registry' && ancestorNamed(nodes, n.parent, '.cargo')) reason = 'Cargo package cache';
+      else if (['build', 'cmake-build-debug', 'cmake-build-release'].includes(name) && hasNamedChild(nodes, n.parent, ['cmakelists.txt'])) reason = 'CMake build output';
       else if (name === 'build' && hasNamedChild(nodes, n.parent, ['build.gradle', 'build.gradle.kts'])) reason = 'Gradle build artifacts';
       else if (name === '.next' && hasNamedChild(nodes, n.parent, ['package.json'])) reason = 'Next.js build output';
       else if (name === '__pycache__' || name === '.pytest_cache' || name === '.mypy_cache' || name === '.ruff_cache') reason = 'Python cache';
+    } else if (kind === 'downloads') {
+      if (!n.isDir && ancestorNamed(nodes, n.parent, 'Downloads')) reason = 'Downloaded file; review before deleting';
+    } else if (kind === 'backups') {
+      if (!n.isDir && ['bak', 'backup', 'old', 'orig', 'bkp'].includes(n.ext)) reason = 'Backup or older copy; review';
+      else if (!n.isDir && ['zip', '7z', 'rar', 'tar', 'gz', 'iso', 'img'].includes(n.ext)) reason = 'Archive or disk image; review';
+    } else if (kind === 'caches') {
+      if (n.isDir && ['cache', 'code cache', 'gpucache', 'shadercache', 'dawncache', 'grshadercache', 'd3dscache'].includes(name)
+          && (ancestorNamed(nodes, n.parent, 'AppData') || ancestorNamed(nodes, n.parent, 'steamapps'))) reason = 'Application or game cache';
+      else if (n.isDir && name === 'downloading' && parentName === 'steamapps') reason = 'Steam download staging; review';
+      else if (n.isDir && name === 'webcache' && ancestorNamed(nodes, n.parent, 'AppData')) reason = 'Application web cache';
+    } else if (kind === 'logs') {
+      if (!n.isDir && (['log', 'dmp', 'mdmp', 'etl'].includes(n.ext) ||
+          (['logs', 'crashreports', 'crash-reports'].includes(parentName) && ['txt', 'json', 'gz'].includes(n.ext)))) reason = 'Log or diagnostic report; review';
     } else {
       if (n.isDir) {
         if ((name === 'cache' || name === 'code cache' || name === 'gpucache') && (parentName === 'default' || parentName === 'profile 1' || parentName === 'electron' || parentName === 'discord')) {
@@ -1014,7 +1068,7 @@ export function findCleanupCandidates(
         if (n.ext === 'dmp' || n.ext === 'mdmp') reason = 'Crash dump';
         else if (n.ext === 'tmp' || n.ext === 'temp') reason = 'Temporary file';
         else if (
-          rel.toLowerCase().includes('downloads') &&
+          ancestorNamed(nodes, n.parent, 'Downloads') &&
           (n.ext === 'msi' || n.ext === 'msix' || (n.ext === 'exe' && (name.includes('setup') || name.includes('install'))))
         ) {
           reason = 'Downloaded installer';

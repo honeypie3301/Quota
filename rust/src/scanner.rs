@@ -146,11 +146,16 @@ pub enum CleanupKind {
     OldFiles,
     SimilarNames,
     EmptyFolders,
+    Downloads,
+    Backups,
+    Caches,
+    Logs,
 }
 
 impl CleanupKind {
-    pub const ALL: [Self; 5] = [
-        Self::Suggestions, Self::Developer, Self::OldFiles, Self::SimilarNames, Self::EmptyFolders,
+    pub const ALL: [Self; 9] = [
+        Self::Suggestions, Self::Developer, Self::Downloads, Self::Backups, Self::Caches, Self::Logs,
+        Self::OldFiles, Self::SimilarNames, Self::EmptyFolders,
     ];
 
     pub fn label(self) -> &'static str {
@@ -160,6 +165,10 @@ impl CleanupKind {
             Self::OldFiles => "Old files",
             Self::SimilarNames => "Similar filenames",
             Self::EmptyFolders => "Empty folders",
+            Self::Downloads => "Downloads & installers",
+            Self::Backups => "Backups & archives",
+            Self::Caches => "App & game caches",
+            Self::Logs => "Logs & reports",
         }
     }
 }
@@ -176,11 +185,18 @@ pub struct CleanupResult {
 }
 
 fn cleanup_allowed(path: &Path) -> bool {
+    cleanup_allowed_with_install_cache(path, false)
+}
+
+fn cleanup_allowed_with_install_cache(path: &Path, allow_install_cache: bool) -> bool {
     if is_protected_system_path(path).is_some() {
         return false;
     }
     !path.components().any(|part| {
         let name = part.as_os_str().to_string_lossy();
+        if allow_install_cache && (name.eq_ignore_ascii_case("program files") || name.eq_ignore_ascii_case("program files (x86)")) {
+            return false;
+        }
         ["windows", "program files", "program files (x86)", "programdata", "$recycle.bin",
             "system volume information", ".git", ".svn", ".hg"].iter()
             .any(|protected| name.eq_ignore_ascii_case(protected))
@@ -191,6 +207,16 @@ fn has_named_child(report: &ScanReport, id: u32, names: &[&str]) -> bool {
     report.node_children(id).iter().any(|&child| {
         names.iter().any(|name| report.node_name(child).eq_ignore_ascii_case(name))
     })
+}
+
+fn ancestor_named(report: &ScanReport, mut id: u32, name: &str) -> bool {
+    while let Some(node) = report.nodes.get(id as usize) {
+        if report.node_name(id).eq_ignore_ascii_case(name) {
+            return true;
+        }
+        id = node.parent;
+    }
+    false
 }
 
 fn cleanup_reason(report: &ScanReport, id: u32, kind: CleanupKind) -> Option<&'static str> {
@@ -207,11 +233,50 @@ fn cleanup_reason(report: &ScanReport, id: u32, kind: CleanupKind) -> Option<&'s
             ".gradle" if has_named_child(report, node.parent, &["gradlew", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"]) => Some("Gradle project cache"),
             "caches" if parent == ".gradle" => Some("Gradle dependency cache"),
             "target" if has_named_child(report, node.parent, &["Cargo.toml"]) => Some("Rust build artifacts"),
+            "target" if has_named_child(report, node.parent, &["pom.xml"]) => Some("Maven build output"),
+            "dist" | ".turbo" | ".nuxt" | ".svelte-kit" if has_named_child(report, node.parent, &["package.json"]) => Some("JavaScript build output"),
+            "_cacache" if parent == ".npm" || parent == "npm-cache" => Some("npm package cache"),
+            "cache" if parent == "registry" && ancestor_named(report, node.parent, ".cargo") => Some("Cargo package cache"),
+            "build" | "cmake-build-debug" | "cmake-build-release" if has_named_child(report, node.parent, &["CMakeLists.txt"]) => Some("CMake build output"),
             "build" if has_named_child(report, node.parent, &["build.gradle", "build.gradle.kts"]) => Some("Gradle build artifacts"),
             ".next" if has_named_child(report, node.parent, &["package.json"]) => Some("Next.js build output"),
             "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" => Some("Python cache"),
             _ => None,
         };
+    }
+    let ext = report.node_ext(id).to_ascii_lowercase();
+    match kind {
+        CleanupKind::Downloads => {
+            return (!node.is_dir && ancestor_named(report, node.parent, "Downloads"))
+                .then_some("Downloaded file; review before deleting");
+        }
+        CleanupKind::Backups => {
+            return if node.is_dir { None } else if matches!(ext.as_str(),
+                "bak" | "backup" | "old" | "orig" | "bkp") {
+                Some("Backup or older copy; review")
+            } else if matches!(ext.as_str(), "zip" | "7z" | "rar" | "tar" | "gz" | "iso" | "img") {
+                Some("Archive or disk image; review")
+            } else { None };
+        }
+        CleanupKind::Caches => {
+            if !node.is_dir { return None; }
+            return if matches!(name.as_str(), "cache" | "code cache" | "gpucache" | "shadercache" | "dawncache" | "grshadercache" | "d3dscache")
+                && (ancestor_named(report, node.parent, "AppData") || ancestor_named(report, node.parent, "steamapps")) {
+                Some("Application or game cache")
+            } else if name == "downloading" && parent == "steamapps" {
+                Some("Steam download staging; review")
+            } else if name == "webcache" && ancestor_named(report, node.parent, "AppData") {
+                Some("Application web cache")
+            } else { None };
+        }
+        CleanupKind::Logs => {
+            return if !node.is_dir && (matches!(ext.as_str(), "log" | "dmp" | "mdmp" | "etl")
+                || (matches!(parent.as_str(), "logs" | "crashreports" | "crash-reports")
+                    && matches!(ext.as_str(), "txt" | "json" | "gz"))) {
+                Some("Log or diagnostic report; review")
+            } else { None };
+        }
+        _ => {}
     }
     if node.is_dir {
         return match name.as_str() {
@@ -221,11 +286,10 @@ fn cleanup_reason(report: &ScanReport, id: u32, kind: CleanupKind) -> Option<&'s
             _ => None,
         };
     }
-    let ext = report.node_ext(id);
     if ["tmp", "temp", "dmp", "mdmp"].iter().any(|e| ext.eq_ignore_ascii_case(e)) {
         return Some(if ext.eq_ignore_ascii_case("dmp") || ext.eq_ignore_ascii_case("mdmp") { "Crash dump" } else { "Temporary file" });
     }
-    if parent == "downloads" && (ext.eq_ignore_ascii_case("msi") || ext.eq_ignore_ascii_case("msix")
+    if ancestor_named(report, node.parent, "Downloads") && (ext.eq_ignore_ascii_case("msi") || ext.eq_ignore_ascii_case("msix")
         || (ext.eq_ignore_ascii_case("exe") && (name.contains("setup") || name.contains("install")))) {
         return Some("Downloaded installer");
     }
@@ -277,7 +341,7 @@ pub fn find_cleanup_candidates(
     let mut rows = Vec::new();
     let mut unreadable = 0;
     match kind {
-        CleanupKind::Suggestions | CleanupKind::Developer => {
+        CleanupKind::Suggestions | CleanupKind::Developer | CleanupKind::Downloads | CleanupKind::Backups | CleanupKind::Caches | CleanupKind::Logs => {
             // A selected directory includes its descendants, so never list both.
             let mut stack = Vec::new();
             stack.extend_from_slice(report.node_children(0));
@@ -286,7 +350,12 @@ pub fn find_cleanup_candidates(
                 let node = &report.nodes[id as usize];
                 if node.parent == NO_PARENT || node.size < min_bytes { continue; }
                 if let Some(reason) = cleanup_reason(report, id, kind) {
-                    if cleanup_allowed(&report.node_path(id)) {
+                    let steam_cache = kind == CleanupKind::Caches
+                        && node.is_dir
+                        && report.node_name(node.parent).eq_ignore_ascii_case("steamapps")
+                        && ancestor_named(report, node.parent, "Steam")
+                        && ["shadercache", "downloading"].iter().any(|name| report.node_name(id).eq_ignore_ascii_case(name));
+                    if cleanup_allowed_with_install_cache(&report.node_path(id), steam_cache) {
                         rows.push(CleanupRow { id, reason: reason.into() });
                         continue;
                     }
@@ -445,19 +514,33 @@ pub fn is_protected_system_path(path: &Path) -> Option<&'static str> {
         return Some("Drive root directory");
     }
 
+    let rooted = trimmed.trim_start_matches('\\');
+    let drive_relative = rooted.split_once(":\\").map_or(rooted, |(_, tail)| tail);
+    let top = drive_relative.split('\\').next().unwrap_or("");
+    if matches!(drive_relative, "program files" | "program files (x86)" | "programdata") {
+        return Some("Windows application directory");
+    }
+    if matches!(top, "windows" | "boot" | "efi" | "recovery" | "system volume information" | "$recycle.bin" | "$extend" | "$winreagent" | "config.msi") {
+        return Some("Protected Windows system directory");
+    }
+
     let protected_segments = [
         ("\\windows\\system32", "Windows System32 directory"),
         ("\\windows\\syswow64", "Windows SysWOW64 directory"),
         ("\\windows\\winsxs", "Windows WinSxS component store"),
         ("\\windows\\boot", "Windows Boot files"),
         ("\\windows\\servicing", "Windows Servicing store"),
+        ("\\windows\\softwaredistribution", "Windows Update files"),
         ("\\program files\\windowsapps", "WindowsApps system directory"),
         ("\\system volume information", "System Volume Information"),
         ("\\$recycle.bin", "System Recycle Bin folder"),
         ("\\boot\\bcd", "Boot Configuration Data"),
     ];
     for (seg, reason) in protected_segments {
-        if trimmed.contains(seg) {
+        if trimmed.match_indices(seg).any(|(start, _)| {
+            let end = start + seg.len();
+            end == trimmed.len() || trimmed.as_bytes()[end] == b'\\'
+        }) {
             return Some(reason);
         }
     }
@@ -472,7 +555,9 @@ pub fn is_protected_system_path(path: &Path) -> Option<&'static str> {
                 | "bootmgr"
                 | "bootnxt"
                 | "ntldr"
-                | "$mft"
+                | "$mft" | "$mftmirr" | "$logfile" | "$bitmap" | "$boot" | "$badclus"
+                | "$secure" | "$upcase" | "$volume" | "$attrdef" | "$extend"
+                | "dumpstack.log.tmp" | "dumpstack.log"
         ) {
             return Some("Critical Windows system file");
         }
@@ -4156,11 +4241,22 @@ mod cleanup_tests {
         fs::create_dir_all(root.join("project/target/nested"))?;
         fs::create_dir_all(root.join("project/node_modules"))?;
         fs::create_dir_all(root.join("Downloads"))?;
+        fs::create_dir_all(root.join("Users/Example/AppData/Local/Browser/Cache"))?;
+        fs::create_dir_all(root.join("project/dist"))?;
+        fs::create_dir_all(root.join("Program Files (x86)/Steam/steamapps/shadercache"))?;
+        fs::create_dir_all(root.join("Program Files (x86)/Steam/steamapps/common/Game"))?;
         fs::create_dir_all(root.join("empty"))?;
         fs::create_dir_all(root.join("not-empty"))?;
         fs::create_dir_all(root.join("Windows"))?;
         let result = (|| -> std::io::Result<()> {
             fs::write(root.join("project/Cargo.toml"), b"project")?;
+            fs::write(root.join("project/package.json"), b"{}")?;
+            fs::write(root.join("project/dist/bundle.js"), b"generated")?;
+            fs::write(root.join("Users/Example/AppData/Local/Browser/Cache/cache.bin"), b"cache")?;
+            fs::write(root.join("backup.bak"), b"backup")?;
+            fs::write(root.join("application.log"), b"log")?;
+            fs::write(root.join("Program Files (x86)/Steam/steamapps/shadercache/cache.bin"), b"shader")?;
+            fs::write(root.join("Program Files (x86)/Steam/steamapps/common/Game/game.bin"), b"game")?;
             fs::write(root.join("project/target/nested/output.bin"), b"data")?;
             fs::write(root.join("project/node_modules/library.js"), b"data")?;
             fs::write(root.join("Downloads/setup.exe"), b"installer")?;
@@ -4177,10 +4273,19 @@ mod cleanup_tests {
             let names = |result: &CleanupResult| result.rows.iter().map(|row| report.node_name(row.id)).collect::<Vec<_>>();
             assert_eq!(names(&find(CleanupKind::Suggestions)), vec!["setup.exe"]);
             let dev = find(CleanupKind::Developer);
-            assert_eq!(dev.rows.len(), 2);
+            assert_eq!(dev.rows.len(), 3);
             assert!(names(&dev).contains(&"target"));
             assert!(names(&dev).contains(&"node_modules"));
-            assert_eq!(dev.bytes, 8);
+            assert_eq!(dev.bytes, 17);
+            assert!(names(&dev).contains(&"dist"));
+            assert_eq!(find(CleanupKind::Downloads).rows.len(), 4);
+            assert_eq!(names(&find(CleanupKind::Backups)), vec!["backup.bak"]);
+            assert_eq!(names(&find(CleanupKind::Caches)), vec!["shadercache", "Cache"]);
+            assert_eq!(names(&find(CleanupKind::Logs)), vec!["application.log"]);
+            assert!(is_protected_system_path(Path::new(r"C:\Windows\System32\kernel32.dll")).is_some());
+            assert!(is_protected_system_path(Path::new(r"C:\Windows\explorer.exe")).is_some());
+            assert!(is_protected_system_path(Path::new(r"C:\DumpStack.log.tmp")).is_some());
+            assert!(is_protected_system_path(Path::new(r"C:\Users\Example\WindowsProject\docs.txt")).is_none());
             assert_eq!(names(&find(CleanupKind::OldFiles)), vec!["old.txt"]);
             assert_eq!(names(&find(CleanupKind::SimilarNames)), vec!["report (2).pdf"]);
             let empty = find(CleanupKind::EmptyFolders);
