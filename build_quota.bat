@@ -255,6 +255,16 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/icon.ico");
+        res.set_manifest(
+            r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
+  <asmv3:application>
+    <asmv3:windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+    </asmv3:windowsSettings>
+  </asmv3:application>
+</assembly>"#,
+        );
         res.compile().expect("Failed to compile Windows icon resource");
     }
 }
@@ -6849,7 +6859,7 @@ impl QuotaApp {
     }
 
     fn configure_fonts(ctx: &egui::Context) -> bool {
-        let mut fonts = FontDefinitions::empty();
+        let mut fonts = FontDefinitions::default();
         let mut has_serif = false;
         let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
         for name in ["times.ttf", "georgia.ttf"] {
@@ -6862,7 +6872,7 @@ impl QuotaApp {
                     .families
                     .entry(FontFamily::Name("EditorialSerif".into()))
                     .or_default()
-                    .push("editorial_serif".to_owned());
+                    .insert(0, "editorial_serif".to_owned());
                 has_serif = true;
                 break;
             }
@@ -6877,7 +6887,7 @@ impl QuotaApp {
                     .families
                     .entry(FontFamily::Proportional)
                     .or_default()
-                    .push("ui_sans".to_owned());
+                    .insert(0, "ui_sans".to_owned());
                 break;
             }
         }
@@ -6891,7 +6901,7 @@ impl QuotaApp {
                     .families
                     .entry(FontFamily::Monospace)
                     .or_default()
-                    .push("ui_mono".to_owned());
+                    .insert(0, "ui_mono".to_owned());
                 break;
             }
         }

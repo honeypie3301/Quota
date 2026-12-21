@@ -1100,7 +1100,7 @@ impl QuotaApp {
     }
 
     fn configure_fonts(ctx: &egui::Context) -> bool {
-        let mut fonts = FontDefinitions::empty();
+        let mut fonts = FontDefinitions::default();
         let mut has_serif = false;
         let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
         for name in ["times.ttf", "georgia.ttf"] {
@@ -1113,7 +1113,7 @@ impl QuotaApp {
                     .families
                     .entry(FontFamily::Name("EditorialSerif".into()))
                     .or_default()
-                    .push("editorial_serif".to_owned());
+                    .insert(0, "editorial_serif".to_owned());
                 has_serif = true;
                 break;
             }
@@ -1128,7 +1128,7 @@ impl QuotaApp {
                     .families
                     .entry(FontFamily::Proportional)
                     .or_default()
-                    .push("ui_sans".to_owned());
+                    .insert(0, "ui_sans".to_owned());
                 break;
             }
         }
@@ -1142,7 +1142,7 @@ impl QuotaApp {
                     .families
                     .entry(FontFamily::Monospace)
                     .or_default()
-                    .push("ui_mono".to_owned());
+                    .insert(0, "ui_mono".to_owned());
                 break;
             }
         }
