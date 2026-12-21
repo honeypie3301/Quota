@@ -1,7 +1,9 @@
 // Constant reminder: ALWAYS regenerate and sync build_quota.bat and rust/build_quota.bat whenever any file in rust/ changes.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronDown, ChevronUp, FolderOpen, Search, X } from 'lucide-react';
 import buildBatRaw from '../build_quota.bat?raw';
+import { SharpCheckbox, SharpSelect } from './components/Controls';
 import {
   CLEANUP_KINDS,
   PREVIEW_DRIVES,
@@ -1326,7 +1328,7 @@ export default function App() {
 
   return (
     <div
-      className="relative min-h-dvh md:h-dvh w-full bg-black text-neutral-100 flex flex-col md:overflow-hidden"
+      className="relative min-h-dvh md:h-dvh w-full bg-black text-white p-0 md:p-2 flex flex-col overflow-x-hidden md:overflow-hidden"
       onDragOver={(e) => {
         e.preventDefault();
         setIsDragging(true);
@@ -1350,25 +1352,36 @@ export default function App() {
           isDragging ? 'border-white' : 'border-neutral-800'
         }`}
       >
+        {isDragging && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 z-50 bg-black/85 border border-white flex flex-col items-center justify-center gap-2 text-white"
+          >
+            <FolderOpen className="w-6 h-6" strokeWidth={1.5} />
+            <span className="font-mono text-xs tracking-wide uppercase">Drop folder to scan</span>
+          </div>
+        )}
         <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-3 sm:px-5 py-2 border-b border-neutral-800 shrink-0">
           <div className="flex items-center gap-3 shrink-0">
             <span className="font-editorial text-2xl leading-none tracking-[-0.02em] text-white whitespace-nowrap shrink-0">
               Quota
             </span>
-            <button
-              type="button"
-              onClick={handleDownloadBat}
-              className="h-8 inline-flex items-center leading-none text-[11px] text-neutral-400 hover:text-white transition-colors duration-150 px-1.5 cursor-pointer whitespace-nowrap shrink-0"
-            >
-              Download .bat
-            </button>
-            <button
-              type="button"
-              onClick={() => setView('landing')}
-              className="h-8 inline-flex items-center leading-none text-[11px] text-neutral-500 hover:text-white transition-colors duration-150 px-1.5 cursor-pointer whitespace-nowrap shrink-0"
-            >
-              Website
-            </button>
+            <div className="flex items-center gap-3 border-l border-neutral-800 pl-3">
+              <button
+                type="button"
+                onClick={handleDownloadBat}
+                className="h-8 inline-flex items-center leading-none text-[11px] text-neutral-400 hover:text-white transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                Download .bat
+              </button>
+              <button
+                type="button"
+                onClick={() => setView('landing')}
+                className="h-8 inline-flex items-center leading-none text-[11px] text-neutral-400 hover:text-white transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                Website
+              </button>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -1601,39 +1614,20 @@ export default function App() {
                     />
                   </label>
 
-                  <label
-                    title="Watch for new file changes after a scan. Use Rescan to pick up changes made while live scanning was off."
-                    className="flex items-center gap-2 pt-0.5 text-xs text-neutral-300 cursor-pointer select-none"
-                  >
-                    <span className="relative inline-flex items-center justify-center h-3.5 w-3.5 shrink-0">
-                      <input
-                        type="checkbox"
-                        checked={liveScan}
-                        onChange={(e) => {
-                          setLiveScan(e.target.checked);
-                          setLogs((prev) => [
-                            ...prev.slice(-80),
-                            `Live scanning ${e.target.checked ? 'enabled' : 'disabled'} (native watcher runs in quota.exe)`,
-                          ]);
-                        }}
-                        className="peer appearance-none h-3.5 w-3.5 border border-neutral-600 bg-black checked:border-white hover:border-neutral-300 cursor-pointer"
-                      />
-                      <svg
-                        viewBox="0 0 12 12"
-                        fill="none"
-                        aria-hidden="true"
-                        className="pointer-events-none absolute h-2.5 w-2.5 text-white opacity-0 peer-checked:opacity-100"
-                      >
-                        <path
-                          d="M2 6.2L4.7 8.9L10 3.2"
-                          stroke="currentColor"
-                          strokeWidth="1.6"
-                          strokeLinecap="square"
-                        />
-                      </svg>
-                    </span>
-                    <span>Live scanning</span>
-                  </label>
+                  <div className="pt-0.5">
+                    <SharpCheckbox
+                      checked={liveScan}
+                      label="Live scanning"
+                      title="Watch for new file changes after a scan. Use Rescan to pick up changes made while live scanning was off."
+                      onChange={(next) => {
+                        setLiveScan(next);
+                        setLogs((prev) => [
+                          ...prev.slice(-80),
+                          `Live scanning ${next ? 'enabled' : 'disabled'} (native watcher runs in quota.exe)`,
+                        ]);
+                      }}
+                    />
+                  </div>
                 </div>
               )}
             </div>
@@ -1922,13 +1916,46 @@ export default function App() {
 
         <div className="flex-1 min-h-[480px] md:min-h-0 md:overflow-hidden flex flex-col">
           {!report ? (
-            <div className="flex-1 min-h-[360px] md:min-h-0 px-6 flex flex-col items-center justify-center text-center">
-              <p className="text-sm text-neutral-300">
-                Drop any folder or drive directory here to analyze disk usage.
-              </p>
-              <p className="text-xs text-neutral-500 mt-2">
-                Click Browse Folder to inspect local storage, or Download .bat to build quota.exe.
-              </p>
+            <div className="relative flex-1 min-h-[360px] md:min-h-0 px-6 flex flex-col items-center justify-center text-center overflow-hidden">
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 bg-quota-pattern opacity-60"
+              />
+              <div className="relative z-10 flex flex-col items-center">
+                <p className="font-editorial text-2xl sm:text-3xl tracking-[-0.02em] text-white">
+                  Drop a folder to analyze
+                </p>
+                <p className="text-xs text-neutral-400 mt-2 max-w-md">
+                  Inspect local disk usage with an interactive treemap, duplicate finder, and cleanup review.
+                </p>
+                <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={handleBrowseFolder}
+                    className="h-8 inline-flex items-center justify-center leading-none px-3.5 bg-white text-black text-xs font-medium hover:opacity-90 disabled:opacity-50 transition-opacity cursor-pointer whitespace-nowrap"
+                  >
+                    Browse Folder
+                  </button>
+                  {PREVIEW_DRIVES[0] && (
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => void handleLoadPreviewDrive(PREVIEW_DRIVES[0].variant)}
+                      className="h-8 inline-flex items-center justify-center leading-none px-3 text-xs border border-neutral-800 text-neutral-300 hover:border-white hover:text-white disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap tabular-nums"
+                    >
+                      Load {PREVIEW_DRIVES[0].root} Preview
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleDownloadBat}
+                    className="h-8 inline-flex items-center justify-center leading-none px-2.5 text-xs text-neutral-400 hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    Download .bat
+                  </button>
+                </div>
+              </div>
             </div>
           ) : tab === 'treemap' ? (
             <div
@@ -1943,19 +1970,15 @@ export default function App() {
               >
                 <div className="sticky top-0 z-10 bg-black px-3 py-1.5 border-b border-neutral-900 shrink-0">
                   <div className="group relative flex items-center h-[30px] w-full bg-black hover:bg-[#0A0A0A] border border-neutral-800 hover:border-neutral-600 focus-within:border-white focus-within:bg-black transition-colors duration-150">
-                    <svg
-                      viewBox="0 0 16 16"
-                      fill="none"
+                    <Search
                       aria-hidden="true"
+                      strokeWidth={1.6}
                       className={`pointer-events-none ml-2.5 h-3.5 w-3.5 shrink-0 transition-colors duration-150 ${
                         searchFilter
                           ? 'text-neutral-200'
                           : 'text-neutral-500 group-hover:text-neutral-400 group-focus-within:text-white'
                       }`}
-                    >
-                      <circle cx="7" cy="7" r="4.5" stroke="currentColor" strokeWidth="1.3" />
-                      <path d="M10.5 10.5L13.5 13.5" stroke="currentColor" strokeWidth="1.3" strokeLinecap="square" />
-                    </svg>
+                    />
                     <input
                       type="text"
                       value={searchFilter}
@@ -1971,9 +1994,7 @@ export default function App() {
                         aria-label="Clear search"
                         className="h-full w-7 inline-flex items-center justify-center text-neutral-500 hover:text-white hover:bg-neutral-900 transition-colors duration-150 cursor-pointer shrink-0"
                       >
-                        <svg viewBox="0 0 12 12" fill="none" aria-hidden="true" className="h-2.5 w-2.5">
-                          <path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="square" />
-                        </svg>
+                        <X className="h-3 w-3" strokeWidth={1.6} aria-hidden="true" />
                       </button>
                     )}
                   </div>
@@ -2036,9 +2057,9 @@ export default function App() {
                             setActiveNodeId(id);
                             setContextMenu({ x: e.clientX, y: e.clientY, nodeId: id });
                           }}
-                          className={`flex items-center justify-between gap-2 px-3 sm:px-4 py-1.5 transition-colors duration-100 ${
+                          className={`cv-row flex items-center justify-between gap-2 px-3 sm:px-4 py-1.5 transition-colors duration-100 ${
                             isActive
-                              ? 'bg-neutral-900 border-l-2 border-l-white'
+                              ? 'bg-neutral-900 text-white'
                               : 'hover:bg-neutral-950'
                           }`}
                         >
@@ -2047,31 +2068,14 @@ export default function App() {
                             style={{ paddingLeft: `${Math.min(depth * 12, 72)}px` }}
                           >
                             {node.parent !== null ? (
-                              <span className="relative inline-flex items-center justify-center h-3.5 w-3.5 shrink-0">
-                                <input
-                                  type="checkbox"
-                                  checked={isSelected}
-                                  onChange={() => {
-                                    toggleSelectId(id);
-                                    setActiveNodeId(id);
-                                  }}
-                                  aria-label={`Select ${node.name}`}
-                                  className="peer appearance-none h-3.5 w-3.5 border border-neutral-600 bg-black checked:border-white hover:border-neutral-300 cursor-pointer"
-                                />
-                                <svg
-                                  viewBox="0 0 12 12"
-                                  fill="none"
-                                  aria-hidden="true"
-                                  className="pointer-events-none absolute h-2.5 w-2.5 text-white opacity-0 peer-checked:opacity-100"
-                                >
-                                  <path
-                                    d="M2 6.2L4.7 8.9L10 3.2"
-                                    stroke="currentColor"
-                                    strokeWidth="1.6"
-                                    strokeLinecap="square"
-                                  />
-                                </svg>
-                              </span>
+                              <SharpCheckbox
+                                checked={isSelected}
+                                ariaLabel={`Select ${node.name}`}
+                                onChange={() => {
+                                  toggleSelectId(id);
+                                  setActiveNodeId(id);
+                                }}
+                              />
                             ) : (
                               <span className="w-3.5 shrink-0" />
                             )}
@@ -2134,19 +2138,27 @@ export default function App() {
 
               <div
                 role="separator"
+                tabIndex={0}
                 aria-orientation="vertical"
                 aria-label="Resize directory tree and treemap"
                 onPointerDown={(e) => {
                   e.preventDefault();
                   setIsResizingSplit(true);
                 }}
-                className={`hidden md:flex items-center justify-center w-1.5 shrink-0 cursor-col-resize group transition-colors duration-100 ${
-                  isResizingSplit ? 'bg-white' : 'bg-neutral-900 hover:bg-neutral-700'
-                }`}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowLeft') {
+                    e.preventDefault();
+                    setSplitRatio((prev) => Math.max(0.18, Number((prev - 0.02).toFixed(4))));
+                  } else if (e.key === 'ArrowRight') {
+                    e.preventDefault();
+                    setSplitRatio((prev) => Math.min(0.75, Number((prev + 0.02).toFixed(4))));
+                  }
+                }}
+                className="hidden md:flex w-[5px] shrink-0 -mx-[2px] z-10 cursor-col-resize items-center justify-center group hover:bg-neutral-800/70 transition-colors"
               >
                 <div
-                  className={`w-px h-full ${
-                    isResizingSplit ? 'bg-white' : 'bg-neutral-800 group-hover:bg-white'
+                  className={`w-px h-full transition-colors ${
+                    isResizingSplit ? 'bg-white' : 'bg-neutral-800 group-hover:bg-neutral-500'
                   }`}
                 />
               </div>
@@ -2362,19 +2374,15 @@ export default function App() {
                   Filter path:
                 </span>
                 <div className="group relative flex items-center flex-1 min-w-0 max-w-xs h-[30px] bg-black hover:bg-[#0A0A0A] border border-neutral-800 hover:border-neutral-600 focus-within:border-white focus-within:bg-black transition-colors duration-150">
-                  <svg
-                    viewBox="0 0 16 16"
-                    fill="none"
+                  <Search
                     aria-hidden="true"
+                    strokeWidth={1.6}
                     className={`pointer-events-none ml-2.5 h-3.5 w-3.5 shrink-0 transition-colors duration-150 ${
                       searchFilter
                         ? 'text-neutral-200'
                         : 'text-neutral-500 group-hover:text-neutral-400 group-focus-within:text-white'
                     }`}
-                  >
-                    <circle cx="7" cy="7" r="4.5" stroke="currentColor" strokeWidth="1.3" />
-                    <path d="M10.5 10.5L13.5 13.5" stroke="currentColor" strokeWidth="1.3" strokeLinecap="square" />
-                  </svg>
+                  />
                   <input
                     type="text"
                     value={searchFilter}
@@ -2390,9 +2398,7 @@ export default function App() {
                       aria-label="Clear filter"
                       className="h-full w-7 inline-flex items-center justify-center text-neutral-500 hover:text-white hover:bg-neutral-900 transition-colors duration-150 cursor-pointer shrink-0"
                     >
-                      <svg viewBox="0 0 12 12" fill="none" aria-hidden="true" className="h-2.5 w-2.5">
-                        <path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="square" />
-                      </svg>
+                      <X className="h-3 w-3" strokeWidth={1.6} aria-hidden="true" />
                     </button>
                   )}
                 </div>
@@ -2422,37 +2428,23 @@ export default function App() {
                     const rel = getNodeRelPath(report.nodes, fid);
                     const checked = selectedIds.has(fid);
                     return (
-                      <label
+                      <div
                         key={fid}
+                        onClick={() => toggleSelectId(fid)}
                         onContextMenu={(e) => {
                           e.preventDefault();
                           setActiveNodeId(fid);
                           setContextMenu({ x: e.clientX, y: e.clientY, nodeId: fid });
                         }}
-                        className="flex items-center justify-between gap-3 sm:gap-4 px-3 sm:px-5 py-2 hover:bg-neutral-950 transition-colors duration-100 cursor-pointer"
+                        className="cv-row flex items-center justify-between gap-3 sm:gap-4 px-3 sm:px-5 py-2 hover:bg-neutral-950 transition-colors duration-100 cursor-pointer"
                       >
                         <div className="flex items-center gap-3 sm:gap-4 min-w-0">
-                          <span className="relative inline-flex items-center justify-center h-4 w-4 shrink-0">
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() => toggleSelectId(fid)}
-                              className="peer appearance-none h-4 w-4 border border-neutral-600 bg-black checked:border-white hover:border-neutral-300 cursor-pointer"
-                            />
-                            <svg
-                              viewBox="0 0 12 12"
-                              fill="none"
-                              aria-hidden="true"
-                              className="pointer-events-none absolute h-2.5 w-2.5 text-white opacity-0 peer-checked:opacity-100"
-                            >
-                              <path
-                                d="M2 6.2L4.7 8.9L10 3.2"
-                                stroke="currentColor"
-                                strokeWidth="1.6"
-                                strokeLinecap="square"
-                              />
-                            </svg>
-                          </span>
+                          <SharpCheckbox
+                            size="md"
+                            checked={checked}
+                            ariaLabel={`Select ${rel}`}
+                            onChange={() => toggleSelectId(fid)}
+                          />
                           <span className="font-code text-xs text-white w-16 sm:w-20 shrink-0 text-right tabular-nums">
                             {formatBytes(node.size)}
                           </span>
@@ -2463,7 +2455,7 @@ export default function App() {
                         <span className="text-xs text-neutral-400 whitespace-nowrap shrink-0 hidden sm:inline">
                           {categoryLabel(node.ext)}
                         </span>
-                      </label>
+                      </div>
                     );
                   })
                 )}
@@ -2472,22 +2464,17 @@ export default function App() {
           ) : tab === 'cleanup' ? (
             <div className="flex-1 min-h-[380px] md:min-h-0 flex flex-col">
               <div className="px-3 sm:px-5 py-1.5 border-b border-neutral-900 flex flex-wrap items-center gap-2.5 shrink-0">
-                <select
+                <SharpSelect<CleanupKind>
+                  size="sm"
                   value={cleanupKind}
                   disabled={isBusy}
-                  onChange={(e) => {
-                    setCleanupKind(e.target.value as CleanupKind);
+                  ariaLabel="Cleanup category"
+                  options={CLEANUP_KINDS.map((k) => ({ value: k.id, label: k.label }))}
+                  onChange={(next) => {
+                    setCleanupKind(next);
                     setCleanupResult(null);
                   }}
-                  aria-label="Cleanup category"
-                  className="h-[30px] px-2.5 bg-black hover:bg-[#0A0A0A] border border-neutral-800 hover:border-neutral-600 focus:border-white text-xs text-white focus:outline-none cursor-pointer transition-colors duration-150"
-                >
-                  {CLEANUP_KINDS.map((k) => (
-                    <option key={k.id} value={k.id}>
-                      {k.label}
-                    </option>
-                  ))}
-                </select>
+                />
 
                 {cleanupKind !== 'empty' && (
                   <label className="inline-flex items-center gap-1.5 text-xs leading-none text-neutral-400">
@@ -2572,37 +2559,23 @@ export default function App() {
                         const rel = getNodeRelPath(report.nodes, row.id);
                         const checked = selectedIds.has(row.id);
                         return (
-                          <label
+                          <div
                             key={row.id}
+                            onClick={() => toggleSelectId(row.id)}
                             onContextMenu={(e) => {
                               e.preventDefault();
                               setActiveNodeId(row.id);
                               setContextMenu({ x: e.clientX, y: e.clientY, nodeId: row.id });
                             }}
-                            className="flex items-center justify-between gap-3 sm:gap-4 px-3 sm:px-5 py-2 hover:bg-neutral-950 transition-colors duration-100 cursor-pointer"
+                            className="cv-row flex items-center justify-between gap-3 sm:gap-4 px-3 sm:px-5 py-2 hover:bg-neutral-950 transition-colors duration-100 cursor-pointer"
                           >
                             <div className="flex items-center gap-3 sm:gap-4 min-w-0">
-                              <span className="relative inline-flex items-center justify-center h-4 w-4 shrink-0">
-                                <input
-                                  type="checkbox"
-                                  checked={checked}
-                                  onChange={() => toggleSelectId(row.id)}
-                                  className="peer appearance-none h-4 w-4 border border-neutral-600 bg-black checked:border-white hover:border-neutral-300 cursor-pointer"
-                                />
-                                <svg
-                                  viewBox="0 0 12 12"
-                                  fill="none"
-                                  aria-hidden="true"
-                                  className="pointer-events-none absolute h-2.5 w-2.5 text-white opacity-0 peer-checked:opacity-100"
-                                >
-                                  <path
-                                    d="M2 6.2L4.7 8.9L10 3.2"
-                                    stroke="currentColor"
-                                    strokeWidth="1.6"
-                                    strokeLinecap="square"
-                                  />
-                                </svg>
-                              </span>
+                              <SharpCheckbox
+                                size="md"
+                                checked={checked}
+                                ariaLabel={`Select ${rel}`}
+                                onChange={() => toggleSelectId(row.id)}
+                              />
                               <span className="font-code text-xs text-white w-16 sm:w-20 shrink-0 text-right tabular-nums">
                                 {formatBytes(node.size)}
                               </span>
@@ -2613,7 +2586,7 @@ export default function App() {
                             <span className="text-xs text-neutral-400 whitespace-nowrap shrink-0 hidden sm:inline">
                               {row.reason}
                             </span>
-                          </label>
+                          </div>
                         );
                       })
                     )}
@@ -2650,37 +2623,22 @@ export default function App() {
                         const rel = getNodeRelPath(report.nodes, nid);
                         const checked = selectedIds.has(nid);
                         return (
-                          <label
+                          <div
                             key={nid}
+                            onClick={() => toggleSelectId(nid)}
                             onContextMenu={(e) => {
                               e.preventDefault();
                               setActiveNodeId(nid);
                               setContextMenu({ x: e.clientX, y: e.clientY, nodeId: nid });
                             }}
-                            className="flex items-center justify-between gap-3 py-1 hover:bg-neutral-950 cursor-pointer"
+                            className="cv-row flex items-center justify-between gap-3 py-1 hover:bg-neutral-950 cursor-pointer"
                           >
                             <div className="flex items-center gap-3 min-w-0">
-                              <span className="relative inline-flex items-center justify-center h-3.5 w-3.5 shrink-0">
-                                <input
-                                  type="checkbox"
-                                  checked={checked}
-                                  onChange={() => toggleSelectId(nid)}
-                                  className="peer appearance-none h-3.5 w-3.5 border border-neutral-600 bg-black checked:border-white hover:border-neutral-300 cursor-pointer"
-                                />
-                                <svg
-                                  viewBox="0 0 12 12"
-                                  fill="none"
-                                  aria-hidden="true"
-                                  className="pointer-events-none absolute h-2.5 w-2.5 text-white opacity-0 peer-checked:opacity-100"
-                                >
-                                  <path
-                                    d="M2 6.2L4.7 8.9L10 3.2"
-                                    stroke="currentColor"
-                                    strokeWidth="1.6"
-                                    strokeLinecap="square"
-                                  />
-                                </svg>
-                              </span>
+                              <SharpCheckbox
+                                checked={checked}
+                                ariaLabel={`Select ${rel}`}
+                                onChange={() => toggleSelectId(nid)}
+                              />
                               <span className={`font-code text-xs truncate ${protectedNodeMap.has(nid) ? "text-red-400" : "text-neutral-300"}`}>
                                 {rel}
                               </span>
@@ -2688,7 +2646,7 @@ export default function App() {
                             <span className="text-[11px] text-neutral-500 shrink-0">
                               {idx === 0 ? 'Original' : 'Duplicate'}
                             </span>
-                          </label>
+                          </div>
                         );
                       })}
                     </div>
@@ -2699,19 +2657,27 @@ export default function App() {
           )}
         </div>
 
-        <footer className="border-t border-neutral-800 px-3 sm:px-5 py-2 bg-black shrink-0">
-          <div className="flex items-center justify-between gap-4">
-            <span className="text-xs text-neutral-400">Summary Log</span>
-            <button
-              type="button"
-              onClick={() => setShowLog((prev) => !prev)}
-              className="text-xs text-neutral-400 hover:text-white transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-white"
-            >
-              {showLog ? 'Hide' : 'Show'}
-            </button>
-          </div>
+        <footer className="border-t border-neutral-800 bg-black px-3 sm:px-4 py-1.5 font-mono text-[11px] text-neutral-500 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowLog((prev) => !prev)}
+            aria-expanded={showLog}
+            className="w-full flex items-center justify-between gap-4 text-left hover:text-neutral-300 transition-colors cursor-pointer"
+          >
+            <span className="truncate tabular-nums">
+              {logs[logs.length - 1] ?? 'Summary Log'}
+            </span>
+            <span className="inline-flex items-center gap-1.5 shrink-0 text-neutral-500">
+              <span>{showLog ? 'Hide Log' : 'Summary Log'}</span>
+              {showLog ? (
+                <ChevronDown className="w-3.5 h-3.5" strokeWidth={1.6} />
+              ) : (
+                <ChevronUp className="w-3.5 h-3.5" strokeWidth={1.6} />
+              )}
+            </span>
+          </button>
           {showLog && (
-            <div className="font-code text-xs text-neutral-300 space-y-0.5 max-h-16 overflow-y-auto tabular-nums mt-1.5">
+            <div className="mt-1.5 pt-1.5 border-t border-neutral-900 font-code text-[11px] text-neutral-300 space-y-0.5 max-h-20 overflow-y-auto tabular-nums">
               {logs.map((entry, idx) => (
                 <div key={`${idx}-${entry}`} className="truncate">
                   {entry}

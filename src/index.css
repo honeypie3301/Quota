@@ -6,6 +6,12 @@
 }
 
 @layer base {
+  *,
+  *::before,
+  *::after {
+    border-radius: 0px;
+  }
+
   :root,
   html,
   body {
@@ -37,7 +43,7 @@
   }
 
   *::-webkit-scrollbar-thumb:hover {
-    background: #525252;
+    background: #404040;
   }
 
   *::-webkit-scrollbar-corner {
@@ -62,6 +68,14 @@
     background-color: #000000;
     color: #ffffff;
   }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible {
+    outline: 1px solid #ffffff;
+    outline-offset: 2px;
+  }
 }
 
 .font-editorial {
@@ -70,6 +84,28 @@
 
 .font-code {
   font-family: var(--font-mono);
+}
+
+.paper-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: #262626 #121212;
+}
+
+.paper-scrollbar::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.paper-scrollbar::-webkit-scrollbar-track {
+  background: #121212;
+}
+
+.paper-scrollbar::-webkit-scrollbar-thumb {
+  background: #262626;
+}
+
+.paper-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: #404040;
 }
 
 .bg-quota-pattern {
@@ -105,7 +141,7 @@
 @keyframes fadeInRise {
   from {
     opacity: 0;
-    transform: translateY(8px);
+    transform: translateY(10px);
   }
   to {
     opacity: 1;
@@ -121,6 +157,16 @@
   animation: fadeInRise 380ms cubic-bezier(0.16, 1, 0.3, 1) 110ms both;
 }
 
+.cv-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 66px;
+}
+
+.cv-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -128,5 +174,13 @@
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
     animation-delay: 0ms !important;
+  }
+}
+
+@media print {
+  .cv-row,
+  .cv-card {
+    content-visibility: visible !important;
+    contain-intrinsic-size: none !important;
   }
 }

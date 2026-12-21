@@ -1,4 +1,4 @@
-name: Sync & Build Windows Release
+name: Sync & Build Windows Artifact
 
 on:
   push:
@@ -63,13 +63,3 @@ jobs:
         with:
           name: quota-windows-x64
           path: release_dist/
-      - name: Publish latest GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: latest
-          name: Quota Latest (Windows x64)
-          prerelease: false
-          make_latest: true
-          files: |
-            release_dist/quota.exe
-            release_dist/build_quota.bat

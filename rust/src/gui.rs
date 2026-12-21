@@ -36,6 +36,7 @@ enum ViewTab {
 enum BtnStyle {
     Primary,
     Outline,
+    OutlineInvert,
     ActiveOutline,
     Ghost,
 }
@@ -199,7 +200,7 @@ fn explorer_log(path: &Path) -> String {
     }
 }
 
-const PROTECTED_TEXT: Color32 = Color32::from_rgb(255, 115, 115);
+const PROTECTED_TEXT: Color32 = Color32::from_rgb(248, 113, 113);
 
 fn protected_node_reason(report: &ScanReport, id: u32) -> Option<&'static str> {
     is_protected_system_path(&report.node_path(id)).filter(|reason| *reason != "Drive root directory")
@@ -1155,7 +1156,7 @@ impl QuotaApp {
         let mut visuals = egui::Visuals::dark();
         let black = Color32::BLACK;
         let thumb = Color32::from_rgb(38, 38, 38);
-        let thumb_hover = Color32::from_rgb(82, 82, 82);
+        let thumb_hover = Color32::from_rgb(64, 64, 64);
 
         visuals.dark_mode = true;
         visuals.panel_fill = black;
@@ -1169,7 +1170,7 @@ impl QuotaApp {
         visuals.window_shadow = egui::epaint::Shadow::NONE;
         visuals.window_rounding = Rounding::ZERO;
         visuals.menu_rounding = Rounding::ZERO;
-        visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(38, 38, 38));
+        visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(64, 64, 64));
         visuals.widgets.noninteractive.bg_fill = black;
         visuals.widgets.noninteractive.weak_bg_fill = black;
         visuals.widgets.noninteractive.bg_stroke =
@@ -1206,6 +1207,7 @@ impl QuotaApp {
             handle_min_length: 24.0_f32,
             bar_inner_margin: 0.0_f32,
             bar_outer_margin: 0.0_f32,
+            foreground_color: false,
             ..Default::default()
         };
         ctx.set_style(style);
@@ -1329,7 +1331,17 @@ impl QuotaApp {
         } else {
             format!("Excluded ({})", self.duplicate_exclusions.len())
         };
-        let button = Self::ui_button(ui, &label, BtnStyle::Outline, !self.busy, 30.0)
+        let button = Self::ui_button(
+            ui,
+            &label,
+            if self.duplicate_exclusions.is_empty() {
+                BtnStyle::Outline
+            } else {
+                BtnStyle::ActiveOutline
+            },
+            !self.busy,
+            32.0,
+        )
             .on_hover_text("Skip these folders and their contents in future duplicate checks");
         let id = ui.make_persistent_id("duplicate_exclusions");
         if button.clicked() {
@@ -1342,8 +1354,9 @@ impl QuotaApp {
             &button,
             egui::PopupCloseBehavior::CloseOnClickOutside,
             |ui| {
-                ui.set_width(310.0);
-                if ui.button("Add Folder…").clicked() {
+                ui.set_width(300.0);
+                ui.spacing_mut().item_spacing = Vec2::new(8.0_f32, 6.0_f32);
+                if Self::ui_button(ui, "Add Folder…", BtnStyle::OutlineInvert, true, 30.0).clicked() {
                     if let Some(path) = rfd::FileDialog::new().pick_folder() {
                         if !self.duplicate_exclusions.contains(&path) {
                             self.duplicate_exclusions.push(path);
@@ -1358,7 +1371,7 @@ impl QuotaApp {
                         for (index, path) in self.duplicate_exclusions.iter().enumerate() {
                             ui.push_id(index, |ui| {
                                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.small_button("Remove").clicked() {
+                                    if Self::ui_button(ui, "Remove", BtnStyle::Ghost, true, 22.0).clicked() {
                                         remove = Some(index);
                                     }
                                     ui.with_layout(
@@ -1763,6 +1776,30 @@ impl QuotaApp {
                         Color32::from_rgb(212, 212, 212)
                     },
                 ),
+                BtnStyle::OutlineInvert => (
+                    if enabled && hovered {
+                        Color32::WHITE
+                    } else {
+                        Color32::BLACK
+                    },
+                    Stroke::new(
+                        1.0_f32,
+                        if !enabled {
+                            Color32::from_rgb(38, 38, 38)
+                        } else if hovered {
+                            Color32::WHITE
+                        } else {
+                            Color32::from_rgb(64, 64, 64)
+                        },
+                    ),
+                    if !enabled {
+                        Color32::from_rgb(82, 82, 82)
+                    } else if hovered {
+                        Color32::BLACK
+                    } else {
+                        Color32::WHITE
+                    },
+                ),
                 BtnStyle::Ghost => (
                     Color32::TRANSPARENT,
                     Stroke::NONE,
@@ -1784,6 +1821,420 @@ impl QuotaApp {
                 rect.center().y - galley.size().y * 0.5_f32 + 1.0_f32,
             );
             ui.painter().galley(text_pos, galley, text_color);
+        }
+        response
+    }
+
+    fn ui_menu_item(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
+        let height = 26.0_f32;
+        let width = ui.available_width().max(152.0_f32);
+        let (rect, response) = ui.allocate_exact_size(
+            Vec2::new(width, height),
+            if enabled {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
+        if ui.is_rect_visible(rect) {
+            let hovered = enabled && response.hovered();
+            if hovered {
+                ui.painter()
+                    .rect_filled(rect, Rounding::ZERO, Color32::from_rgb(23, 23, 23));
+            }
+            let text_color = if !enabled {
+                Color32::from_rgb(82, 82, 82)
+            } else if hovered {
+                Color32::WHITE
+            } else {
+                Color32::from_rgb(229, 229, 229)
+            };
+            let galley = ui.fonts(|f| {
+                f.layout_no_wrap(label.to_owned(), egui::FontId::monospace(12.0_f32), text_color)
+            });
+            let pos = Pos2::new(
+                rect.left() + 12.0_f32,
+                rect.center().y - galley.size().y * 0.5_f32,
+            );
+            ui.painter().galley(pos, galley, text_color);
+        }
+        response
+    }
+
+    fn ui_sharp_select<T: Copy + PartialEq>(
+        ui: &mut egui::Ui,
+        id: egui::Id,
+        value: &mut T,
+        options: &[(T, &str)],
+        enabled: bool,
+    ) -> egui::Response {
+        let font_id = egui::FontId::proportional(12.0_f32);
+        let max_label_w = options
+            .iter()
+            .map(|(_, label)| {
+                ui.fonts(|f| {
+                    f.layout_no_wrap((*label).to_owned(), font_id.clone(), Color32::WHITE)
+                        .size()
+                        .x
+                })
+            })
+            .fold(0.0_f32, f32::max);
+        let width = (max_label_w + 40.0_f32).max(168.0_f32);
+        let height = 30.0_f32;
+        let (rect, mut response) = ui.allocate_exact_size(
+            Vec2::new(width, height),
+            if enabled {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
+        let mut is_open = if enabled {
+            ui.ctx().data_mut(|d| d.get_temp::<bool>(id).unwrap_or(false))
+        } else {
+            ui.ctx().data_mut(|d| d.remove::<bool>(id));
+            false
+        };
+        if enabled && response.clicked() {
+            is_open = !is_open;
+            ui.ctx().data_mut(|d| d.insert_temp(id, is_open));
+        }
+        if enabled && response.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let selected_label = options
+            .iter()
+            .find(|(opt, _)| *opt == *value)
+            .map(|(_, label)| *label)
+            .unwrap_or("");
+        if ui.is_rect_visible(rect) {
+            let hovered = enabled && response.hovered();
+            let fill = if hovered {
+                Color32::from_rgb(10, 10, 10)
+            } else {
+                Color32::BLACK
+            };
+            let border_color = if !enabled {
+                Color32::from_rgb(38, 38, 38)
+            } else if is_open {
+                Color32::WHITE
+            } else if hovered {
+                Color32::from_rgb(82, 82, 82)
+            } else {
+                Color32::from_rgb(38, 38, 38)
+            };
+            ui.painter().rect(
+                rect,
+                Rounding::ZERO,
+                fill,
+                Stroke::new(1.0_f32, border_color),
+            );
+            let text_color = if !enabled {
+                Color32::from_rgb(82, 82, 82)
+            } else {
+                Color32::from_rgb(229, 229, 229)
+            };
+            let galley = ui.fonts(|f| {
+                f.layout_no_wrap(selected_label.to_owned(), font_id.clone(), text_color)
+            });
+            let text_pos = Pos2::new(
+                rect.left() + 10.0_f32,
+                rect.center().y - galley.size().y * 0.5_f32,
+            );
+            ui.painter().galley(text_pos, galley, text_color);
+
+            let chev_center = Pos2::new(rect.right() - 15.0_f32, rect.center().y);
+            let chev_color = if !enabled {
+                Color32::from_rgb(82, 82, 82)
+            } else if is_open || hovered {
+                Color32::WHITE
+            } else {
+                Color32::from_rgb(163, 163, 163)
+            };
+            let chev_stroke = Stroke::new(1.25_f32, chev_color);
+            if is_open {
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(chev_center.x - 4.0_f32, chev_center.y + 2.0_f32),
+                        Pos2::new(chev_center.x, chev_center.y - 2.0_f32),
+                    ],
+                    chev_stroke,
+                );
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(chev_center.x, chev_center.y - 2.0_f32),
+                        Pos2::new(chev_center.x + 4.0_f32, chev_center.y + 2.0_f32),
+                    ],
+                    chev_stroke,
+                );
+            } else {
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(chev_center.x - 4.0_f32, chev_center.y - 2.0_f32),
+                        Pos2::new(chev_center.x, chev_center.y + 2.0_f32),
+                    ],
+                    chev_stroke,
+                );
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(chev_center.x, chev_center.y + 2.0_f32),
+                        Pos2::new(chev_center.x + 4.0_f32, chev_center.y - 2.0_f32),
+                    ],
+                    chev_stroke,
+                );
+            }
+        }
+        if is_open {
+            let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let area_resp = egui::Area::new(id.with("popup"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(Pos2::new(rect.left(), rect.bottom() + 4.0_f32))
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::none()
+                        .fill(Color32::BLACK)
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(64, 64, 64)))
+                        .inner_margin(egui::Margin::symmetric(0.0_f32, 4.0_f32))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::ZERO;
+                            ui.set_min_width(width);
+                            for (opt_val, opt_label) in options {
+                                let selected = *opt_val == *value;
+                                let (row_rect, row_resp) = ui.allocate_exact_size(
+                                    Vec2::new(width, 28.0_f32),
+                                    Sense::click(),
+                                );
+                                let row_hovered = row_resp.hovered();
+                                if row_hovered {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                let row_bg = if selected {
+                                    Color32::from_rgb(23, 23, 23)
+                                } else if row_hovered {
+                                    Color32::from_rgb(10, 10, 10)
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                if row_bg != Color32::TRANSPARENT {
+                                    ui.painter().rect_filled(row_rect, Rounding::ZERO, row_bg);
+                                }
+                                let row_text = if selected || row_hovered {
+                                    Color32::WHITE
+                                } else {
+                                    Color32::from_rgb(212, 212, 212)
+                                };
+                                let galley = ui.fonts(|f| {
+                                    f.layout_no_wrap(
+                                        (*opt_label).to_owned(),
+                                        font_id.clone(),
+                                        row_text,
+                                    )
+                                });
+                                let pos = Pos2::new(
+                                    row_rect.left() + 10.0_f32,
+                                    row_rect.center().y - galley.size().y * 0.5_f32,
+                                );
+                                ui.painter().galley(pos, galley, row_text);
+                                if selected {
+                                    let cx = row_rect.right() - 16.0_f32;
+                                    let cy = row_rect.center().y;
+                                    let chk = Stroke::new(1.25_f32, Color32::WHITE);
+                                    ui.painter().line_segment(
+                                        [
+                                            Pos2::new(cx - 4.0_f32, cy),
+                                            Pos2::new(cx - 1.0_f32, cy + 3.0_f32),
+                                        ],
+                                        chk,
+                                    );
+                                    ui.painter().line_segment(
+                                        [
+                                            Pos2::new(cx - 1.0_f32, cy + 3.0_f32),
+                                            Pos2::new(cx + 4.5_f32, cy - 3.0_f32),
+                                        ],
+                                        chk,
+                                    );
+                                }
+                                if row_resp.clicked() {
+                                    if *value != *opt_val {
+                                        *value = *opt_val;
+                                        response.mark_changed();
+                                    }
+                                    close = true;
+                                }
+                            }
+                        });
+                });
+            let clicked_outside = !response.clicked()
+                && ui.input(|i| {
+                    i.pointer.any_pressed()
+                        && i.pointer
+                            .interact_pos()
+                            .map(|pos| !rect.contains(pos) && !area_resp.response.rect.contains(pos))
+                            .unwrap_or(false)
+                });
+            if close || clicked_outside {
+                ui.ctx().data_mut(|d| d.insert_temp(id, false));
+            }
+        }
+        response
+    }
+
+    fn ui_number_box(
+        ui: &mut egui::Ui,
+        value: &mut u32,
+        range: std::ops::RangeInclusive<u32>,
+        enabled: bool,
+    ) -> egui::Response {
+        let box_size = Vec2::new(80.0_f32, 30.0_f32);
+        let (rect, _) = ui.allocate_exact_size(box_size, Sense::hover());
+        let hovered = enabled && ui.rect_contains_pointer(rect);
+        let bg = if hovered {
+            Color32::from_rgb(10, 10, 10)
+        } else {
+            Color32::BLACK
+        };
+        ui.painter().rect_filled(rect, Rounding::ZERO, bg);
+        let inner_rect = Rect::from_min_max(
+            Pos2::new(rect.left() + 8.0_f32, rect.top() + 1.0_f32),
+            Pos2::new(rect.right() - 6.0_f32, rect.bottom() - 1.0_f32),
+        );
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner_rect)
+                .layout(egui::Layout::left_to_right(Align::Center)),
+        );
+        child.set_clip_rect(inner_rect.intersect(ui.clip_rect()));
+        child.spacing_mut().interact_size = Vec2::new(0.0_f32, 24.0_f32);
+        {
+            let v = child.visuals_mut();
+            v.extreme_bg_color = Color32::TRANSPARENT;
+            v.widgets.inactive.bg_fill = Color32::TRANSPARENT;
+            v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+            v.widgets.inactive.bg_stroke = Stroke::NONE;
+            v.widgets.hovered.bg_fill = Color32::TRANSPARENT;
+            v.widgets.hovered.weak_bg_fill = Color32::TRANSPARENT;
+            v.widgets.hovered.bg_stroke = Stroke::NONE;
+            v.widgets.active.bg_fill = Color32::TRANSPARENT;
+            v.widgets.active.weak_bg_fill = Color32::TRANSPARENT;
+            v.widgets.active.bg_stroke = Stroke::NONE;
+            let text_col = if enabled {
+                Color32::from_rgb(229, 229, 229)
+            } else {
+                Color32::from_rgb(82, 82, 82)
+            };
+            v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, text_col);
+            v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+            v.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+            v.override_text_color = Some(text_col);
+        }
+        child.style_mut().override_font_id = Some(egui::FontId::monospace(12.0_f32));
+        let resp = child.add_enabled(enabled, egui::DragValue::new(value).range(range));
+        let focused = enabled && resp.has_focus();
+        let border_color = if focused {
+            Color32::WHITE
+        } else if hovered || resp.hovered() {
+            Color32::from_rgb(82, 82, 82)
+        } else {
+            Color32::from_rgb(38, 38, 38)
+        };
+        ui.painter()
+            .rect_stroke(rect, Rounding::ZERO, Stroke::new(1.0_f32, border_color));
+        resp
+    }
+
+    fn ui_sharp_checkbox(
+        ui: &mut egui::Ui,
+        checked: &mut bool,
+        label: &str,
+        enabled: bool,
+    ) -> egui::Response {
+        let box_size = 14.0_f32;
+        let font_id = egui::FontId::proportional(12.0_f32);
+        let has_label = !label.is_empty();
+        let galley = if has_label {
+            Some(ui.fonts(|f| {
+                f.layout_no_wrap(
+                    label.to_owned(),
+                    font_id,
+                    if !enabled {
+                        Color32::from_rgb(82, 82, 82)
+                    } else {
+                        Color32::from_rgb(212, 212, 212)
+                    },
+                )
+            }))
+        } else {
+            None
+        };
+        let total_w = if let Some(ref g) = galley {
+            box_size + 8.0_f32 + g.size().x
+        } else {
+            18.0_f32
+        };
+        let height = 20.0_f32;
+        let (rect, mut response) = ui.allocate_exact_size(
+            Vec2::new(total_w, height),
+            if enabled {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
+        if enabled && response.clicked() {
+            *checked = !*checked;
+            response.mark_changed();
+        }
+        if ui.is_rect_visible(rect) {
+            let hovered = enabled && response.hovered();
+            let box_center = Pos2::new(
+                if has_label {
+                    rect.left() + box_size * 0.5_f32
+                } else {
+                    rect.center().x
+                },
+                rect.center().y,
+            );
+            let box_rect = Rect::from_center_size(box_center, Vec2::splat(box_size));
+            let (fill, border_color) = if *checked {
+                if enabled {
+                    (Color32::WHITE, Color32::WHITE)
+                } else {
+                    (Color32::from_rgb(115, 115, 115), Color32::from_rgb(115, 115, 115))
+                }
+            } else if !enabled {
+                (Color32::BLACK, Color32::from_rgb(38, 38, 38))
+            } else if hovered {
+                (Color32::BLACK, Color32::from_rgb(212, 212, 212))
+            } else {
+                (Color32::BLACK, Color32::from_rgb(82, 82, 82))
+            };
+            ui.painter().rect(
+                box_rect,
+                Rounding::ZERO,
+                fill,
+                Stroke::new(1.0_f32, border_color),
+            );
+            if *checked {
+                let p1 = Pos2::new(box_rect.left() + 3.0_f32, box_rect.center().y + 0.2_f32);
+                let p2 = Pos2::new(box_rect.left() + 5.7_f32, box_rect.bottom() - 3.2_f32);
+                let p3 = Pos2::new(box_rect.right() - 2.8_f32, box_rect.top() + 3.4_f32);
+                let tick = Stroke::new(1.8_f32, Color32::BLACK);
+                ui.painter().line_segment([p1, p2], tick);
+                ui.painter().line_segment([p2, p3], tick);
+            }
+            if let Some(g) = galley {
+                let text_color = if !enabled {
+                    Color32::from_rgb(82, 82, 82)
+                } else if hovered || *checked {
+                    Color32::WHITE
+                } else {
+                    Color32::from_rgb(212, 212, 212)
+                };
+                let text_pos = Pos2::new(
+                    box_rect.right() + 8.0_f32,
+                    rect.center().y - g.size().y * 0.5_f32,
+                );
+                ui.painter().galley(text_pos, g, text_color);
+            }
         }
         response
     }
@@ -2649,10 +3100,19 @@ impl eframe::App for QuotaApp {
         }
 
         let screen_rect = ctx.screen_rect();
+        let is_dragging = ctx.input(|i| !i.raw.hovered_files.is_empty());
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(Color32::BLACK).inner_margin(0.0))
+            .frame(egui::Frame::none().fill(Color32::BLACK).inner_margin(8.0))
             .show(ctx, |ui| {
-                let inner = ui.max_rect().intersect(screen_rect);
+                let frame_rect = ui.max_rect().intersect(screen_rect);
+                let frame_color = if is_dragging {
+                    Color32::WHITE
+                } else {
+                    Color32::from_rgb(38, 38, 38)
+                };
+                ui.painter()
+                    .rect_stroke(frame_rect, Rounding::ZERO, Stroke::new(1.0_f32, frame_color));
+                let inner = frame_rect.shrink(1.0_f32);
                 let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
                 ui.set_clip_rect(inner);
 
@@ -2672,7 +3132,7 @@ impl eframe::App for QuotaApp {
 
                     ui.with_layout(egui::Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
                         ui.add_space(16.0);
-                        if Self::ui_button(ui, "Browse Folder", BtnStyle::Outline, !self.busy, 32.0)
+                        if Self::ui_button(ui, "Browse Folder", BtnStyle::OutlineInvert, !self.busy, 32.0)
                             .clicked()
                         {
                             if let Some(folder) = rfd::FileDialog::new().pick_folder() {
@@ -2690,7 +3150,7 @@ impl eframe::App for QuotaApp {
                             );
                             let admin_clicked = admin_resp.clicked();
                             admin_resp.on_hover_text(
-                                "Relaunch Quota as Administrator for fast NTFS $MFT drive scans",
+                                "Relaunch Quota as Administrator for fast NTFS $MFT drive scans. Note: Windows UIPI blocks non-elevated PrintScreen tools while elevated (Win+Shift+S still works).",
                             );
                             if admin_clicked {
                                 let target = if self.report.is_some() && !self.target_path.is_empty()
@@ -2782,10 +3242,9 @@ impl eframe::App for QuotaApp {
                             (ViewTab::Duplicates, dup_tab_lbl),
                             (ViewTab::Cleanup, "Cleanup".to_string()),
                         ],
-                        30.0,
+                        32.0,
                     );
 
-                    ui.add_space(8.0);
                     let recycle_lbl = if self.permanent_delete {
                         "Delete: Permanent"
                     } else {
@@ -2800,14 +3259,13 @@ impl eframe::App for QuotaApp {
                             BtnStyle::Outline
                         },
                         !self.busy || self.duplicate_progress.is_some(),
-                        30.0,
+                        32.0,
                     )
                     .clicked()
                     {
                         self.permanent_delete = !self.permanent_delete;
                     }
 
-                    ui.add_space(4.0);
                     let any_capped = self.disk_limit_mbps < 1010
                         || self.cpu_limit_pct < 100
                         || self.ram_limit_mb < 2048;
@@ -2820,7 +3278,7 @@ impl eframe::App for QuotaApp {
                             BtnStyle::Outline
                         },
                         true,
-                        30.0,
+                        32.0,
                     );
                     let resources_popup_id = ui.make_persistent_id("resources_popup");
                     if res_resp.clicked() {
@@ -2964,7 +3422,7 @@ impl eframe::App for QuotaApp {
                             );
 
                             ui.add_space(6.0);
-                            if ui.checkbox(&mut self.live_scan, "Live scanning")
+                            if Self::ui_sharp_checkbox(ui, &mut self.live_scan, "Live scanning", true)
                                 .on_hover_text("Watch for new file changes after a scan. Use Rescan to pick up changes made while live scanning was off.")
                                 .changed()
                             {
@@ -2982,13 +3440,12 @@ impl eframe::App for QuotaApp {
                         });
                     }
 
-                    ui.add_space(4.0);
                     let exp_resp = Self::ui_button(
                         ui,
                         "Export",
                         BtnStyle::Outline,
                         (!self.busy || self.duplicate_progress.is_some()) && self.report.is_some(),
-                        30.0,
+                        32.0,
                     );
                     let export_popup_id = ui.make_persistent_id("export_popup");
                     if exp_resp.clicked() {
@@ -3005,37 +3462,35 @@ impl eframe::App for QuotaApp {
                         &exp_resp,
                         egui::PopupCloseBehavior::CloseOnClickOutside,
                         |ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(8.0_f32, 4.0_f32);
-                            ui.set_min_width(168.0_f32);
-                            if ui.button("Treemap as CSV").clicked() {
+                            ui.spacing_mut().item_spacing = Vec2::ZERO;
+                            ui.set_width(176.0_f32);
+                            if Self::ui_menu_item(ui, "Treemap as CSV", true).clicked() {
                                 export_action = Some(ExportAction::TreemapCsv);
                                 ui.memory_mut(|m| m.close_popup());
                             }
-                            if ui.button("Treemap as JSON").clicked() {
+                            if Self::ui_menu_item(ui, "Treemap as JSON", true).clicked() {
                                 export_action = Some(ExportAction::TreemapJson);
                                 ui.memory_mut(|m| m.close_popup());
                             }
-                            ui.separator();
-                            if ui
-                                .add_enabled(has_dups, egui::Button::new("Duplicates as CSV"))
-                                .clicked()
-                            {
+                            ui.add_space(4.0);
+                            Self::draw_hline(ui, Color32::from_rgb(38, 38, 38));
+                            ui.add_space(4.0);
+                            if Self::ui_menu_item(ui, "Duplicates as CSV", has_dups).clicked() {
                                 export_action = Some(ExportAction::DuplicatesCsv);
                                 ui.memory_mut(|m| m.close_popup());
                             }
-                            if ui
-                                .add_enabled(has_dups, egui::Button::new("Duplicates as JSON"))
-                                .clicked()
-                            {
+                            if Self::ui_menu_item(ui, "Duplicates as JSON", has_dups).clicked() {
                                 export_action = Some(ExportAction::DuplicatesJson);
                                 ui.memory_mut(|m| m.close_popup());
                             }
-                            ui.separator();
-                            if ui.add_enabled(has_cleanup, egui::Button::new("Cleanup as CSV")).clicked() {
+                            ui.add_space(4.0);
+                            Self::draw_hline(ui, Color32::from_rgb(38, 38, 38));
+                            ui.add_space(4.0);
+                            if Self::ui_menu_item(ui, "Cleanup as CSV", has_cleanup).clicked() {
                                 export_action = Some(ExportAction::CleanupCsv);
                                 ui.memory_mut(|m| m.close_popup());
                             }
-                            if ui.add_enabled(has_cleanup, egui::Button::new("Cleanup as JSON")).clicked() {
+                            if Self::ui_menu_item(ui, "Cleanup as JSON", has_cleanup).clicked() {
                                 export_action = Some(ExportAction::CleanupJson);
                                 ui.memory_mut(|m| m.close_popup());
                             }
@@ -3043,13 +3498,12 @@ impl eframe::App for QuotaApp {
                     );
 
                     if self.tab == ViewTab::Duplicates {
-                        ui.add_space(4.0);
                         if Self::ui_button(
                             ui,
                             "Find Duplicates",
                             BtnStyle::Outline,
                             !self.busy,
-                            30.0,
+                            32.0,
                         )
                         .clicked()
                         {
@@ -3063,7 +3517,7 @@ impl eframe::App for QuotaApp {
                                     "Select Copies (Keep 1st)",
                                     BtnStyle::Ghost,
                                     !self.busy || self.duplicate_progress.is_some(),
-                                    30.0,
+                                    32.0,
                                 )
                                 .clicked()
                             {
@@ -3091,7 +3545,7 @@ impl eframe::App for QuotaApp {
                             &del_label,
                             BtnStyle::Primary,
                             !self.busy && sel_count > 0,
-                            30.0,
+                            32.0,
                         )
                         .clicked()
                         {
@@ -3099,7 +3553,7 @@ impl eframe::App for QuotaApp {
                         }
 
                         if sel_count > 0
-                            && Self::ui_button(ui, "Clear", BtnStyle::Ghost, !self.busy || self.duplicate_progress.is_some(), 30.0)
+                            && Self::ui_button(ui, "Clear", BtnStyle::Ghost, !self.busy || self.duplicate_progress.is_some(), 32.0)
                                 .clicked()
                         {
                             self.selected_nodes.clear();
@@ -3128,114 +3582,138 @@ impl eframe::App for QuotaApp {
                             self.busy_label = "Cancelling duplicate check...".to_string();
                         }
                     }
-                    let (status, color) = if self.busy && self.duplicate_progress.is_none() {
-                        let text = if let Some(counters) = &self.counters {
-                            if Self::ui_button(ui, "Cancel", BtnStyle::Outline, true, 22.0).clicked() {
-                                counters.request_cancel();
-                                self.busy_label = "Cancelling scan...".to_string();
-                            }
-                            let files = counters.files.load(Ordering::Relaxed);
-                            let dirs = counters.dirs.load(Ordering::Relaxed);
-                            let bytes = counters.bytes.load(Ordering::Relaxed);
-                            let phase = if counters.is_cancelled() {
-                                "Cancelling scan...".to_owned()
-                            } else {
-                                match counters.phase() {
-                                    crate::scanner::ScanPhase::ReadingMft => {
-                                        let done = counters.mft_records.load(Ordering::Relaxed);
-                                        let total = counters.mft_total.load(Ordering::Relaxed);
-                                        format!("Reading NTFS metadata ({}%)", done.saturating_mul(100).checked_div(total).unwrap_or(0).min(100))
+                    let status_job = {
+                        let mono = egui::FontId::monospace(11.0_f32);
+                        let mut job = egui::text::LayoutJob::default();
+                        let muted = Color32::from_rgb(163, 163, 163);
+                        let sep = Color32::from_rgb(82, 82, 82);
+                        if self.busy && self.duplicate_progress.is_none() {
+                            let text = if let Some(counters) = &self.counters {
+                                if Self::ui_button(ui, "Cancel", BtnStyle::Outline, true, 22.0).clicked() {
+                                    counters.request_cancel();
+                                    self.busy_label = "Cancelling scan...".to_string();
+                                }
+                                let files = counters.files.load(Ordering::Relaxed);
+                                let dirs = counters.dirs.load(Ordering::Relaxed);
+                                let bytes = counters.bytes.load(Ordering::Relaxed);
+                                let phase = if counters.is_cancelled() {
+                                    "Cancelling scan...".to_owned()
+                                } else {
+                                    match counters.phase() {
+                                        crate::scanner::ScanPhase::ReadingMft => {
+                                            let done = counters.mft_records.load(Ordering::Relaxed);
+                                            let total = counters.mft_total.load(Ordering::Relaxed);
+                                            format!("Reading NTFS metadata ({}%)", done.saturating_mul(100).checked_div(total).unwrap_or(0).min(100))
+                                        }
+                                        crate::scanner::ScanPhase::BuildingTree => "Building file tree...".to_owned(),
+                                        crate::scanner::ScanPhase::Indexing => "Indexing files and extensions...".to_owned(),
+                                        crate::scanner::ScanPhase::Enumerating => "Scanning folders...".to_owned(),
                                     }
-                                    crate::scanner::ScanPhase::BuildingTree => "Building file tree...".to_owned(),
-                                    crate::scanner::ScanPhase::Indexing => "Indexing files and extensions...".to_owned(),
-                                    crate::scanner::ScanPhase::Enumerating => "Scanning folders...".to_owned(),
+                                };
+                                format!("{phase}   {files} files · {dirs} dirs · {}", format_bytes(bytes))
+                            } else {
+                                if let Some(cancel) = &self.cleanup_cancel {
+                                    if Self::ui_button(ui, "Cancel", BtnStyle::Outline, !cancel.load(Ordering::Relaxed), 22.0).clicked() {
+                                        cancel.store(true, Ordering::Relaxed);
+                                        self.busy_label = "Cancelling cleanup review...".into();
+                                    }
                                 }
+                                self.busy_label.clone()
                             };
-                            format!("{phase}   {files} files · {dirs} dirs · {}", format_bytes(bytes))
-                        } else {
-                            if let Some(cancel) = &self.cleanup_cancel {
-                                if Self::ui_button(ui, "Cancel", BtnStyle::Outline, !cancel.load(Ordering::Relaxed), 22.0).clicked() {
-                                    cancel.store(true, Ordering::Relaxed);
-                                    self.busy_label = "Cancelling cleanup review...".into();
+                            job.append(&text, 0.0, egui::TextFormat::simple(mono, Color32::WHITE));
+                        } else if let Some(report) = &self.report {
+                            if self.cam_zoom > 1.01 {
+                                let label = if self.cam_zoom >= 100.0 {
+                                    format!("Reset {:.0}x", self.cam_zoom)
+                                } else {
+                                    format!("Reset {:.1}x", self.cam_zoom)
+                                };
+                                if Self::ui_button(ui, &label, BtnStyle::Ghost, true, 24.0).clicked() {
+                                    self.cam_zoom = 1.0;
+                                    self.cam_pan_x = 0.0;
+                                    self.cam_pan_y = 0.0;
                                 }
                             }
-                            self.busy_label.clone()
-                        };
-                        (text, Color32::WHITE)
-                    } else if let Some(report) = &self.report {
-                        if self.cam_zoom > 1.01 {
-                            let label = if self.cam_zoom >= 100.0 {
-                                format!("Reset {:.0}x", self.cam_zoom)
+                            if self.zoom_node_id != 0 {
+                                if Self::ui_button(ui, "Zoom Out", BtnStyle::Ghost, true, 24.0).clicked() {
+                                    let parent = report.nodes[self.zoom_node_id as usize].parent;
+                                    self.zoom_node_id = if parent == NO_PARENT { 0 } else { parent };
+                                }
+                                if Self::ui_button(ui, "Root", BtnStyle::Ghost, true, 24.0).clicked() {
+                                    self.zoom_node_id = 0;
+                                }
+                            }
+                            if let Some(ext) = &self.ext_filter {
+                                let label = if ext.is_empty() { "Clear Highlight (no ext)".to_string() }
+                                    else { format!("Clear .{ext}") };
+                                let short = Self::fit_text_with_ellipsis(ui, &label,
+                                    &egui::FontId::proportional(12.0), ui.available_width().min(220.0))
+                                    .unwrap_or_else(|| "Clear Highlight".to_string());
+                                if Self::ui_button(ui, &short, BtnStyle::Ghost, true, 24.0)
+                                    .on_hover_text(label).clicked()
+                                {
+                                    self.ext_filter = None;
+                                }
+                            }
+                            if let Some(progress) = &self.duplicate_progress {
+                                let hash_total = progress.total_bytes.load(Ordering::Relaxed);
+                                let (stage, done, total) = if hash_total > 0 {
+                                    ("Hashing duplicates", progress.bytes_hashed.load(Ordering::Relaxed), hash_total)
+                                } else {
+                                    ("Sampling candidates", progress.bytes_sampled.load(Ordering::Relaxed),
+                                        progress.total_sample_bytes.load(Ordering::Relaxed))
+                                };
+                                let prefix = if total == 0 || progress.cancelled.load(Ordering::Relaxed) {
+                                    self.busy_label.clone()
+                                } else {
+                                    let done = done.min(total);
+                                    format!("{stage}: {} / {} ({:.0}%)",
+                                        format_bytes(done), format_bytes(total), 100.0 * done as f64 / total as f64)
+                                };
+                                job.append(&prefix, 0.0, egui::TextFormat::simple(mono.clone(), Color32::WHITE));
+                                job.append("  ·  ", 0.0, egui::TextFormat::simple(mono.clone(), sep));
+                            }
+                            job.append(&format!("Files: {}", report.total_files), 0.0, egui::TextFormat::simple(mono.clone(), muted));
+                            job.append("  ·  ", 0.0, egui::TextFormat::simple(mono.clone(), sep));
+                            job.append(&format!("Folders: {}", report.total_dirs), 0.0, egui::TextFormat::simple(mono.clone(), muted));
+                            job.append("  ·  ", 0.0, egui::TextFormat::simple(mono.clone(), sep));
+                            job.append(&format!("Total: {}", format_bytes(report.total_bytes)), 0.0, egui::TextFormat::simple(mono.clone(), muted));
+                            if let Some(dup) = &self.dup_report {
+                                job.append("  ·  ", 0.0, egui::TextFormat::simple(mono.clone(), sep));
+                                job.append(&format!("Wasted: {}", format_bytes(dup.total_wasted_bytes)), 0.0, egui::TextFormat::simple(mono.clone(), muted));
+                            }
+                            job.append("  ·  ", 0.0, egui::TextFormat::simple(mono.clone(), sep));
+                            job.append(&format!("Scan: {} ms", report.duration_ms), 0.0, egui::TextFormat::simple(mono.clone(), muted));
+                            job.append("  ·  ", 0.0, egui::TextFormat::simple(mono.clone(), sep));
+                            let (active_text, active_normal, target_id) = if let Some(aid) = self.active_node {
+                                (
+                                    format!("Selected: {} ({})", report.node_rel_path(aid),
+                                        format_bytes(report.nodes[aid as usize].size)),
+                                    Color32::WHITE,
+                                    aid,
+                                )
                             } else {
-                                format!("Reset {:.1}x", self.cam_zoom)
+                                (
+                                    format!("View: {}", report.node_rel_path(self.zoom_node_id)),
+                                    Color32::from_rgb(212, 212, 212),
+                                    self.zoom_node_id,
+                                )
                             };
-                            if Self::ui_button(ui, &label, BtnStyle::Ghost, true, 24.0).clicked() {
-                                self.cam_zoom = 1.0;
-                                self.cam_pan_x = 0.0;
-                                self.cam_pan_y = 0.0;
-                            }
-                        }
-                        if self.zoom_node_id != 0 {
-                            if Self::ui_button(ui, "Zoom Out", BtnStyle::Ghost, true, 24.0).clicked() {
-                                let parent = report.nodes[self.zoom_node_id as usize].parent;
-                                self.zoom_node_id = if parent == NO_PARENT { 0 } else { parent };
-                            }
-                            if Self::ui_button(ui, "Root", BtnStyle::Ghost, true, 24.0).clicked() {
-                                self.zoom_node_id = 0;
-                            }
-                        }
-                        if let Some(ext) = &self.ext_filter {
-                            let label = if ext.is_empty() { "Clear Highlight (no ext)".to_string() }
-                                else { format!("Clear .{ext}") };
-                            let short = Self::fit_text_with_ellipsis(ui, &label,
-                                &egui::FontId::proportional(12.0), ui.available_width().min(220.0))
-                                .unwrap_or_else(|| "Clear Highlight".to_string());
-                            if Self::ui_button(ui, &short, BtnStyle::Ghost, true, 24.0)
-                                .on_hover_text(label).clicked()
-                            {
-                                self.ext_filter = None;
-                            }
-                        }
-                        let active_text = if let Some(aid) = self.active_node {
-                            format!("Selected: {} ({})", report.node_rel_path(aid),
-                                format_bytes(report.nodes[aid as usize].size))
+                            job.append(&active_text, 0.0, egui::TextFormat::simple(mono, system_text_color(report, target_id, active_normal)));
                         } else {
-                            format!("View: {}", report.node_rel_path(self.zoom_node_id))
-                        };
-                        let wasted = self.dup_report.as_ref().map_or_else(String::new, |dup| {
-                            format!("  ·  Wasted: {}", format_bytes(dup.total_wasted_bytes))
-                        });
-                        let prefix = self.duplicate_progress.as_ref().map_or_else(String::new, |progress| {
-                            let hash_total = progress.total_bytes.load(Ordering::Relaxed);
-                            let (stage, done, total) = if hash_total > 0 {
-                                ("Hashing duplicates", progress.bytes_hashed.load(Ordering::Relaxed), hash_total)
-                            } else {
-                                ("Sampling candidates", progress.bytes_sampled.load(Ordering::Relaxed),
-                                    progress.total_sample_bytes.load(Ordering::Relaxed))
-                            };
-                            if total == 0 || progress.cancelled.load(Ordering::Relaxed) {
-                                format!("{}  ·  ", self.busy_label)
-                            } else {
-                                let done = done.min(total);
-                                format!("{stage}: {} / {} ({:.0}%)  ·  ",
-                                    format_bytes(done), format_bytes(total), 100.0 * done as f64 / total as f64)
-                            }
-                        });
-                        (format!("{prefix}Files: {}  ·  Folders: {}  ·  Total: {}{}  ·  Scan: {} ms  ·  {}",
-                            report.total_files, report.total_dirs, format_bytes(report.total_bytes),
-                            wasted, report.duration_ms, active_text), system_text_color(report, self.active_node.unwrap_or(self.zoom_node_id), Color32::from_rgb(180, 180, 180)))
-                    } else {
-                        ("Idle — choose a drive or folder to start scanning.".to_string(), Color32::from_rgb(115, 115, 115))
+                            job.append("Idle — choose a drive or folder to start scanning.", 0.0, egui::TextFormat::simple(mono, Color32::from_rgb(115, 115, 115)));
+                        }
+                        job
                     };
                     ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
                         ui.add_space(16.0);
-                        ui.add(egui::Label::new(egui::RichText::new(status).monospace().size(11.5).color(color)).truncate());
+                        ui.add(egui::Label::new(status_job).truncate());
                     });
                 });
 
                 Self::draw_hline(&mut ui, Color32::from_rgb(24, 24, 24));
 
-                let log_height = if self.show_log { 88.0 } else { 36.0 };
+                let log_height = if self.show_log { 120.0 } else { 30.0 };
                 let work_h = (ui.available_height() - log_height - ui.spacing().item_spacing.y - 1.0).max(0.0);
                 let work_rect = Rect::from_min_size(
                     ui.cursor().min,
@@ -3252,10 +3730,23 @@ impl eframe::App for QuotaApp {
                         ui.label(egui::RichText::new(&self.busy_label).size(13.0).color(Color32::from_rgb(163, 163, 163)));
                     });
                 } else if self.report.is_none() {
-                    work_ui.centered_and_justified(|ui| {
+                    let pad_top = ((work_rect.height() - 64.0_f32) * 0.5_f32).max(24.0_f32);
+                    work_ui.add_space(pad_top);
+                    work_ui.vertical_centered(|ui| {
+                        let h_font = if self.has_serif {
+                            egui::FontId::new(28.0, FontFamily::Name("EditorialSerif".into()))
+                        } else {
+                            egui::FontId::proportional(24.0)
+                        };
                         ui.label(
-                            egui::RichText::new("Click a drive button (e.g. C:\\) or drop any folder here to visualize disk space.")
-                                .size(13.0)
+                            egui::RichText::new("Drop a folder to analyze")
+                                .font(h_font)
+                                .color(Color32::WHITE),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new("Inspect local disk usage with an interactive treemap, duplicate finder, and cleanup review.")
+                                .size(12.0)
                                 .color(Color32::from_rgb(163, 163, 163)),
                         );
                     });
@@ -3371,7 +3862,7 @@ impl eframe::App for QuotaApp {
                                 let zoom_node_id = &mut self.zoom_node_id;
                                 let active_node = &mut self.active_node;
                                 let tree_rows_key = &mut self.tree_rows_key;
-                                const ROW_HEIGHT: f32 = 22.0;
+                                const ROW_HEIGHT: f32 = 26.0;
                                 let mut scroll = egui::ScrollArea::vertical().id_salt("tree_scroll");
                                 if let Some(nid) = self.scroll_to_node.take() {
                                     if let Some(index) = rows.iter().position(|&(id, _)| id == nid) {
@@ -3397,25 +3888,31 @@ impl eframe::App for QuotaApp {
 
                                             ui.push_id(nid, |ui| ui.horizontal(|ui| {
                                                 ui.set_min_height(ROW_HEIGHT);
+                                                let row_rect = Rect::from_min_size(
+                                                    ui.cursor().min,
+                                                    Vec2::new(ui.available_width(), ROW_HEIGHT),
+                                                );
                                                 if is_active {
-                                                    let bg = Rect::from_min_size(
-                                                        ui.cursor().min,
-                                                        Vec2::new(ui.available_width(), ROW_HEIGHT),
-                                                    );
                                                     ui.painter().rect_filled(
-                                                        bg,
+                                                        row_rect,
                                                         Rounding::ZERO,
-                                                        Color32::from_rgb(24, 24, 24),
+                                                        Color32::from_rgb(23, 23, 23),
                                                     );
-                                                    ui.painter().line_segment(
-                                                        [bg.left_top(), bg.left_bottom()],
-                                                        Stroke::new(2.0_f32, Color32::WHITE),
+                                                } else if ui.rect_contains_pointer(row_rect) {
+                                                    ui.painter().rect_filled(
+                                                        row_rect,
+                                                        Rounding::ZERO,
+                                                        Color32::from_rgb(10, 10, 10),
                                                     );
                                                 }
+                                                ui.painter().line_segment(
+                                                    [row_rect.left_bottom(), row_rect.right_bottom()],
+                                                    Stroke::new(1.0_f32, Color32::from_rgb(16, 16, 16)),
+                                                );
                                                 ui.add_space((10.0 + depth as f32 * 14.0).min(ui.available_width() * 0.25));
                                                 if node.parent != NO_PARENT {
                                                     let mut checked = is_sel;
-                                                    if ui.add_sized([18.0, ROW_HEIGHT], egui::Checkbox::without_text(&mut checked)).changed() {
+                                                    if Self::ui_sharp_checkbox(ui, &mut checked, "", true).changed() {
                                                         if checked {
                                                             selected_nodes.insert(nid);
                                                         } else {
@@ -3525,7 +4022,7 @@ impl eframe::App for QuotaApp {
                                 let report_ref = self.report.as_ref().unwrap();
                                 let total_bytes = report_ref.total_bytes.max(1);
                                 let rows = &report_ref.extensions[..report_ref.extensions.len().min(250)];
-                                egui::ScrollArea::vertical().id_salt("ext_scroll").show_rows(&mut work_ui, 24.0, rows.len(), |ui, range| {
+                                egui::ScrollArea::vertical().id_salt("ext_scroll").show_rows(&mut work_ui, 36.0, rows.len(), |ui, range| {
                                     for (index, st) in rows[range.clone()].iter().enumerate() {
                                         let pct = (st.total_bytes as f64 / total_bytes as f64) * 100.0;
                                         let ext_display = if st.ext.is_empty() {
@@ -3534,24 +4031,37 @@ impl eframe::App for QuotaApp {
                                             format!(".{}", st.ext)
                                         };
                                         let is_hl = self.ext_filter.as_deref() == Some(st.ext.as_ref());
-                                        ui.add_space(4.0);
                                         ui.push_id(range.start + index, |ui| ui.horizontal(|ui| {
-                                            ui.set_min_height(24.0);
+                                            ui.set_min_height(36.0);
+                                            let row_rect = Rect::from_min_size(
+                                                ui.cursor().min,
+                                                Vec2::new(ui.available_width(), 36.0),
+                                            );
+                                            if ui.rect_contains_pointer(row_rect) {
+                                                ui.painter().rect_filled(
+                                                    row_rect,
+                                                    Rounding::ZERO,
+                                                    Color32::from_rgb(10, 10, 10),
+                                                );
+                                            }
+                                            ui.painter().line_segment(
+                                                [row_rect.left_bottom(), row_rect.right_bottom()],
+                                                Stroke::new(1.0_f32, Color32::from_rgb(23, 23, 23)),
+                                            );
                                             ui.add_space(16.0);
                                             let (sq, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                                             ui.painter().rect_filled(sq, Rounding::ZERO, category_color(&st.ext));
                                             ui.add_space(6.0);
-                                            ui.allocate_ui_with_layout([120.0, 24.0].into(), egui::Layout::left_to_right(Align::Center), |ui| {
+                                            ui.allocate_ui_with_layout([120.0, 36.0].into(), egui::Layout::left_to_right(Align::Center), |ui| {
                                                 ui.set_width(120.0);
                                                 ui.add(egui::Label::new(egui::RichText::new(&ext_display)
-                                                    .monospace().size(12.0).color(if is_hl { Color32::WHITE }
-                                                        else { Color32::from_rgb(228, 228, 228) })).truncate())
+                                                    .monospace().size(12.0).color(Color32::WHITE)).truncate())
                                                     .on_hover_text(&ext_display);
                                             });
                                             ui.label(
                                                 egui::RichText::new(format!("{:<18}", st.category))
                                                     .size(11.5)
-                                                    .color(Color32::from_rgb(150, 150, 150)),
+                                                    .color(Color32::from_rgb(163, 163, 163)),
                                             );
                                             ui.label(
                                                 egui::RichText::new(format!(
@@ -3561,20 +4071,20 @@ impl eframe::App for QuotaApp {
                                                 ))
                                                 .monospace()
                                                 .size(11.5)
-                                                .color(Color32::from_rgb(200, 200, 200)),
+                                                .color(Color32::from_rgb(212, 212, 212)),
                                             );
                                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                                 ui.add_space(16.0);
-                                                if Self::ui_button(ui, "Select All", BtnStyle::Ghost, !self.busy, 22.0).clicked() {
+                                                if Self::ui_button(ui, "Select All", BtnStyle::Ghost, !self.busy, 26.0).clicked() {
                                                     select_ext = Some(st.ext.to_string());
                                                 }
                                                 let hl_lbl = if is_hl { "Highlighted" } else { "Highlight" };
                                                 if Self::ui_button(
                                                     ui,
                                                     hl_lbl,
-                                                    if is_hl { BtnStyle::ActiveOutline } else { BtnStyle::Ghost },
+                                                    if is_hl { BtnStyle::Primary } else { BtnStyle::Ghost },
                                                     true,
-                                                    22.0,
+                                                    26.0,
                                                 )
                                                 .clicked()
                                                 {
@@ -3656,15 +4166,30 @@ impl eframe::App for QuotaApp {
                                 let selected_nodes = &mut self.selected_nodes;
                                 let rows = &self.large_files_rows;
                                 if select_listed { selected_nodes.extend(rows.iter().copied()); }
-                                egui::ScrollArea::vertical().id_salt("large_scroll").show_rows(&mut work_ui, 22.0, rows.len(), |ui, range| {
+                                egui::ScrollArea::vertical().id_salt("large_scroll").show_rows(&mut work_ui, 30.0, rows.len(), |ui, range| {
                                     for &fid in &rows[range] {
                                         let node = &report_ref.nodes[fid as usize];
                                         let rel = report_ref.node_rel_path(fid);
                                         ui.push_id(fid, |ui| ui.horizontal(|ui| {
-                                            ui.set_min_height(22.0);
+                                            ui.set_min_height(30.0);
+                                            let row_rect = Rect::from_min_size(
+                                                ui.cursor().min,
+                                                Vec2::new(ui.available_width(), 30.0),
+                                            );
+                                            if ui.rect_contains_pointer(row_rect) {
+                                                ui.painter().rect_filled(
+                                                    row_rect,
+                                                    Rounding::ZERO,
+                                                    Color32::from_rgb(10, 10, 10),
+                                                );
+                                            }
+                                            ui.painter().line_segment(
+                                                [row_rect.left_bottom(), row_rect.right_bottom()],
+                                                Stroke::new(1.0_f32, Color32::from_rgb(23, 23, 23)),
+                                            );
                                             ui.add_space(16.0);
                                             let mut checked = selected_nodes.contains(&fid);
-                                            if ui.checkbox(&mut checked, "").changed() {
+                                            if Self::ui_sharp_checkbox(ui, &mut checked, "", true).changed() {
                                                 if checked {
                                                     selected_nodes.insert(fid);
                                                 } else {
@@ -3718,21 +4243,25 @@ impl eframe::App for QuotaApp {
                                 ui.spacing_mut().interact_size.y = 30.0;
                                 ui.add_space(16.0);
                                 ui.add_enabled_ui(!self.busy, |ui| {
-                                    egui::ComboBox::from_id_salt("cleanup_kind")
-                                        .selected_text(self.cleanup_kind.label())
-                                        .height(220.0)
-                                        .show_ui(ui, |ui| {
-                                            for kind in CleanupKind::ALL {
-                                                ui.selectable_value(&mut self.cleanup_kind, kind, kind.label());
-                                            }
-                                        });
+                                    let kind_options: Vec<(CleanupKind, &'static str)> =
+                                        CleanupKind::ALL
+                                            .iter()
+                                            .map(|&k| (k, k.label()))
+                                            .collect();
+                                    Self::ui_sharp_select(
+                                        ui,
+                                        ui.make_persistent_id("cleanup_kind_select"),
+                                        &mut self.cleanup_kind,
+                                        &kind_options,
+                                        !self.busy,
+                                    );
                                     if self.cleanup_kind != CleanupKind::EmptyFolders {
-                                        ui.label("Min MB");
-                                        ui.add(egui::DragValue::new(&mut self.cleanup_min_mb).range(0..=1_048_576));
+                                        ui.label(egui::RichText::new("Min MB").size(12.0).color(Color32::from_rgb(163, 163, 163)));
+                                        Self::ui_number_box(ui, &mut self.cleanup_min_mb, 0..=1_048_576, !self.busy);
                                     }
                                     if self.cleanup_kind == CleanupKind::OldFiles {
-                                        ui.label("Min days");
-                                        ui.add(egui::DragValue::new(&mut self.cleanup_min_days).range(1..=36500));
+                                        ui.label(egui::RichText::new("Min days").size(12.0).color(Color32::from_rgb(163, 163, 163)));
+                                        Self::ui_number_box(ui, &mut self.cleanup_min_days, 1..=36500, !self.busy);
                                     }
                                     analyze = Self::ui_button(ui, "Find Candidates", BtnStyle::Outline, !self.busy, 30.0).clicked();
                                 });
@@ -3770,15 +4299,30 @@ impl eframe::App for QuotaApp {
                                     }
                                 });
                                 let rows = &result.rows;
-                                egui::ScrollArea::vertical().id_salt("cleanup_scroll").show_rows(&mut work_ui, 22.0, rows.len(), |ui, range| {
+                                egui::ScrollArea::vertical().id_salt("cleanup_scroll").show_rows(&mut work_ui, 30.0, rows.len(), |ui, range| {
                                     for row in &rows[range] {
                                         let id = row.id;
                                         let node = &report.nodes[id as usize];
                                         ui.push_id(id, |ui| ui.horizontal(|ui| {
-                                            ui.set_min_height(22.0);
+                                            ui.set_min_height(30.0);
+                                            let row_rect = Rect::from_min_size(
+                                                ui.cursor().min,
+                                                Vec2::new(ui.available_width(), 30.0),
+                                            );
+                                            if ui.rect_contains_pointer(row_rect) {
+                                                ui.painter().rect_filled(
+                                                    row_rect,
+                                                    Rounding::ZERO,
+                                                    Color32::from_rgb(10, 10, 10),
+                                                );
+                                            }
+                                            ui.painter().line_segment(
+                                                [row_rect.left_bottom(), row_rect.right_bottom()],
+                                                Stroke::new(1.0_f32, Color32::from_rgb(23, 23, 23)),
+                                            );
                                             ui.add_space(16.0);
                                             let mut checked = self.selected_nodes.contains(&id);
-                                            if ui.add_enabled(!self.busy, egui::Checkbox::new(&mut checked, "")).changed() {
+                                            if Self::ui_sharp_checkbox(ui, &mut checked, "", !self.busy).changed() {
                                                 if checked {
                                                     self.selected_nodes.insert(id);
                                                     if self.cleanup_kind == CleanupKind::EmptyFolders {
@@ -3845,37 +4389,64 @@ impl eframe::App for QuotaApp {
                                         group_offsets.push(group_offsets.last().unwrap() + 1 + group.node_ids.len());
                                     }
                                     let row_count = *group_offsets.last().unwrap();
-                                    egui::ScrollArea::vertical().id_salt("dup_scroll").show_rows(&mut work_ui, 22.0, row_count, |ui, range| {
+                                    egui::ScrollArea::vertical().id_salt("dup_scroll").show_rows(&mut work_ui, 26.0, row_count, |ui, range| {
                                         for row_index in range {
                                             let group_index = group_offsets.partition_point(|&offset| offset <= row_index) - 1;
                                             let g = &groups[group_index];
                                             let offset = row_index - group_offsets[group_index];
                                             if offset == 0 {
                                                 ui.horizontal(|ui| {
-                                                    ui.set_min_height(22.0);
+                                                    ui.set_min_height(26.0);
+                                                    let hdr_rect = Rect::from_min_size(
+                                                        ui.cursor().min,
+                                                        Vec2::new(ui.available_width(), 26.0),
+                                                    );
+                                                    if group_index > 0 {
+                                                        ui.painter().line_segment(
+                                                            [hdr_rect.left_top(), hdr_rect.right_top()],
+                                                            Stroke::new(1.0_f32, Color32::from_rgb(23, 23, 23)),
+                                                        );
+                                                    }
                                                     ui.add_space(16.0);
-                                                ui.add(egui::Label::new(
-                                                    egui::RichText::new(format!(
-                                                        "{} copies x {} = {} wasted   [sha256:{}]",
-                                                        g.node_ids.len(),
-                                                        format_bytes(g.size),
-                                                        format_bytes(g.wasted_bytes),
-                                                        g.hash_hex
-                                                    ))
-                                                    .monospace()
-                                                    .size(12.0)
-                                                    .color(Color32::WHITE),
-                                                ).truncate());
+                                                    let mono = egui::FontId::monospace(12.0_f32);
+                                                    let mut job = egui::text::LayoutJob::default();
+                                                    job.append(
+                                                        &format!(
+                                                            "{} copies x {} = {} wasted",
+                                                            g.node_ids.len(),
+                                                            format_bytes(g.size),
+                                                            format_bytes(g.wasted_bytes)
+                                                        ),
+                                                        0.0,
+                                                        egui::TextFormat::simple(mono.clone(), Color32::WHITE),
+                                                    );
+                                                    job.append(
+                                                        &format!("   [sha256:{}]", g.hash_hex),
+                                                        0.0,
+                                                        egui::TextFormat::simple(mono, Color32::from_rgb(115, 115, 115)),
+                                                    );
+                                                    ui.add(egui::Label::new(job).truncate());
                                                 });
                                             } else {
                                                 let idx = offset - 1;
                                                 let nid = g.node_ids[idx];
                                                 let rel = report_ref.node_rel_path(nid);
                                                 ui.push_id(nid, |ui| ui.horizontal(|ui| {
-                                                    ui.set_min_height(22.0);
+                                                    ui.set_min_height(26.0);
+                                                    let row_rect = Rect::from_min_size(
+                                                        ui.cursor().min,
+                                                        Vec2::new(ui.available_width(), 26.0),
+                                                    );
+                                                    if ui.rect_contains_pointer(row_rect) {
+                                                        ui.painter().rect_filled(
+                                                            row_rect,
+                                                            Rounding::ZERO,
+                                                            Color32::from_rgb(10, 10, 10),
+                                                        );
+                                                    }
                                                     ui.add_space(32.0);
                                                     let mut checked = selected_nodes.contains(&nid);
-                                                    if ui.checkbox(&mut checked, "").changed() {
+                                                    if Self::ui_sharp_checkbox(ui, &mut checked, "", true).changed() {
                                                         if checked {
                                                             selected_nodes.insert(nid);
                                                         } else {
@@ -3930,32 +4501,123 @@ impl eframe::App for QuotaApp {
                 if let Some(message) = explorer_message { self.push_log(message); }
                 Self::draw_hline(&mut ui, Color32::from_rgb(38, 38, 38));
 
-                // Toggleable Summary Log footer
-                ui.allocate_ui_with_layout(
+                // Toggleable Summary Log footer strip
+                let latest_log = self
+                    .logs
+                    .last()
+                    .map(|s| s.as_str())
+                    .unwrap_or("Summary Log");
+                let footer_resp = ui.allocate_ui_with_layout(
                     Vec2::new(ui.available_width(), 26.0),
                     egui::Layout::left_to_right(Align::Center),
                     |ui| {
-                    ui.set_min_height(26.0);
-                    ui.add_space(16.0);
-                    ui.label(
-                        egui::RichText::new("Summary Log")
-                            .size(11.5)
-                            .color(Color32::from_rgb(163, 163, 163)),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.set_min_height(26.0);
                         ui.add_space(16.0);
-                        let toggle_lbl = if self.show_log { "Hide" } else { "Show" };
-                        if Self::ui_button(ui, toggle_lbl, BtnStyle::Ghost, true, 20.0).clicked() {
-                            self.show_log = !self.show_log;
-                        }
-                    });
-                });
+                        let msg_w = (ui.available_width() - 128.0_f32).max(0.0_f32);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(msg_w, 20.0_f32),
+                            egui::Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(latest_log)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(115, 115, 115)),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_space(16.0);
+                            let toggle_text = if self.show_log {
+                                "Hide Log"
+                            } else {
+                                "Summary Log"
+                            };
+                            let font_id = egui::FontId::monospace(11.0_f32);
+                            let text_w = ui.fonts(|f| {
+                                f.layout_no_wrap(
+                                    toggle_text.to_owned(),
+                                    font_id.clone(),
+                                    Color32::WHITE,
+                                )
+                                .size()
+                                .x
+                            });
+                            let (tog_rect, tog_resp) = ui.allocate_exact_size(
+                                Vec2::new(text_w + 16.0_f32, 20.0_f32),
+                                Sense::click(),
+                            );
+                            let tog_color = if tog_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                Color32::from_rgb(212, 212, 212)
+                            } else {
+                                Color32::from_rgb(115, 115, 115)
+                            };
+                            let galley = ui.fonts(|f| {
+                                f.layout_no_wrap(toggle_text.to_owned(), font_id, tog_color)
+                            });
+                            ui.painter().galley(
+                                Pos2::new(
+                                    tog_rect.left(),
+                                    tog_rect.center().y - galley.size().y * 0.5_f32,
+                                ),
+                                galley,
+                                tog_color,
+                            );
+                            let chev_c = Pos2::new(tog_rect.right() - 5.0_f32, tog_rect.center().y);
+                            let chev_s = Stroke::new(1.25_f32, tog_color);
+                            if self.show_log {
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(chev_c.x - 3.5_f32, chev_c.y - 1.5_f32),
+                                        Pos2::new(chev_c.x, chev_c.y + 2.0_f32),
+                                    ],
+                                    chev_s,
+                                );
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(chev_c.x, chev_c.y + 2.0_f32),
+                                        Pos2::new(chev_c.x + 3.5_f32, chev_c.y - 1.5_f32),
+                                    ],
+                                    chev_s,
+                                );
+                            } else {
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(chev_c.x - 3.5_f32, chev_c.y + 1.5_f32),
+                                        Pos2::new(chev_c.x, chev_c.y - 2.0_f32),
+                                    ],
+                                    chev_s,
+                                );
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(chev_c.x, chev_c.y - 2.0_f32),
+                                        Pos2::new(chev_c.x + 3.5_f32, chev_c.y + 1.5_f32),
+                                    ],
+                                    chev_s,
+                                );
+                            }
+                            if tog_resp.clicked() {
+                                self.show_log = !self.show_log;
+                            }
+                        });
+                    },
+                );
+                let _ = footer_resp;
                 if self.show_log {
-                    ui.add_space(2.0);
+                    Self::draw_hline(&mut ui, Color32::from_rgb(23, 23, 23));
+                    ui.add_space(6.0);
+                    let scroll_h = (ui.available_height() - 4.0).max(0.0);
                     egui::ScrollArea::vertical()
                         .id_salt("log_scroll")
+                        .max_height(scroll_h)
                         .stick_to_bottom(true)
                         .show(&mut ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            ui.add_space(2.0);
                             for entry in &self.logs {
                                 ui.horizontal(|ui| {
                                     ui.add_space(16.0);
@@ -3967,7 +4629,28 @@ impl eframe::App for QuotaApp {
                                     );
                                 });
                             }
+                            ui.add_space(6.0);
                         });
+                }
+
+                if is_dragging {
+                    ui.painter().rect_filled(
+                        inner,
+                        Rounding::ZERO,
+                        Color32::from_rgba_unmultiplied(0, 0, 0, 217),
+                    );
+                    let drag_g = ui.fonts(|f| {
+                        f.layout_no_wrap(
+                            "DROP FOLDER TO SCAN".to_owned(),
+                            egui::FontId::monospace(12.0_f32),
+                            Color32::WHITE,
+                        )
+                    });
+                    let pos = Pos2::new(
+                        inner.center().x - drag_g.size().x * 0.5_f32,
+                        inner.center().y - drag_g.size().y * 0.5_f32,
+                    );
+                    ui.painter().galley(pos, drag_g, Color32::WHITE);
                 }
             });
 
@@ -3976,8 +4659,24 @@ impl eframe::App for QuotaApp {
             let mut cancel_modal = false;
             let mut exclude_protected = false;
 
+            egui::Area::new(egui::Id::new("confirm_delete_backdrop"))
+                .order(egui::Order::Middle)
+                .fixed_pos(Pos2::ZERO)
+                .show(ctx, |ui| {
+                    let (rect, resp) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
+                    ui.painter().rect_filled(
+                        rect,
+                        Rounding::ZERO,
+                        Color32::from_rgba_unmultiplied(0, 0, 0, 204),
+                    );
+                    if resp.clicked() {
+                        cancel_modal = true;
+                    }
+                });
+
             egui::Window::new("confirm_delete")
                 .id(egui::Id::new("confirm_delete_modal"))
+                .order(egui::Order::Foreground)
                 .title_bar(false)
                 .collapsible(false)
                 .resizable(false)
@@ -3991,28 +4690,28 @@ impl eframe::App for QuotaApp {
                 .show(ctx, |ui| {
                     let pending = self.pending_delete.as_ref().unwrap();
                     ui.set_min_width(420.0);
-                    ui.set_max_width(520.0);
+                    ui.set_max_width(460.0);
 
                     let heading = if pending.protected_warnings.is_empty() {
-                        "Confirm Deletion"
+                        "CONFIRM DELETION"
                     } else {
                         "SYSTEM FILE WARNING"
                     };
                     ui.label(
                         egui::RichText::new(heading)
-                            .size(16.0)
+                            .size(13.5)
                             .color(if pending.protected_warnings.is_empty() { Color32::WHITE } else { PROTECTED_TEXT })
                             .strong(),
                     );
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(format!(
-                            "{} item{} ({}) · Mode: {}",
+                            "{} item{} ({}) · {}",
                             pending.items.len(),
                             if pending.items.len() == 1 { "" } else { "s" },
                             format_bytes(pending.total_bytes),
                             if self.permanent_delete {
-                                "Permanent Delete"
+                                "Permanent"
                             } else {
                                 "Recycle Bin"
                             }
@@ -4023,59 +4722,62 @@ impl eframe::App for QuotaApp {
                     );
 
                     if !pending.protected_warnings.is_empty() {
-                        ui.add_space(10.0);
-                        ui.label(
-                            egui::RichText::new(
-                                "Critical OS files/folders detected. Deleting them can break Windows:",
-                            )
-                            .size(12.0)
-                            .color(Color32::WHITE),
-                        );
-                        ui.add_space(6.0);
-                        for (path, reason) in pending.protected_warnings.iter().take(6) {
-                            ui.label(
-                                egui::RichText::new(format!("• {path}  [{reason}]"))
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(PROTECTED_TEXT),
-                            );
-                        }
+                        ui.add_space(12.0);
+                        egui::Frame::none()
+                            .fill(Color32::BLACK)
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 38, 38)))
+                            .inner_margin(12.0)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    egui::RichText::new("Protected OS directories/files detected:")
+                                        .size(12.0)
+                                        .color(Color32::WHITE),
+                                );
+                                ui.add_space(6.0);
+                                for (path, reason) in pending.protected_warnings.iter().take(6) {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!("{path} [{reason}]"))
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(PROTECTED_TEXT),
+                                        )
+                                        .truncate(),
+                                    );
+                                }
+                            });
                     }
 
                     ui.add_space(16.0);
-                    ui.horizontal(|ui| {
-                        if Self::ui_button(ui, "Cancel", BtnStyle::Outline, true, 30.0).clicked() {
-                            cancel_modal = true;
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if Self::ui_button(
+                            ui,
+                            "Confirm Delete",
+                            BtnStyle::Primary,
+                            true,
+                            32.0,
+                        )
+                        .clicked()
+                        {
+                            confirm_items = Some(pending.items.clone());
                         }
                         if !pending.protected_warnings.is_empty()
                             && pending.protected_warnings.len() < pending.items.len()
-                        {
-                            ui.add_space(6.0);
-                            if Self::ui_button(
+                            && Self::ui_button(
                                 ui,
                                 "Exclude System Paths",
-                                BtnStyle::Outline,
+                                BtnStyle::OutlineInvert,
                                 true,
-                                30.0,
+                                32.0,
                             )
                             .clicked()
-                            {
-                                exclude_protected = true;
-                            }
+                        {
+                            exclude_protected = true;
                         }
-                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            if Self::ui_button(
-                                ui,
-                                "Confirm Delete",
-                                BtnStyle::Primary,
-                                true,
-                                30.0,
-                            )
-                            .clicked()
-                            {
-                                confirm_items = Some(pending.items.clone());
-                            }
-                        });
+                        if Self::ui_button(ui, "Cancel", BtnStyle::Outline, true, 32.0).clicked() {
+                            cancel_modal = true;
+                        }
                     });
                 });
 
