@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, FolderOpen, Search, X } from 'lucide-react';
 import buildBatRaw from '../build_quota.bat?raw';
+import { ContextMenu, type ContextMenuEntry } from './components/ContextMenu';
 import { SharpCheckbox, SharpSelect } from './components/Controls';
 import {
   CLEANUP_KINDS,
@@ -38,6 +39,34 @@ import {
 type ViewMode = 'landing' | 'app';
 type WorkspaceTab = 'treemap' | 'extensions' | 'large' | 'duplicates' | 'cleanup';
 type DeleteMode = 'recycle' | 'permanent';
+
+type ContextMenuState =
+  | { kind: 'landing'; x: number; y: number }
+  | { kind: 'workspace'; x: number; y: number }
+  | { kind: 'node'; x: number; y: number; nodeId: number }
+  | { kind: 'input'; x: number; y: number; input: HTMLInputElement };
+
+function isTextInputElement(target: EventTarget | null): target is HTMLInputElement {
+  if (!(target instanceof HTMLInputElement)) return false;
+  const type = (target.type || 'text').toLowerCase();
+  return type === 'text' || type === 'search' || type === 'url' || type === 'email' || type === 'tel' || type === 'number';
+}
+
+function setReactInputValue(input: HTMLInputElement, nextValue: string, selStart?: number, selEnd?: number) {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+  if (setter) setter.call(input, nextValue);
+  else input.value = nextValue;
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  input.focus();
+  if (typeof selStart === 'number') {
+    const end = typeof selEnd === 'number' ? selEnd : selStart;
+    try {
+      input.setSelectionRange(selStart, end);
+    } catch {
+      // number inputs do not support setSelectionRange
+    }
+  }
+}
 
 const SPLIT_STORAGE_KEY = 'quota_split_ratio';
 const LOG_STORAGE_KEY = 'quota_show_log';
@@ -259,9 +288,7 @@ export default function App() {
   const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set());
   const [searchFilter, setSearchFilter] = useState('');
   const [extFilter, setExtFilter] = useState<string | null>(null);
-  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; nodeId: number } | null>(
-    null
-  );
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [pendingDeleteIds, setPendingDeleteIds] = useState<number[] | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [isBusy, setIsBusy] = useState(false);
@@ -463,9 +490,26 @@ export default function App() {
   }, [duplicateExclusions]);
 
   useEffect(() => {
-    if (!contextMenu && !exportMenuOpen && !resourcesMenuOpen && !exclusionsMenuOpen) return;
+    const onContextMenu = (e: MouseEvent) => {
+      if (e.defaultPrevented) return;
+      e.preventDefault();
+      if (isTextInputElement(e.target)) {
+        setContextMenu({ kind: 'input', x: e.clientX, y: e.clientY, input: e.target });
+        return;
+      }
+      if (view === 'landing') {
+        setContextMenu({ kind: 'landing', x: e.clientX, y: e.clientY });
+        return;
+      }
+      setContextMenu({ kind: 'workspace', x: e.clientX, y: e.clientY });
+    };
+    document.addEventListener('contextmenu', onContextMenu);
+    return () => document.removeEventListener('contextmenu', onContextMenu);
+  }, [view]);
+
+  useEffect(() => {
+    if (!exportMenuOpen && !resourcesMenuOpen && !exclusionsMenuOpen) return;
     const close = () => {
-      setContextMenu(null);
       setExportMenuOpen(false);
       setResourcesMenuOpen(false);
       setExclusionsMenuOpen(false);
@@ -479,7 +523,7 @@ export default function App() {
       window.removeEventListener('click', close);
       window.removeEventListener('keydown', onKey);
     };
-  }, [contextMenu, exportMenuOpen, resourcesMenuOpen, exclusionsMenuOpen]);
+  }, [exportMenuOpen, resourcesMenuOpen, exclusionsMenuOpen]);
 
   useEffect(() => {
     if (scrollTargetId === null) return;
@@ -1301,6 +1345,270 @@ export default function App() {
     return out;
   }, [report, searchFilter, tab]);
 
+  const contextMenuEntries = useMemo<ContextMenuEntry[]>(() => {
+    if (!contextMenu) return [];
+
+    if (contextMenu.kind === 'landing') {
+      return [
+        {
+          type: 'item',
+          id: 'open-web-app',
+          label: 'Open Web App',
+          onSelect: () => setView('app'),
+        },
+        {
+          type: 'item',
+          id: 'download-windows-app',
+          label: 'Download Windows App',
+          onSelect: handleDownloadBat,
+        },
+      ];
+    }
+
+    if (contextMenu.kind === 'input') {
+      const input = contextMenu.input;
+      const val = input.value;
+      let start = 0;
+      let end = 0;
+      let hasSelection = false;
+      try {
+        start = input.selectionStart ?? 0;
+        end = input.selectionEnd ?? 0;
+        hasSelection = end > start;
+      } catch {
+        hasSelection = val.length > 0;
+      }
+      const isEditable = !input.disabled && !input.readOnly;
+      return [
+        {
+          type: 'item',
+          id: 'input-cut',
+          label: 'Cut',
+          hint: 'Ctrl+X',
+          disabled: !isEditable || !hasSelection,
+          onSelect: () => {
+            const selectedText = val.slice(start, end);
+            navigator.clipboard?.writeText(selectedText).catch(() => {});
+            setReactInputValue(input, val.slice(0, start) + val.slice(end), start, start);
+          },
+        },
+        {
+          type: 'item',
+          id: 'input-copy',
+          label: 'Copy',
+          hint: 'Ctrl+C',
+          disabled: !hasSelection,
+          onSelect: () => {
+            const selectedText = val.slice(start, end);
+            navigator.clipboard?.writeText(selectedText).catch(() => {});
+          },
+        },
+        {
+          type: 'item',
+          id: 'input-paste',
+          label: 'Paste',
+          hint: 'Ctrl+V',
+          disabled: !isEditable,
+          onSelect: () => {
+            navigator.clipboard?.readText().then((clip) => {
+              const s = input.selectionStart ?? val.length;
+              const e = input.selectionEnd ?? val.length;
+              const next = val.slice(0, s) + clip + val.slice(e);
+              const caret = s + clip.length;
+              setReactInputValue(input, next, caret, caret);
+            }).catch(() => {});
+          },
+        },
+        { type: 'separator', id: 'input-sep-1' },
+        {
+          type: 'item',
+          id: 'input-select-all',
+          label: 'Select All',
+          hint: 'Ctrl+A',
+          disabled: val.length === 0,
+          onSelect: () => {
+            input.focus();
+            try {
+              input.setSelectionRange(0, input.value.length);
+            } catch {
+              input.select();
+            }
+          },
+        },
+        {
+          type: 'item',
+          id: 'input-clear',
+          label: 'Clear',
+          disabled: !isEditable || val.length === 0,
+          onSelect: () => {
+            setReactInputValue(input, '', 0, 0);
+          },
+        },
+      ];
+    }
+
+    if (contextMenu.kind === 'node') {
+      const node = report?.nodes[contextMenu.nodeId];
+      if (!report || !node) return [];
+      const relPath = getNodeRelPath(report.nodes, node.id) || report.rootName;
+      const entries: ContextMenuEntry[] = [
+        {
+          type: 'item',
+          id: 'open-explorer',
+          label: 'Open in Explorer',
+          onSelect: () => {
+            setLogs((prev) => [
+              ...prev.slice(-80),
+              `Open in Explorer (available in desktop quota.exe): ${relPath}`,
+            ]);
+          },
+        },
+        {
+          type: 'item',
+          id: 'copy-full-path',
+          label: 'Copy Full Path',
+          hint: 'Ctrl+C',
+          onSelect: () => {
+            navigator.clipboard?.writeText(relPath).catch(() => {});
+            setLogs((prev) => [...prev.slice(-80), `Copied path: ${relPath}`]);
+          },
+        },
+        { type: 'separator', id: 'node-sep-1' },
+        {
+          type: 'item',
+          id: 'zoom-folder',
+          label: node.isDir ? 'Zoom Into Folder' : 'Zoom To Parent Folder',
+          disabled: !node.isDir && node.parent === null,
+          onSelect: () => {
+            if (node.isDir) {
+              setZoomNodeId(node.id);
+              setExpandedDirs((prev) => new Set(prev).add(node.id));
+            } else if (node.parent !== null) {
+              setZoomNodeId(node.parent);
+            }
+            setTab('treemap');
+          },
+        },
+      ];
+
+      if (!node.isDir && node.ext) {
+        entries.push({
+          type: 'item',
+          id: 'highlight-ext',
+          label: `Highlight .${node.ext} Files`,
+          checked: extFilter === node.ext,
+          onSelect: () => {
+            setExtFilter(node.ext);
+            setTab('treemap');
+          },
+        });
+      }
+      if (extFilter !== null) {
+        entries.push({
+          type: 'item',
+          id: 'clear-ext',
+          label: 'Clear Extension Highlight',
+          checked: true,
+          onSelect: () => setExtFilter(null),
+        });
+      }
+      if (node.parent !== null) {
+        entries.push({ type: 'separator', id: 'node-sep-2' });
+        entries.push({
+          type: 'item',
+          id: 'toggle-select',
+          label: selectedIds.has(node.id) ? 'Deselect Item' : 'Select Item',
+          checked: selectedIds.has(node.id),
+          onSelect: () => toggleSelectId(node.id),
+        });
+      }
+      return entries;
+    }
+
+    const selectedText = window.getSelection()?.toString() ?? '';
+    const entries: ContextMenuEntry[] = [];
+    if (selectedText.length > 0) {
+      entries.push({
+        type: 'item',
+        id: 'ws-copy',
+        label: 'Copy',
+        hint: 'Ctrl+C',
+        onSelect: () => {
+          navigator.clipboard?.writeText(selectedText).catch(() => {});
+        },
+      });
+      entries.push({ type: 'separator', id: 'ws-sep-copy' });
+    }
+    entries.push(
+      {
+        type: 'item',
+        id: 'ws-rescan',
+        label: 'Rescan',
+        disabled: !report || isBusy,
+        onSelect: () => {
+          void handleRescan();
+        },
+      },
+      {
+        type: 'item',
+        id: 'ws-browse',
+        label: 'Browse Folder...',
+        disabled: isBusy,
+        onSelect: () => {
+          void handleBrowseFolder();
+        },
+      },
+      { type: 'separator', id: 'ws-sep-1' },
+      {
+        type: 'item',
+        id: 'ws-toggle-log',
+        label: 'Show Summary Log',
+        checked: showLog,
+        onSelect: () => setShowLog((prev) => !prev),
+      },
+      {
+        type: 'item',
+        id: 'ws-toggle-live',
+        label: 'Live Scanning',
+        checked: liveScan,
+        onSelect: () => setLiveScan((prev) => !prev),
+      }
+    );
+    if (extFilter !== null) {
+      entries.push({
+        type: 'item',
+        id: 'ws-clear-ext',
+        label: 'Clear Extension Highlight',
+        checked: true,
+        onSelect: () => setExtFilter(null),
+      });
+    }
+    entries.push(
+      { type: 'separator', id: 'ws-sep-2' },
+      {
+        type: 'item',
+        id: 'ws-download-bat',
+        label: 'Download build_quota.bat',
+        onSelect: handleDownloadBat,
+      }
+    );
+    return entries;
+  }, [
+    contextMenu,
+    extFilter,
+    handleBrowseFolder,
+    handleDownloadBat,
+    handleRescan,
+    isBusy,
+    liveScan,
+    report,
+    selectedIds,
+    showLog,
+    toggleSelectId,
+  ]);
+
+  const closeContextMenu = useCallback(() => setContextMenu(null), []);
+
   if (view === 'landing') {
     return (
       <main className="relative min-h-dvh w-full bg-black text-white flex flex-col items-center justify-center px-6 overflow-hidden select-none">
@@ -1317,6 +1625,14 @@ export default function App() {
             Download
           </button>
         </div>
+        {contextMenu && contextMenuEntries.length > 0 && (
+          <ContextMenu
+            x={contextMenu.x}
+            y={contextMenu.y}
+            entries={contextMenuEntries}
+            onClose={closeContextMenu}
+          />
+        )}
       </main>
     );
   }
@@ -2054,8 +2370,9 @@ export default function App() {
                           }}
                           onContextMenu={(e) => {
                             e.preventDefault();
+                            e.stopPropagation();
                             setActiveNodeId(id);
-                            setContextMenu({ x: e.clientX, y: e.clientY, nodeId: id });
+                            setContextMenu({ kind: 'node', x: e.clientX, y: e.clientY, nodeId: id });
                           }}
                           className={`cv-row flex items-center justify-between gap-2 px-3 sm:px-4 py-1.5 transition-colors duration-100 ${
                             isActive
@@ -2264,10 +2581,14 @@ export default function App() {
                     }}
                     onContextMenu={(e) => {
                       e.preventDefault();
+                      e.stopPropagation();
                       const tile = findTileAt(e.clientX, e.clientY);
-                      if (!tile) return;
+                      if (!tile) {
+                        setContextMenu({ kind: 'workspace', x: e.clientX, y: e.clientY });
+                        return;
+                      }
                       revealInTree(tile.nodeId);
-                      setContextMenu({ x: e.clientX, y: e.clientY, nodeId: tile.nodeId });
+                      setContextMenu({ kind: 'node', x: e.clientX, y: e.clientY, nodeId: tile.nodeId });
                     }}
                   />
                 </div>
@@ -2433,8 +2754,9 @@ export default function App() {
                         onClick={() => toggleSelectId(fid)}
                         onContextMenu={(e) => {
                           e.preventDefault();
+                          e.stopPropagation();
                           setActiveNodeId(fid);
-                          setContextMenu({ x: e.clientX, y: e.clientY, nodeId: fid });
+                          setContextMenu({ kind: 'node', x: e.clientX, y: e.clientY, nodeId: fid });
                         }}
                         className="cv-row flex items-center justify-between gap-3 sm:gap-4 px-3 sm:px-5 py-2 hover:bg-neutral-950 transition-colors duration-100 cursor-pointer"
                       >
@@ -2564,8 +2886,9 @@ export default function App() {
                             onClick={() => toggleSelectId(row.id)}
                             onContextMenu={(e) => {
                               e.preventDefault();
+                              e.stopPropagation();
                               setActiveNodeId(row.id);
-                              setContextMenu({ x: e.clientX, y: e.clientY, nodeId: row.id });
+                              setContextMenu({ kind: 'node', x: e.clientX, y: e.clientY, nodeId: row.id });
                             }}
                             className="cv-row flex items-center justify-between gap-3 sm:gap-4 px-3 sm:px-5 py-2 hover:bg-neutral-950 transition-colors duration-100 cursor-pointer"
                           >
@@ -2628,8 +2951,9 @@ export default function App() {
                             onClick={() => toggleSelectId(nid)}
                             onContextMenu={(e) => {
                               e.preventDefault();
+                              e.stopPropagation();
                               setActiveNodeId(nid);
-                              setContextMenu({ x: e.clientX, y: e.clientY, nodeId: nid });
+                              setContextMenu({ kind: 'node', x: e.clientX, y: e.clientY, nodeId: nid });
                             }}
                             className="cv-row flex items-center justify-between gap-3 py-1 hover:bg-neutral-950 cursor-pointer"
                           >
@@ -2688,98 +3012,14 @@ export default function App() {
         </footer>
       </section>
 
-      {contextMenu && report && report.nodes[contextMenu.nodeId] && (() => {
-        const node = report.nodes[contextMenu.nodeId];
-        const relPath = getNodeRelPath(report.nodes, node.id) || report.rootName;
-        const left = Math.min(contextMenu.x, Math.max(8, window.innerWidth - 210));
-        const top = Math.min(contextMenu.y, Math.max(8, window.innerHeight - 190));
-        return (
-          <div
-            role="menu"
-            style={{ left: `${left}px`, top: `${top}px` }}
-            onClick={(e) => e.stopPropagation()}
-            className="fixed z-50 w-52 bg-black border border-neutral-700 py-1 text-xs font-code shadow-none"
-          >
-            <button
-              type="button"
-              onClick={() => {
-                setLogs((prev) => [
-                  ...prev.slice(-80),
-                  `Open in Explorer (available in desktop quota.exe): ${relPath}`,
-                ]);
-                setContextMenu(null);
-              }}
-              className="w-full text-left px-3 py-1.5 text-neutral-200 hover:bg-neutral-900 hover:text-white cursor-pointer"
-            >
-              Open in Explorer
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                navigator.clipboard?.writeText(relPath).catch(() => {});
-                setLogs((prev) => [...prev.slice(-80), `Copied path: ${relPath}`]);
-                setContextMenu(null);
-              }}
-              className="w-full text-left px-3 py-1.5 text-neutral-200 hover:bg-neutral-900 hover:text-white cursor-pointer"
-            >
-              Copy Full Path
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (node.isDir) {
-                  setZoomNodeId(node.id);
-                  setExpandedDirs((prev) => new Set(prev).add(node.id));
-                } else if (node.parent !== null) {
-                  setZoomNodeId(node.parent);
-                }
-                setTab('treemap');
-                setContextMenu(null);
-              }}
-              className="w-full text-left px-3 py-1.5 text-neutral-200 hover:bg-neutral-900 hover:text-white cursor-pointer"
-            >
-              {node.isDir ? 'Zoom Into Folder' : 'Zoom To Parent Folder'}
-            </button>
-            {!node.isDir && node.ext && (
-              <button
-                type="button"
-                onClick={() => {
-                  setExtFilter(node.ext);
-                  setTab('treemap');
-                  setContextMenu(null);
-                }}
-                className="w-full text-left px-3 py-1.5 text-neutral-200 hover:bg-neutral-900 hover:text-white cursor-pointer"
-              >
-                Highlight .{node.ext} Files
-              </button>
-            )}
-            {extFilter !== null && (
-              <button
-                type="button"
-                onClick={() => {
-                  setExtFilter(null);
-                  setContextMenu(null);
-                }}
-                className="w-full text-left px-3 py-1.5 text-neutral-200 hover:bg-neutral-900 hover:text-white cursor-pointer"
-              >
-                Clear Extension Highlight
-              </button>
-            )}
-            {node.parent !== null && (
-              <button
-                type="button"
-                onClick={() => {
-                  toggleSelectId(node.id);
-                  setContextMenu(null);
-                }}
-                className="w-full text-left px-3 py-1.5 text-neutral-200 hover:bg-neutral-900 hover:text-white cursor-pointer"
-              >
-                {selectedIds.has(node.id) ? 'Deselect Item' : 'Select Item'}
-              </button>
-            )}
-          </div>
-        );
-      })()}
+      {contextMenu && contextMenuEntries.length > 0 && (
+        <ContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          entries={contextMenuEntries}
+          onClose={closeContextMenu}
+        />
+      )}
 
       {pendingDeleteIds && report && (() => {
         const warnings: Array<{ id: number; rel: string; reason: string }> = [];

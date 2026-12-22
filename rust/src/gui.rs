@@ -64,6 +64,102 @@ struct PendingDelete {
     protected_warnings: Vec<(String, &'static str)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContextMenuKind {
+    Node(u32),
+    Workspace,
+}
+
+struct ContextMenuState {
+    kind: ContextMenuKind,
+    pos: Pos2,
+    active_index: Option<usize>,
+    just_opened: bool,
+    screen_size: Vec2,
+    last_rect: Option<Rect>,
+}
+
+#[derive(Clone)]
+enum ContextMenuAction {
+    OpenInExplorer(PathBuf),
+    CopyFullPath(PathBuf),
+    ZoomIntoFolder(u32),
+    ZoomToParent(u32),
+    HighlightExt(String),
+    ClearExtFilter,
+    ToggleSelect(u32),
+    Rescan,
+    BrowseFolder,
+    ToggleShowLog,
+    ToggleLiveScan,
+}
+
+enum ContextMenuItem {
+    Separator,
+    Action {
+        label: String,
+        hint: Option<&'static str>,
+        checked: bool,
+        disabled: bool,
+        action: ContextMenuAction,
+    },
+}
+
+fn clamp_menu_position(x: f32, y: f32, menu_w: f32, menu_h: f32, viewport: Rect) -> Pos2 {
+    let margin = 8.0_f32;
+    let min_x = viewport.left() + margin;
+    let max_x = (viewport.right() - menu_w - margin).max(min_x);
+    let raw_x = if x + menu_w + margin > viewport.right() {
+        x - menu_w
+    } else {
+        x
+    };
+    let min_y = viewport.top() + margin;
+    let max_y = (viewport.bottom() - menu_h - margin).max(min_y);
+    let raw_y = if y + menu_h + margin > viewport.bottom() {
+        y - menu_h
+    } else {
+        y
+    };
+    Pos2::new(raw_x.clamp(min_x, max_x), raw_y.clamp(min_y, max_y))
+}
+
+fn truncate_menu_label(
+    ctx: &egui::Context,
+    text: &str,
+    font_id: &egui::FontId,
+    max_width: f32,
+) -> String {
+    let fits = |s: &str| {
+        ctx.fonts(|f| f.layout_no_wrap(s.to_owned(), font_id.clone(), Color32::WHITE).size().x)
+            <= max_width
+    };
+    if max_width <= 0.0 || fits(text) {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= 3 {
+        return text.to_owned();
+    }
+    let mut lo = 1usize;
+    let mut hi = chars.len() - 1;
+    let mut best = "...".to_owned();
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let mut candidate: String = chars[..mid].iter().collect();
+        candidate.push_str("...");
+        if fits(&candidate) {
+            best = candidate;
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
+}
+
 pub struct QuotaApp {
     drives: Vec<DriveInfo>,
     drive_refresh: Option<Receiver<Vec<DriveInfo>>>,
@@ -88,7 +184,7 @@ pub struct QuotaApp {
     min_dup_mb: u64,
     search_filter: String,
     ext_filter: Option<String>,
-    context_node: Option<u32>,
+    context_menu: Option<ContextMenuState>,
     pending_delete: Option<PendingDelete>,
     busy: bool,
     busy_label: String,
@@ -786,7 +882,7 @@ impl QuotaApp {
             min_dup_mb: 1,
             search_filter: String::new(),
             ext_filter: None,
-            context_node: None,
+            context_menu: None,
             pending_delete: None,
             busy: false,
             busy_label: String::new(),
@@ -1251,7 +1347,7 @@ impl QuotaApp {
         self.active_node = None;
         self.scroll_to_node = None;
         self.ext_filter = None;
-        self.context_node = None;
+        self.context_menu = None;
         self.pending_delete = None;
         self.cached_tiles.clear();
         self.cached_zoom_id = u32::MAX;
@@ -1695,6 +1791,526 @@ impl QuotaApp {
         self.active_node = Some(node_id);
         self.scroll_to_node = Some(node_id);
         self.tree_rows_key = None;
+    }
+
+    fn open_node_context_menu(&mut self, ctx: &egui::Context, pos: Pos2, node_id: u32) {
+        self.active_node = Some(node_id);
+        self.context_menu = Some(ContextMenuState {
+            kind: ContextMenuKind::Node(node_id),
+            pos,
+            active_index: None,
+            just_opened: true,
+            screen_size: ctx.screen_rect().size(),
+            last_rect: None,
+        });
+    }
+
+    fn open_workspace_context_menu(&mut self, ctx: &egui::Context, pos: Pos2) {
+        self.context_menu = Some(ContextMenuState {
+            kind: ContextMenuKind::Workspace,
+            pos,
+            active_index: None,
+            just_opened: true,
+            screen_size: ctx.screen_rect().size(),
+            last_rect: None,
+        });
+    }
+
+    fn build_context_menu_items(&self, kind: ContextMenuKind) -> Vec<ContextMenuItem> {
+        let mut items = Vec::new();
+        match kind {
+            ContextMenuKind::Node(nid) => {
+                let Some(report) = self.report.as_ref() else {
+                    return items;
+                };
+                let Some(node) = report.nodes.get(nid as usize) else {
+                    return items;
+                };
+                let full = report.node_path(nid);
+                items.push(ContextMenuItem::Action {
+                    label: "Open in Explorer".to_owned(),
+                    hint: None,
+                    checked: false,
+                    disabled: false,
+                    action: ContextMenuAction::OpenInExplorer(full.clone()),
+                });
+                items.push(ContextMenuItem::Action {
+                    label: "Copy Full Path".to_owned(),
+                    hint: Some("Ctrl+C"),
+                    checked: false,
+                    disabled: false,
+                    action: ContextMenuAction::CopyFullPath(full),
+                });
+                items.push(ContextMenuItem::Separator);
+                if node.is_dir {
+                    items.push(ContextMenuItem::Action {
+                        label: "Zoom Into Folder".to_owned(),
+                        hint: None,
+                        checked: false,
+                        disabled: false,
+                        action: ContextMenuAction::ZoomIntoFolder(nid),
+                    });
+                } else {
+                    items.push(ContextMenuItem::Action {
+                        label: "Zoom To Parent Folder".to_owned(),
+                        hint: None,
+                        checked: false,
+                        disabled: node.parent == NO_PARENT,
+                        action: ContextMenuAction::ZoomToParent(node.parent),
+                    });
+                    let ext = report.node_ext(nid);
+                    if !ext.is_empty() {
+                        let ext_l = ext.to_ascii_lowercase();
+                        let checked = self.ext_filter.as_deref() == Some(ext_l.as_str());
+                        items.push(ContextMenuItem::Action {
+                            label: format!("Highlight .{ext_l} Files"),
+                            hint: None,
+                            checked,
+                            disabled: false,
+                            action: ContextMenuAction::HighlightExt(ext_l),
+                        });
+                    }
+                }
+                if self.ext_filter.is_some() {
+                    items.push(ContextMenuItem::Action {
+                        label: "Clear Extension Highlight".to_owned(),
+                        hint: None,
+                        checked: true,
+                        disabled: false,
+                        action: ContextMenuAction::ClearExtFilter,
+                    });
+                }
+                if node.parent != NO_PARENT {
+                    let is_selected = self.selected_nodes.contains(&nid);
+                    items.push(ContextMenuItem::Separator);
+                    items.push(ContextMenuItem::Action {
+                        label: if is_selected {
+                            "Deselect Item".to_owned()
+                        } else {
+                            "Select Item".to_owned()
+                        },
+                        hint: None,
+                        checked: is_selected,
+                        disabled: false,
+                        action: ContextMenuAction::ToggleSelect(nid),
+                    });
+                }
+            }
+            ContextMenuKind::Workspace => {
+                let can_rescan = !self.busy
+                    && !self.target_path.is_empty()
+                    && Path::new(&self.target_path).is_dir();
+                items.push(ContextMenuItem::Action {
+                    label: "Rescan".to_owned(),
+                    hint: None,
+                    checked: false,
+                    disabled: !can_rescan,
+                    action: ContextMenuAction::Rescan,
+                });
+                items.push(ContextMenuItem::Action {
+                    label: "Browse Folder...".to_owned(),
+                    hint: None,
+                    checked: false,
+                    disabled: self.busy,
+                    action: ContextMenuAction::BrowseFolder,
+                });
+                items.push(ContextMenuItem::Separator);
+                items.push(ContextMenuItem::Action {
+                    label: "Show Summary Log".to_owned(),
+                    hint: None,
+                    checked: self.show_log,
+                    disabled: false,
+                    action: ContextMenuAction::ToggleShowLog,
+                });
+                items.push(ContextMenuItem::Action {
+                    label: "Live Scanning".to_owned(),
+                    hint: None,
+                    checked: self.live_scan,
+                    disabled: false,
+                    action: ContextMenuAction::ToggleLiveScan,
+                });
+                if self.ext_filter.is_some() {
+                    items.push(ContextMenuItem::Action {
+                        label: "Clear Extension Highlight".to_owned(),
+                        hint: None,
+                        checked: true,
+                        disabled: false,
+                        action: ContextMenuAction::ClearExtFilter,
+                    });
+                }
+            }
+        }
+        items
+    }
+
+    fn render_context_menu(&mut self, ctx: &egui::Context) {
+        let Some((kind, anchor_pos, mut active_index, just_opened, prev_screen_size)) = self
+            .context_menu
+            .as_ref()
+            .map(|s| (s.kind, s.pos, s.active_index, s.just_opened, s.screen_size))
+        else {
+            return;
+        };
+
+        let items = self.build_context_menu_items(kind);
+        if items.is_empty() {
+            self.context_menu = None;
+            return;
+        }
+
+        let screen_rect = ctx.screen_rect();
+        let label_font = egui::FontId::proportional(12.0_f32);
+        let hint_font = egui::FontId::monospace(10.0_f32);
+        let pad_x = 12.0_f32;
+        let pad_y = 6.0_f32;
+        let gutter_w = 12.0_f32;
+        let label_gap = 8.0_f32;
+        let hint_gap = 16.0_f32;
+        let sep_h = 9.0_f32;
+        let frame_pad_y = 4.0_f32;
+        let min_w = 220.0_f32;
+        let max_w = 280.0_f32;
+
+        let line_h = ctx.fonts(|f| f.row_height(&label_font)).max(15.0_f32);
+        let row_h = (line_h + pad_y * 2.0_f32).max(28.0_f32);
+
+        let mut desired_w = min_w;
+        let mut total_h = frame_pad_y * 2.0_f32;
+        let mut enabled_indices = Vec::new();
+        for (idx, item) in items.iter().enumerate() {
+            match item {
+                ContextMenuItem::Separator => total_h += sep_h,
+                ContextMenuItem::Action {
+                    label,
+                    hint,
+                    disabled,
+                    ..
+                } => {
+                    total_h += row_h;
+                    if !*disabled {
+                        enabled_indices.push(idx);
+                    }
+                    let lw = ctx.fonts(|f| {
+                        f.layout_no_wrap(label.clone(), label_font.clone(), Color32::WHITE)
+                            .size()
+                            .x
+                    });
+                    let hw = hint
+                        .map(|h| {
+                            hint_gap
+                                + ctx.fonts(|f| {
+                                    f.layout_no_wrap(h.to_owned(), hint_font.clone(), Color32::WHITE)
+                                        .size()
+                                        .x
+                                })
+                        })
+                        .unwrap_or(0.0_f32);
+                    let item_w = pad_x * 2.0_f32 + gutter_w + label_gap + lw + hw;
+                    desired_w = desired_w.max(item_w);
+                }
+            }
+        }
+        let menu_w = desired_w.clamp(min_w, max_w);
+        let clamped_pos = clamp_menu_position(anchor_pos.x, anchor_pos.y, menu_w, total_h, screen_rect);
+
+        let mut close = false;
+        let mut triggered: Option<ContextMenuAction> = None;
+
+        let (esc_pressed, down_pressed, up_pressed, home_pressed, end_pressed, confirm_pressed, scrolled, lost_focus, pointer_moved) =
+            ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Escape),
+                    i.key_pressed(egui::Key::ArrowDown),
+                    i.key_pressed(egui::Key::ArrowUp),
+                    i.key_pressed(egui::Key::Home),
+                    i.key_pressed(egui::Key::End),
+                    i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space),
+                    i.raw_scroll_delta != Vec2::ZERO,
+                    i.events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::WindowFocused(false))),
+                    i.pointer.delta() != Vec2::ZERO,
+                )
+            });
+
+        if esc_pressed || scrolled || lost_focus || screen_rect.size() != prev_screen_size {
+            close = true;
+        } else if !enabled_indices.is_empty() {
+            if down_pressed {
+                let next_pos = match active_index.and_then(|ai| enabled_indices.iter().position(|&e| e == ai)) {
+                    Some(p) => (p + 1) % enabled_indices.len(),
+                    None => 0,
+                };
+                active_index = Some(enabled_indices[next_pos]);
+            } else if up_pressed {
+                let next_pos = match active_index.and_then(|ai| enabled_indices.iter().position(|&e| e == ai)) {
+                    Some(p) => (p + enabled_indices.len() - 1) % enabled_indices.len(),
+                    None => enabled_indices.len() - 1,
+                };
+                active_index = Some(enabled_indices[next_pos]);
+            } else if home_pressed {
+                active_index = Some(enabled_indices[0]);
+            } else if end_pressed {
+                active_index = Some(*enabled_indices.last().unwrap());
+            } else if confirm_pressed {
+                if let Some(ai) = active_index {
+                    if let Some(ContextMenuItem::Action {
+                        disabled: false,
+                        action,
+                        ..
+                    }) = items.get(ai)
+                    {
+                        triggered = Some(action.clone());
+                        close = true;
+                    }
+                }
+            }
+        }
+
+        let area_resp = egui::Area::new(egui::Id::new("quota_context_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(clamped_pos)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(Color32::BLACK)
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(64, 64, 64)))
+                    .shadow(egui::epaint::Shadow {
+                        offset: Vec2::new(0.0_f32, 12.0_f32),
+                        blur: 32.0_f32,
+                        spread: 0.0_f32,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 217),
+                    })
+                    .inner_margin(egui::Margin::symmetric(0.0_f32, frame_pad_y))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::ZERO;
+                        ui.set_min_width(menu_w);
+                        ui.set_max_width(menu_w);
+
+                        for (idx, item) in items.iter().enumerate() {
+                            match item {
+                                ContextMenuItem::Separator => {
+                                    let (sep_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(menu_w, sep_h),
+                                        Sense::hover(),
+                                    );
+                                    let y = sep_rect.center().y.round();
+                                    ui.painter().line_segment(
+                                        [Pos2::new(sep_rect.left(), y), Pos2::new(sep_rect.right(), y)],
+                                        Stroke::new(1.0_f32, Color32::from_rgb(38, 38, 38)),
+                                    );
+                                }
+                                ContextMenuItem::Action {
+                                    label,
+                                    hint,
+                                    checked,
+                                    disabled,
+                                    action,
+                                } => {
+                                    let (row_rect, row_resp) = ui.allocate_exact_size(
+                                        Vec2::new(menu_w, row_h),
+                                        if *disabled {
+                                            Sense::hover()
+                                        } else {
+                                            Sense::click()
+                                        },
+                                    );
+                                    if row_resp.hovered() {
+                                        ctx.set_cursor_icon(if *disabled {
+                                            CursorIcon::NotAllowed
+                                        } else {
+                                            CursorIcon::PointingHand
+                                        });
+                                        if pointer_moved {
+                                            active_index = if *disabled { None } else { Some(idx) };
+                                        }
+                                    }
+                                    let is_active = !*disabled && active_index == Some(idx);
+                                    let bg = if is_active {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::BLACK
+                                    };
+                                    let label_color = if *disabled {
+                                        Color32::from_rgb(82, 82, 82)
+                                    } else if is_active {
+                                        Color32::BLACK
+                                    } else {
+                                        Color32::from_rgb(229, 229, 229)
+                                    };
+                                    let hint_color = if *disabled || is_active {
+                                        Color32::from_rgb(64, 64, 64)
+                                    } else {
+                                        Color32::from_rgb(115, 115, 115)
+                                    };
+
+                                    ui.painter().rect_filled(row_rect, Rounding::ZERO, bg);
+
+                                    if *checked {
+                                        let cx = row_rect.left() + pad_x + gutter_w * 0.5_f32;
+                                        let cy = row_rect.center().y;
+                                        let chk = Stroke::new(1.75_f32, label_color);
+                                        ui.painter().line_segment(
+                                            [
+                                                Pos2::new(cx - 4.0_f32, cy + 0.2_f32),
+                                                Pos2::new(cx - 1.2_f32, cy + 3.0_f32),
+                                            ],
+                                            chk,
+                                        );
+                                        ui.painter().line_segment(
+                                            [
+                                                Pos2::new(cx - 1.2_f32, cy + 3.0_f32),
+                                                Pos2::new(cx + 4.2_f32, cy - 2.8_f32),
+                                            ],
+                                            chk,
+                                        );
+                                    }
+
+                                    let hint_galley = hint.map(|h| {
+                                        ctx.fonts(|f| {
+                                            f.layout_no_wrap(
+                                                h.to_owned(),
+                                                hint_font.clone(),
+                                                hint_color,
+                                            )
+                                        })
+                                    });
+                                    let reserved_hint = hint_galley
+                                        .as_ref()
+                                        .map(|g| g.size().x + hint_gap)
+                                        .unwrap_or(0.0_f32);
+                                    let label_left = row_rect.left() + pad_x + gutter_w + label_gap;
+                                    let max_label_w = (row_rect.right() - pad_x - reserved_hint - label_left).max(0.0_f32);
+                                    let fitted = truncate_menu_label(ctx, label, &label_font, max_label_w);
+                                    let label_galley = ctx.fonts(|f| {
+                                        f.layout_no_wrap(fitted, label_font.clone(), label_color)
+                                    });
+                                    let label_pos = Pos2::new(
+                                        label_left,
+                                        row_rect.center().y - label_galley.size().y * 0.5_f32,
+                                    );
+                                    ui.painter().galley(label_pos, label_galley, label_color);
+
+                                    if let Some(hg) = hint_galley {
+                                        let h_pos = Pos2::new(
+                                            row_rect.right() - pad_x - hg.size().x,
+                                            row_rect.center().y - hg.size().y * 0.5_f32,
+                                        );
+                                        ui.painter().galley(h_pos, hg, hint_color);
+                                    }
+
+                                    if !*disabled && row_resp.clicked() {
+                                        triggered = Some(action.clone());
+                                        close = true;
+                                    }
+                                }
+                            }
+                        }
+                    });
+            });
+
+        if !close && !just_opened {
+            let clicked_outside = ctx.input(|i| {
+                i.pointer.any_pressed()
+                    && i.pointer
+                        .interact_pos()
+                        .map(|pos| !area_resp.response.rect.contains(pos))
+                        .unwrap_or(false)
+            });
+            if clicked_outside {
+                close = true;
+            }
+        }
+
+        if close {
+            self.context_menu = None;
+        } else if let Some(state) = &mut self.context_menu {
+            state.active_index = active_index;
+            state.just_opened = false;
+            state.last_rect = Some(area_resp.response.rect);
+        }
+
+        if let Some(action) = triggered {
+            self.execute_context_menu_action(ctx, action);
+        }
+    }
+
+    fn execute_context_menu_action(&mut self, ctx: &egui::Context, action: ContextMenuAction) {
+        match action {
+            ContextMenuAction::OpenInExplorer(full) => {
+                self.push_log(explorer_log(&full));
+            }
+            ContextMenuAction::CopyFullPath(full) => {
+                let text = full.display().to_string();
+                ctx.copy_text(text.clone());
+                self.push_log(format!("Copied path: {text}"));
+            }
+            ContextMenuAction::ZoomIntoFolder(nid) => {
+                self.zoom_node_id = nid;
+                self.expanded_dirs.insert(nid);
+                self.tree_rows_key = None;
+                self.active_node = Some(nid);
+                self.tab = ViewTab::Treemap;
+            }
+            ContextMenuAction::ZoomToParent(parent) => {
+                if parent != NO_PARENT {
+                    self.zoom_node_id = parent;
+                    self.expanded_dirs.insert(parent);
+                    self.tree_rows_key = None;
+                    self.tab = ViewTab::Treemap;
+                }
+            }
+            ContextMenuAction::HighlightExt(ext_l) => {
+                self.ext_filter = Some(ext_l);
+                self.tab = ViewTab::Treemap;
+            }
+            ContextMenuAction::ClearExtFilter => {
+                self.ext_filter = None;
+            }
+            ContextMenuAction::ToggleSelect(nid) => {
+                if self.selected_nodes.contains(&nid) {
+                    self.selected_nodes.remove(&nid);
+                    if let Some(report) = &self.report {
+                        self.cleanup_empty_selected.remove(&report.node_path(nid));
+                    }
+                } else {
+                    self.selected_nodes.insert(nid);
+                    if self.tab == ViewTab::Cleanup && self.cleanup_kind == CleanupKind::EmptyFolders
+                    {
+                        if let Some(report) = &self.report {
+                            self.cleanup_empty_selected.insert(report.node_path(nid));
+                        }
+                    }
+                }
+                self.active_node = Some(nid);
+            }
+            ContextMenuAction::Rescan => {
+                if !self.busy && !self.target_path.is_empty() {
+                    let p = PathBuf::from(&self.target_path);
+                    if p.is_dir() {
+                        self.start_scan(p);
+                    }
+                }
+            }
+            ContextMenuAction::BrowseFolder => {
+                if !self.busy {
+                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                        self.start_scan(folder);
+                    }
+                }
+            }
+            ContextMenuAction::ToggleShowLog => {
+                self.show_log = !self.show_log;
+            }
+            ContextMenuAction::ToggleLiveScan => {
+                self.live_scan = !self.live_scan;
+                self.update_fs_watcher(ctx);
+                self.push_log(if self.live_scan {
+                    "Live scanning enabled".to_owned()
+                } else {
+                    "Live scanning disabled".to_owned()
+                });
+            }
+        }
     }
 
     fn draw_hline(ui: &mut egui::Ui, color: Color32) {
@@ -2855,12 +3471,15 @@ impl QuotaApp {
             }
         }
 
-        if resp.secondary_clicked()
-            || (resp.hovered() && ui.input(|i| i.pointer.secondary_pressed()))
-        {
-            self.context_node = hovered_node_id;
+        if resp.hovered() && ui.input(|i| i.pointer.secondary_pressed()) {
+            let pos = ui
+                .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))
+                .unwrap_or_else(|| resp.rect.center());
             if let Some(nid) = hovered_node_id {
                 self.reveal_in_tree(nid);
+                self.open_node_context_menu(ui.ctx(), pos, nid);
+            } else {
+                self.open_workspace_context_menu(ui.ctx(), pos);
             }
         }
 
@@ -2900,70 +3519,7 @@ impl QuotaApp {
             }
         }
 
-        if let Some(ctx_nid) = self.context_node {
-            let mut action_log: Option<String> = None;
-            {
-                let report_ref = self.report.as_ref().unwrap();
-                let selected_nodes = &mut self.selected_nodes;
-                let expanded_dirs = &mut self.expanded_dirs;
-                let zoom_node_id = &mut self.zoom_node_id;
-                let active_node = &mut self.active_node;
-                let ext_filter = &mut self.ext_filter;
 
-                resp.context_menu(|ui| {
-                    if let Some(node) = report_ref.nodes.get(ctx_nid as usize) {
-                        let full = report_ref.node_path(ctx_nid);
-                        if ui.button("Open in Explorer").clicked() {
-                            action_log = Some(explorer_log(&full));
-                            ui.close_menu();
-                        }
-                        if ui.button("Copy Full Path").clicked() {
-                            ui.ctx().copy_text(full.display().to_string());
-                            action_log = Some(format!("Copied path: {}", full.display()));
-                            ui.close_menu();
-                        }
-                        if node.is_dir {
-                            if ui.button("Zoom Into Folder").clicked() {
-                                *zoom_node_id = ctx_nid;
-                                expanded_dirs.insert(ctx_nid);
-                                self.tree_rows_key = None;
-                                *active_node = Some(ctx_nid);
-                                ui.close_menu();
-                            }
-                        } else if !report_ref.node_ext(ctx_nid).is_empty() {
-                            let ext_l = report_ref.node_ext(ctx_nid).to_ascii_lowercase();
-                            if ui.button(format!("Highlight .{ext_l} Files")).clicked() {
-                                *ext_filter = Some(ext_l);
-                                ui.close_menu();
-                            }
-                        }
-                        if ext_filter.is_some() && ui.button("Clear Extension Highlight").clicked() {
-                            *ext_filter = None;
-                            ui.close_menu();
-                        }
-                        if node.parent != NO_PARENT {
-                            let lbl = if selected_nodes.contains(&ctx_nid) {
-                                "Deselect Item"
-                            } else {
-                                "Select Item"
-                            };
-                            if ui.button(lbl).clicked() {
-                                if selected_nodes.contains(&ctx_nid) {
-                                    selected_nodes.remove(&ctx_nid);
-                                } else {
-                                    selected_nodes.insert(ctx_nid);
-                                }
-                                *active_node = Some(ctx_nid);
-                                ui.close_menu();
-                            }
-                        }
-                    }
-                });
-            }
-            if let Some(msg) = action_log {
-                self.push_log(msg);
-            }
-        }
 
         if let Some((nid, is_double)) = clicked_node {
             let (is_dir, parent) = {
@@ -3724,7 +4280,7 @@ impl eframe::App for QuotaApp {
                 let mut work_ui = ui.new_child(egui::UiBuilder::new().max_rect(work_rect));
                 work_ui.set_clip_rect(work_rect.intersect(inner));
 
-                let mut explorer_message = None;
+                let mut pending_ctx_node: Option<(Pos2, u32)> = None;
                 if self.counters.is_some() {
                     work_ui.centered_and_justified(|ui| {
                         ui.label(egui::RichText::new(&self.busy_label).size(13.0).color(Color32::from_rgb(163, 163, 163)));
@@ -3984,26 +4540,18 @@ impl eframe::App for QuotaApp {
                                                 } else if name_resp.clicked() {
                                                     *active_node = Some(nid);
                                                 }
-                                                name_resp.context_menu(|ui| {
-                                                    let full = report_ref.node_path(nid);
-                                                    if ui.button("Open in Explorer").clicked() {
-                                                        explorer_message = Some(explorer_log(&full));
-                                                        ui.close_menu();
-                                                    }
-                                                    if ui.button("Copy Full Path").clicked() {
-                                                        ui.ctx().copy_text(full.display().to_string());
-                                                        ui.close_menu();
-                                                    }
-                                                    if node.is_dir
-                                                        && ui.button("Zoom Into Folder").clicked()
-                                                    {
-                                                        *zoom_node_id = nid;
-                                                        expanded_dirs.insert(nid);
-                                                        *tree_rows_key = None;
-                                                        *active_node = Some(nid);
-                                                        ui.close_menu();
-                                                    }
-                                                });
+                                                if name_resp.hovered()
+                                                    && ui.input(|i| i.pointer.secondary_pressed())
+                                                {
+                                                    let pos = ui
+                                                        .input(|i| {
+                                                            i.pointer
+                                                                .interact_pos()
+                                                                .or_else(|| i.pointer.latest_pos())
+                                                        })
+                                                        .unwrap_or_else(|| name_resp.rect.center());
+                                                    pending_ctx_node = Some((pos, nid));
+                                                }
                                             }));
                                         }
                                     },
@@ -4113,7 +4661,6 @@ impl eframe::App for QuotaApp {
                             }
                         }
                         ViewTab::LargeFiles => {
-                            let mut log_msg: Option<String> = None;
                             let mut select_listed = false;
                             {
                                 let report_ref = self.report.as_ref().unwrap();
@@ -4215,24 +4762,21 @@ impl eframe::App for QuotaApp {
                                                 .truncate()
                                                 .sense(Sense::click()),
                                             );
-                                            lbl_resp.context_menu(|ui| {
-                                                let full = report_ref.node_path(fid);
-                                                if ui.button("Open in Explorer").clicked() {
-                                                    log_msg = Some(explorer_log(&full));
-                                                    ui.close_menu();
-                                                }
-                                                if ui.button("Copy Full Path").clicked() {
-                                                    ui.ctx().copy_text(full.display().to_string());
-                                                    log_msg = Some(format!("Copied path: {}", full.display()));
-                                                    ui.close_menu();
-                                                }
-                                            });
+                                            if lbl_resp.hovered()
+                                                && ui.input(|i| i.pointer.secondary_pressed())
+                                            {
+                                                let pos = ui
+                                                    .input(|i| {
+                                                        i.pointer
+                                                            .interact_pos()
+                                                            .or_else(|| i.pointer.latest_pos())
+                                                    })
+                                                    .unwrap_or_else(|| lbl_resp.rect.center());
+                                                pending_ctx_node = Some((pos, fid));
+                                            }
                                         }));
                                     }
                                 });
-                            }
-                            if let Some(msg) = log_msg {
-                                self.push_log(msg);
                             }
                         }
                         ViewTab::Cleanup => {
@@ -4340,17 +4884,18 @@ impl eframe::App for QuotaApp {
                                                 egui::FontId::proportional(11.5),
                                                 egui::Label::new(egui::RichText::new(report.node_rel_path(id)).monospace().size(12.0).color(system_text_color(report, id, Color32::from_rgb(212, 212, 212)))).truncate().sense(Sense::click()),
                                             );
-                                            response.context_menu(|ui| {
-                                                let full = report.node_path(id);
-                                                if ui.button("Open in Explorer").clicked() {
-                                                    explorer_message = Some(explorer_log(&full));
-                                                    ui.close_menu();
-                                                }
-                                                if ui.button("Copy Full Path").clicked() {
-                                                    ui.ctx().copy_text(full.display().to_string());
-                                                    ui.close_menu();
-                                                }
-                                            });
+                                            if response.hovered()
+                                                && ui.input(|i| i.pointer.secondary_pressed())
+                                            {
+                                                let pos = ui
+                                                    .input(|i| {
+                                                        i.pointer
+                                                            .interact_pos()
+                                                            .or_else(|| i.pointer.latest_pos())
+                                                    })
+                                                    .unwrap_or_else(|| response.rect.center());
+                                                pending_ctx_node = Some((pos, id));
+                                            }
                                         }));
                                     }
                                 });
@@ -4465,17 +5010,18 @@ impl eframe::App for QuotaApp {
                                                         .truncate()
                                                         .sense(Sense::click()),
                                                     );
-                                                    lbl_resp.context_menu(|ui| {
-                                                        let full = report_ref.node_path(nid);
-                                                        if ui.button("Open in Explorer").clicked() {
-                                                            explorer_message = Some(explorer_log(&full));
-                                                            ui.close_menu();
-                                                        }
-                                                        if ui.button("Copy Full Path").clicked() {
-                                                            ui.ctx().copy_text(full.display().to_string());
-                                                            ui.close_menu();
-                                                        }
-                                                    });
+                                                    if lbl_resp.hovered()
+                                                        && ui.input(|i| i.pointer.secondary_pressed())
+                                                    {
+                                                        let pos = ui
+                                                            .input(|i| {
+                                                                i.pointer
+                                                                    .interact_pos()
+                                                                    .or_else(|| i.pointer.latest_pos())
+                                                            })
+                                                            .unwrap_or_else(|| lbl_resp.rect.center());
+                                                        pending_ctx_node = Some((pos, nid));
+                                                    }
                                                 }));
                                             }
                                         }
@@ -4498,7 +5044,9 @@ impl eframe::App for QuotaApp {
                     }
                 }
 
-                if let Some(message) = explorer_message { self.push_log(message); }
+                if let Some((pos, node_id)) = pending_ctx_node {
+                    self.open_node_context_menu(ctx, pos, node_id);
+                }
                 Self::draw_hline(&mut ui, Color32::from_rgb(38, 38, 38));
 
                 // Toggleable Summary Log footer strip
@@ -4653,6 +5201,26 @@ impl eframe::App for QuotaApp {
                     ui.painter().galley(pos, drag_g, Color32::WHITE);
                 }
             });
+
+        if self.pending_delete.is_none()
+            && !self
+                .context_menu
+                .as_ref()
+                .is_some_and(|s| s.just_opened)
+            && ctx.input(|i| i.pointer.secondary_pressed())
+        {
+            if let Some(pos) = ctx.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())) {
+                let in_open_menu = self
+                    .context_menu
+                    .as_ref()
+                    .and_then(|s| s.last_rect)
+                    .is_some_and(|r| r.contains(pos));
+                if !in_open_menu {
+                    self.open_workspace_context_menu(ctx, pos);
+                }
+            }
+        }
+        self.render_context_menu(ctx);
 
         if self.pending_delete.is_some() {
             let mut confirm_items: Option<Vec<(PathBuf, u64, bool)>> = None;
