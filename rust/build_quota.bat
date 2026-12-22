@@ -174,6 +174,7 @@ if errorlevel 1 (
         goto :fail
     )
 )
+ie4uinit.exe -show >nul 2>&1
 echo.
 echo ============================================================
 echo   SUCCESS: "%OUT_EXE%"
@@ -220,6 +221,7 @@ panic = "abort"
 ###__QUOTA_FILE_BEGIN:build.rs
 fn main() {
     println!("cargo:rerun-if-changed=assets/icon.ico");
+    println!("cargo:rerun-if-changed=assets/icon_64.rgba");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/icon.ico");

@@ -1,5 +1,6 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
@@ -10,6 +11,27 @@ export default defineConfig(() => {
     plugins: [
       react(),
       tailwindcss(),
+      {
+        name: 'favicon-cache-bust',
+        transformIndexHtml(html: string): string {
+          const publicDir = path.resolve(__dirname, 'public');
+          const withHash = (filename: string): string => {
+            const filePath = path.join(publicDir, filename);
+            if (!fs.existsSync(filePath)) {
+              return `./${filename}`;
+            }
+            const hash = crypto
+              .createHash('sha256')
+              .update(fs.readFileSync(filePath))
+              .digest('hex')
+              .slice(0, 8);
+            return `./${filename}?v=${hash}`;
+          };
+          return html
+            .replace(/href="\.\/favicon\.svg(?:\?[^"]*)?"/, `href="${withHash('favicon.svg')}"`)
+            .replace(/href="\.\/favicon\.ico(?:\?[^"]*)?"/, `href="${withHash('favicon.ico')}"`);
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

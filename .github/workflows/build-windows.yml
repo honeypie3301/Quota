@@ -5,6 +5,8 @@ on:
     branches: ["main", "master"]
     paths:
       - "rust/**"
+      - "public/favicon.svg"
+      - "public/favicon.ico"
       - "scripts/sync_build_bat.py"
       - ".github/workflows/build-windows.yml"
   workflow_dispatch:
